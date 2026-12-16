@@ -1,8 +1,8 @@
 // Feuille de test humain : chaque point à essayer reçoit un verdict (OK / défaut / pas testé), on peut ajouter
 // des défauts ou des demandes, puis valider ou refuser. Le brouillon survit au rechargement (localStorage), pour
 // pouvoir la remplir en jouant.
-import { api, store } from "./api.js";
-import { h, fill, toast, confirmBox } from "./ui.js";
+import { api, store, fileUrl } from "./api.js";
+import { h, fill, toast, confirmBox, lightbox } from "./ui.js";
 
 const SECTIONS = /tester|essayer|comportement|crit[eè]res|sortie|v[ée]rifi|sc[ée]nario/i;
 const ITEM = /^\s*(?:\d+[.)]|[-*+])\s+(?:\[[ xX]\]\s+)?(.+?)\s*$/;
@@ -59,10 +59,10 @@ export function mountTestSheet(root, getTicket, onDone) {
           h("div.seg-group", VERDICTS.map(([id, label]) => h("button.seg-btn" + (v === id ? ".active." + id : ""), {
             type: "button", onclick: () => { draft.verdicts[p.key] = v === id ? undefined : id; save(); render(); focusNote(p.key, id); },
           }, label)))),
-        v === "ko" || v === "nt" || draft.notes[p.key] ? h("div.ts-detail",
+        v === "ko" || v === "nt" || draft.notes[p.key] || draft.shots[p.key]?.length ? h("div.ts-detail",
           h("textarea", {
             rows: "2", "data-note": p.key, value: draft.notes[p.key] ?? "",
-            placeholder: v === "ko" ? "Ce que tu as vu, et ce que tu attendais (coller une capture d'écran avec Ctrl+V)" : "Pourquoi (facultatif)",
+            placeholder: v === "ko" ? "Ce que tu as vu, et ce que tu attendais (images : bouton 📎, glisser-déposer ou Ctrl+V)" : "Pourquoi (facultatif)",
             oninput: (e) => { draft.notes[p.key] = e.target.value; save(); updateFoot(); },
             onpaste: (e) => pasteShot(e, p.key),
           }),
@@ -94,7 +94,8 @@ export function mountTestSheet(root, getTicket, onDone) {
           h("button.btn.small", { type: "button", onclick: () => addExtra("ajout") }, "+ Demande d'ajout"),
           h("button.btn.small", { type: "button", onclick: () => addExtra("idee") }, "+ Idée"))),
       h("label.field", h("span.field-label", "Remarque générale (facultatif)"),
-        h("textarea", { rows: "2", value: draft.general, oninput: (e) => { draft.general = e.target.value; save(); } })),
+        h("textarea", { rows: "2", value: draft.general, oninput: (e) => { draft.general = e.target.value; save(); }, onpaste: (e) => pasteShot(e, "general") }),
+        shotList("general")),
       foot);
     updateFoot();
   }
@@ -108,7 +109,7 @@ export function mountTestSheet(root, getTicket, onDone) {
     const extraAdd = draft.extras.filter((e) => e.kind !== "defaut" && e.text.trim()).length;
     const defects = count.ko + extraKo;
     const untested = count.nt + count.none;
-    const missing = points.filter((p) => draft.verdicts[p.key] === "ko" && !(draft.notes[p.key] ?? "").trim()).length;
+    const missing = points.filter((p) => draft.verdicts[p.key] === "ko" && !(draft.notes[p.key] ?? "").trim() && !draft.shots[p.key]?.length).length;
     const pl = (n, w) => `${n} ${w}${n > 1 ? "s" : ""}`;
     fill(foot,
       h("div.ts-count",
@@ -133,29 +134,46 @@ export function mountTestSheet(root, getTicket, onDone) {
     root.querySelector(`textarea[data-extra="${draft.extras.length - 1}"]`)?.focus();
   }
 
+  /** Images jointes à une entrée : bouton, glisser-déposer, Ctrl+V dans le texte ; vignettes cliquables. */
   function shotList(k) {
     const list = draft.shots[k] ?? [];
-    if (!list.length) return null;
-    return h("div.ts-shots", list.map((p, i) => h("span.chip", p.split("/").pop(),
-      h("button.chip-x", { type: "button", title: "Retirer", onclick: () => { list.splice(i, 1); save(); render(); } }, "×"))));
+    const input = h("input", { type: "file", accept: "image/*", multiple: true, hidden: true,
+      onchange: (e) => { uploadFiles([...e.target.files], k); e.target.value = ""; } });
+    return h("div.ts-shots", {
+      ondragover: (e) => { e.preventDefault(); e.currentTarget.classList.add("over"); },
+      ondragleave: (e) => e.currentTarget.classList.remove("over"),
+      ondrop: (e) => { e.preventDefault(); e.currentTarget.classList.remove("over"); uploadFiles([...e.dataTransfer.files], k); },
+    },
+      list.map((p, i) => h("span.ts-shot",
+        h("img", { src: fileUrl(p), alt: p.split("/").pop(), title: p, loading: "lazy", onclick: () => lightbox(fileUrl(p)) }),
+        h("button.chip-x", { type: "button", title: "Retirer", onclick: () => { list.splice(i, 1); save(); render(); } }, "×"))),
+      input,
+      h("button.btn.small.ghost.ts-attach", { type: "button", onclick: () => input.click() }, "📎 Joindre une image"),
+      h("span.muted.small", list.length ? "" : "ou glisse-la ici, ou Ctrl+V dans le texte"));
   }
 
-  async function pasteShot(e, k) {
-    const files = [...(e.clipboardData?.files ?? [])].filter((f) => f.type.startsWith("image/"));
-    if (!files.length) return;
+  function pasteShot(e, k) {
+    const files = [...(e.clipboardData?.files ?? [])];
+    if (!files.some((f) => f.type.startsWith("image/"))) return;
     e.preventDefault();
-    for (const f of files) {
+    uploadFiles(files, k);
+  }
+
+  async function uploadFiles(files, k) {
+    const imgs = files.filter((f) => f.type.startsWith("image/"));
+    if (!imgs.length) { if (files.length) toast("Seules les images sont acceptées ici", "error"); return; }
+    for (const f of imgs) {
       try {
-        const ext = (f.type.split("/")[1] || "png").replace("jpeg", "jpg");
+        const ext = (f.name.match(/\.(\w+)$/)?.[1] || f.type.split("/")[1] || "png").toLowerCase().replace("jpeg", "jpg");
         const named = new File([f], `test-${getTicket().id}-${Date.now().toString(36)}.${ext}`, { type: f.type });
         const { path } = await api.upload(named);
         (draft.shots[k] ??= []).push(path);
         save();
-        toast(`Capture jointe : ${path}`, "ok");
       } catch (err) {
-        toast(`Capture non envoyée : ${err.message}`, "error");
+        toast(`Image non envoyée : ${err.message}`, "error");
       }
     }
+    toast(`${imgs.length} image${imgs.length > 1 ? "s" : ""} jointe${imgs.length > 1 ? "s" : ""}`, "ok");
     render();
   }
 
@@ -181,7 +199,7 @@ export function mountTestSheet(root, getTicket, onDone) {
     points.forEach((p, i) => {
       const v = draft.verdicts[p.key];
       const n = (draft.notes[p.key] ?? "").trim();
-      if (v === "ko") ko.push(`D${ko.length + 1}. (point ${i + 1}) ${short(p.text)}\n    Constaté : ${n || "(pas de description)"}${shots(p.key)}`);
+      if (v === "ko") ko.push(`D${ko.length + 1}. (point ${i + 1}) ${short(p.text)}\n    Constaté : ${n || (draft.shots[p.key]?.length ? "(voir images)" : "(pas de description)")}${shots(p.key)}`);
       else if (v === "ok") ok.push(String(i + 1));
       else nt.push(`${i + 1}${n ? ` (${short(n, 80)})` : ""}`);
     });
@@ -194,13 +212,13 @@ export function mountTestSheet(root, getTicket, onDone) {
     if (ideas.length) out.push(`IDÉES (pour plus tard : ticket brouillon, pas de travail tout de suite) :\n${ideas.join("\n")}`);
     if (ok.length) out.push(`OK, ne pas toucher : points ${ok.join(", ")}`);
     if (nt.length) out.push(`Non testés : points ${nt.join(", ")}`);
-    if (draft.general.trim()) out.push(`Remarque générale : ${draft.general.trim()}`);
+    if (draft.general.trim() || draft.shots.general?.length) out.push(`Remarque générale : ${draft.general.trim() || "(voir images)"}${shots("general")}`);
     return { text: `Retour de la feuille de test (point par point) :\n\n${out.join("\n\n")}`, adds: adds.length + ideas.length };
   }
 
   async function send(action, points) {
     const untested = points.filter((p) => !["ok", "ko"].includes(draft.verdicts[p.key])).length;
-    const missing = Object.entries(draft.verdicts).filter(([k, v]) => v === "ko" && !(draft.notes[k] ?? "").trim()).length;
+    const missing = Object.entries(draft.verdicts).filter(([k, v]) => v === "ko" && !(draft.notes[k] ?? "").trim() && !draft.shots[k]?.length).length;
     if (action === "refuser" && missing && !(await confirmBox("Défauts sans description", `${missing} défaut(s) n'ont pas de description : le pilote devra deviner. Envoyer quand même ?`, "Envoyer", "warn"))) return;
     if (action === "valider" && untested && !(await confirmBox("Points non testés", `${untested} point(s) ne sont pas marqués OK. Valider le jalon quand même ?`, "Valider", "primary"))) return;
     const { text, adds } = compose(points);
@@ -218,6 +236,8 @@ export function mountTestSheet(root, getTicket, onDone) {
         for (const [k, v] of Object.entries(draft.verdicts)) if (v === "ko") { delete draft.verdicts[k]; delete draft.notes[k]; delete draft.shots[k]; }
         draft.extras = [];
         draft.general = "";
+        delete draft.shots.general;
+        for (const k of Object.keys(draft.shots)) if (k.startsWith("extra:")) delete draft.shots[k];
         save();
       } else {
         localStorage.removeItem(key);
