@@ -1,0 +1,563 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "usine.yaml (v1)",
+  "type": "object",
+  "required": [
+    "version",
+    "project",
+    "models",
+    "tickets",
+    "gates",
+    "agents"
+  ],
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "project": {
+      "type": "object",
+      "required": [
+        "name"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "language": {
+          "type": "string"
+        },
+        "brief": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "references": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "models": {
+      "type": "object",
+      "required": [
+        "endpoint",
+        "roles"
+      ],
+      "properties": {
+        "endpoint": {
+          "type": "string",
+          "format": "uri"
+        },
+        "api_key_env": {
+          "type": "string"
+        },
+        "context_window": {
+          "type": "integer",
+          "minimum": 4096
+        },
+        "max_tokens": {
+          "type": "integer",
+          "minimum": 256
+        },
+        "vision": {
+          "type": "boolean"
+        },
+        "roles": {
+          "type": "object",
+          "required": [
+            "pilote",
+            "ouvrier",
+            "relecteur"
+          ],
+          "properties": {
+            "pilote": {
+              "type": "object",
+              "required": [
+                "model"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "model": {
+                  "type": "string"
+                },
+                "thinking": {
+                  "enum": [
+                    "off",
+                    "minimal",
+                    "low",
+                    "medium",
+                    "high",
+                    "xhigh"
+                  ]
+                }
+              }
+            },
+            "ouvrier": {
+              "type": "object",
+              "required": [
+                "model"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "model": {
+                  "type": "string"
+                },
+                "thinking": {
+                  "enum": [
+                    "off",
+                    "minimal",
+                    "low",
+                    "medium",
+                    "high",
+                    "xhigh"
+                  ]
+                }
+              }
+            },
+            "relecteur": {
+              "type": "object",
+              "required": [
+                "model"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "model": {
+                  "type": "string"
+                },
+                "thinking": {
+                  "enum": [
+                    "off",
+                    "minimal",
+                    "low",
+                    "medium",
+                    "high",
+                    "xhigh"
+                  ]
+                }
+              }
+            },
+            "concepteur": {
+              "type": "object",
+              "required": [
+                "model"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "model": {
+                  "type": "string"
+                },
+                "thinking": {
+                  "enum": [
+                    "off",
+                    "minimal",
+                    "low",
+                    "medium",
+                    "high",
+                    "xhigh"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "factory": {
+      "type": "object",
+      "properties": {
+        "parallel": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8
+        },
+        "worktrees": {
+          "type": "string"
+        },
+        "data": {
+          "type": "string"
+        },
+        "worker_timeout_min": {
+          "type": "number"
+        },
+        "reviewer_timeout_min": {
+          "type": "number"
+        },
+        "max_attempts": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "auto_merge": {
+          "type": "boolean"
+        },
+        "milestone_gate": {
+          "type": "boolean"
+        },
+        "commit_tickets": {
+          "type": "boolean"
+        }
+      }
+    },
+    "tickets": {
+      "type": "object",
+      "required": [
+        "types"
+      ],
+      "properties": {
+        "dir": {
+          "type": "string"
+        },
+        "prefix": {
+          "type": "string"
+        },
+        "types": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "id"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              },
+              "description": {
+                "type": "string"
+              }
+            }
+          },
+          "contains": {
+            "properties": {
+              "id": {
+                "const": "code"
+              }
+            }
+          }
+        },
+        "milestones": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "title"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "objectif": {
+                "type": "string"
+              },
+              "sortie": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "workspace": {
+      "type": "object",
+      "properties": {
+        "prepare": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "reserved": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "reserved_override_types": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "gates": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "run"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "run": {
+            "type": "string",
+            "description": "Variables : {ticket} {captures} {out}"
+          },
+          "timeout_s": {
+            "type": "integer"
+          },
+          "when": {
+            "enum": [
+              "captures"
+            ]
+          },
+          "produces": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "toolpacks": {
+      "type": "object",
+      "properties": {
+        "godot": {
+          "type": "object",
+          "properties": {
+            "godot": {
+              "type": "string"
+            },
+            "project": {
+              "type": "string"
+            },
+            "api_docs": {
+              "type": "string"
+            },
+            "xvfb": {
+              "type": "string"
+            },
+            "test": {
+              "type": "string"
+            },
+            "screens": {
+              "type": "string"
+            }
+          }
+        },
+        "mcp": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "required": [
+              "command"
+            ],
+            "properties": {
+              "command": {
+                "type": "string"
+              },
+              "args": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "env": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
+              "tools": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "agents": {
+      "type": "object",
+      "required": [
+        "concepteur",
+        "pilote",
+        "ouvrier"
+      ],
+      "properties": {
+        "pilote": {
+          "type": "object",
+          "required": [
+            "prompt",
+            "tools"
+          ],
+          "properties": {
+            "prompt": {
+              "type": "string"
+            },
+            "tools": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "ouvrier": {
+          "type": "object",
+          "required": [
+            "prompt",
+            "tools"
+          ],
+          "properties": {
+            "prompt": {
+              "type": "string"
+            },
+            "tools": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "relecteurs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "prompt"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              },
+              "prompt": {
+                "type": "string"
+              },
+              "tools": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "types": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "labels": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "when": {
+                "enum": [
+                  "captures"
+                ]
+              }
+            }
+          }
+        },
+        "review_policy": {
+          "enum": [
+            "bloquant",
+            "unanime"
+          ]
+        },
+        "concepteur": {
+          "type": "object",
+          "required": [
+            "prompt",
+            "tools"
+          ],
+          "properties": {
+            "prompt": {
+              "type": "string"
+            },
+            "tools": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "specialites": {
+          "type": "object",
+          "description": "Spécialité de l'ouvrier par type de ticket",
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "prompt": {
+                "type": "string"
+              },
+              "tools": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "skills": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "thinking": {
+                "enum": [
+                  "off",
+                  "minimal",
+                  "low",
+                  "medium",
+                  "high",
+                  "xhigh"
+                ]
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      }
+    },
+    "ui": {
+      "type": "object",
+      "properties": {
+        "links": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "label",
+              "url"
+            ],
+            "properties": {
+              "label": {
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

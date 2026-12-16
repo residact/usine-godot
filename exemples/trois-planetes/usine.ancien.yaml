@@ -1,0 +1,169 @@
+# yaml-language-server: $schema=factory/schema/usine.schema.json
+# usine.yaml — manifeste standard d'un projet piloté par l'usine (format v1, schéma : factory/schema/usine.schema.json)
+# Tout ce qui est propre au projet est ici. Le code de factory/ est générique.
+version: 1
+
+project:
+  name: Trois Planètes
+  description: Jeu 3D d'action, d'exploration et d'économie entre trois petites planètes, sous Godot 4.8.
+  language: fr
+  # Documents que le pilote lit avant de planifier (chemins relatifs au dépôt).
+  brief:
+    - docs/README.md
+    - docs/usine/pilote.md
+  # Documents de référence que pilote et relecteurs peuvent ouvrir à la demande.
+  references:
+    - docs/01-vision.md
+    - docs/02-stack-godot.md
+    - docs/03-architecture-godot.md
+    - docs/04-plan-jalons.md
+    - docs/05-lecons.md
+    - docs/06-verification.md
+    - docs/07-correspondances.md
+    - docs/specs/
+
+models:
+  # Serveur compatible OpenAI. Basalt sert Qwen4-35B-A3B (vision) sur :8003.
+  endpoint: http://127.0.0.1:8003/v1
+  api_key_env: USINE_LLM_KEY       # facultatif ; « not-needed » si absent
+  context_window: 262144           # fenêtre utilisée par l'usine (le modèle en accepte plus)
+  max_tokens: 32768
+  vision: true
+  roles:
+    pilote:    { model: Qwen4-35B-A3B, thinking: high }
+    ouvrier:   { model: Qwen4-35B-A3B, thinking: medium }
+    relecteur: { model: Qwen4-35B-A3B, thinking: medium }
+
+factory:
+  port: 4800
+  parallel: 3                      # ouvriers simultanés (modifiable dans l'interface)
+  worktrees: ../usine-godot-wt     # un worktree git par ticket, ici
+  data: .usine                     # base durable, journaux, captures (ignoré par git)
+  worker_timeout_min: 45
+  reviewer_timeout_min: 15
+  max_attempts: 3                  # au-delà : ticket bloqué, le pilote replanifie
+  auto_merge: true                 # fusion automatique si contrôles et relectures sont verts
+  milestone_gate: true             # fin de jalon : test humain avant le jalon suivant
+  commit_tickets: true             # l'usine commite les changements de tickets/ sur main
+
+tickets:
+  dir: tickets
+  prefix: T
+  types:
+    - { id: contrat,     label: Contrat,      description: "Signatures, stubs, clés de Cfg, signaux. Débloque des tickets de code." }
+    - { id: code,        label: Code,         description: "Implémente un module contre un contrat existant, avec ses tests." }
+    - { id: integration, label: Intégration,  description: "Relie des modules existants (scènes, main, autoloads)." }
+    - { id: shader,      label: Shader,       description: "Shader Godot (.gdshader) et son matériau." }
+    - { id: asset,       label: Asset,        description: "Modèle 3D (sculta → glb), matériau (Material Maker), effet (Effekseer)." }
+    - { id: correctif,   label: Correctif,    description: "Corrige un défaut précis, avec test de régression." }
+    - { id: epic,        label: Epic,         description: "Regroupe des tickets ; jamais donné à un ouvrier." }
+    - { id: test_humain, label: Test humain,  description: "Vérification par l'humain (fin de jalon)." }
+  milestones:
+    - { id: J1,  title: Une planète et le vol }
+    - { id: J2,  title: Gravité, atterrissage, assistance, ATH minimal }
+    - { id: J3,  title: Mers, ciel, atmosphère }
+    - { id: J4,  title: Système complet, bases, vaisseau détaillé }
+    - { id: J5,  title: Minage, marché, chantier }
+    - { id: J6,  title: Combat du joueur }
+    - { id: J7,  title: Ennemis et économie ennemie }
+    - { id: J8,  title: Tourelles et raids }
+    - { id: J9,  title: Gestion de la base }
+    - { id: J10, title: Finition de la boucle }
+    - { id: J11, title: L'espace }
+    - { id: J12, title: Décor lointain et géante gazeuse }
+    - { id: J13, title: Polissage du ressenti }
+    - { id: J14, title: Contenu à venir }
+
+workspace:
+  # Commandes lancées dans chaque nouveau worktree ({main} = dépôt principal, {wt} = worktree).
+  prepare:
+    - ln -sfn {main}/vendor {wt}/vendor
+    - ln -sfn {main}/.bin {wt}/.bin
+    - ln -sfn {main}/.venv {wt}/.venv
+    - mkdir -p {wt}/.cache && ln -sfn {main}/.cache/godot-api {wt}/.cache/godot-api
+    - "[ -d {main}/game/.godot ] && cp -r {main}/game/.godot {wt}/game/.godot || true"
+  # Jamais modifiables par un ouvrier, quel que soit le ticket.
+  reserved:
+    - usine.yaml
+    - factory/
+    - tools/
+    - tickets/
+    - docs/
+    - game/project.godot
+    - game/addons/
+    - game/src/core/cfg.gd
+    - game/src/core/events.gd
+    - game/src/debug/debug_hook.gd
+    - .gitignore
+    - AGENTS.md
+  # Types de tickets qui peuvent toucher des fichiers réservés listés explicitement dans « files ».
+  reserved_override_types: [contrat, integration]
+
+# Contrôles déterministes, lancés par l'usine dans le worktree, dans l'ordre. Bon marché d'abord.
+gates:
+  - id: check
+    label: Vérification complète (import, scripts, GUT, gdlint, API Godot 3)
+    run: tools/check.sh
+    timeout_s: 600
+  - id: captures
+    label: Captures des scénarios du ticket
+    run: tools/screens.sh --out {out} {captures}
+    when: captures            # seulement si le ticket liste des scénarios
+    timeout_s: 600
+    produces: .cache/shots/{ticket}
+
+# Packs d'outils donnés aux agents en plus des outils de base (read, write, edit, bash, run_check, ticket).
+toolpacks:
+  godot:
+    godot: .bin/godot
+    project: game
+    api_docs: .cache/godot-api
+    xvfb: .bin/Xvfb
+    test: tools/test.sh
+    screens: tools/screens.sh
+  mcp:
+    godot:
+      command: node
+      args: ["factory/node_modules/@coding-solo/godot-mcp/build/index.js"]
+      env: { GODOT_PATH: "{main}/.bin/godot", DEBUG: "false" }
+      # Outils exposés aux ouvriers (préfixés mcp_godot_).
+      tools: [run_project, get_debug_output, stop_project, create_scene, add_node, save_scene, get_uid, update_project_uids]
+
+agents:
+  pilote:
+    prompt: factory/prompts/pilote.md
+    tools: [read, bash_lecture, godot_api, tickets, view_capture]
+  ouvrier:
+    prompt: factory/prompts/ouvrier.md
+    tools: [read, write, edit, bash, run_check, godot_api, godot_test, godot_screenshot, mcp_godot, rapport]
+  relecteurs:
+    # Relecteurs spécialisés, lancés en parallèle APRÈS les contrôles verts. L'usine agrège :
+    # un point « bloquant » non respecté → ticket de correction.
+    - id: perimetre
+      label: Contrats et périmètre
+      prompt: factory/prompts/relecteurs/perimetre.md
+      types: [code, contrat, integration, shader, correctif]
+    - id: api_godot
+      label: API Godot 4.8
+      prompt: factory/prompts/relecteurs/api_godot.md
+      tools: [godot_api]
+      types: [code, contrat, integration, shader, correctif]
+    - id: tests
+      label: Tests significatifs
+      prompt: factory/prompts/relecteurs/tests.md
+      types: [code, correctif]
+    - id: visuel
+      label: Rendu (vision)
+      prompt: factory/prompts/relecteurs/visuel.md
+      tools: [view_capture]
+      when: captures
+    - id: perf
+      label: Performance et frame
+      prompt: factory/prompts/relecteurs/perf.md
+      types: [code, integration, shader]
+      labels: [perf, rendu, frame]   # seulement si le ticket porte un de ces labels
+  review_policy: bloquant          # « bloquant » : un point bloquant KO suffit ; « unanime » : tout verdict correction compte
+
+ui:
+  links:
+    - { label: Docs, url: "/api/files?path=docs/README.md" }

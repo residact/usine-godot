@@ -1,0 +1,189 @@
+# API HTTP de l'usine (v1)
+
+Serveur Express de `factory/src/server.ts`, port `--port` (défaut 4800), lié à 127.0.0.1. L'usine est un **hub** : plusieurs
+projets (un dépôt git par jeu), **un seul ouvert à la fois**. Toutes les routes de tickets, runs, conversations, conception
+portent sur le projet ouvert ; sans projet ouvert elles répondent `409`.
+Toutes les routes JSON sont sous `/api`. Les requêtes d'écriture exigent `Content-Type: application/json`.
+Une erreur répond `4xx` avec `{ "error": "message en français" }`. L'interface web est servie depuis `factory/web/`
+(fichiers statiques, sans étape de build), `marked` depuis `/vendor/marked.esm.js`.
+
+---
+
+## Types
+
+```ts
+type TicketStatus =
+  | "brouillon"    // écrit par l'humain ou le pilote, pas encore au format ouvrier
+  | "pret"         // prêt : l'usine le prendra dès que ses dépendances sont terminées
+  | "en_cours"     // un ouvrier travaille (worktree + agent)
+  | "verification" // contrôles automatiques (check, périmètre, captures)
+  | "revue"        // relecteurs spécialisés en cours
+  | "test_humain"  // attend l'humain (fin de jalon, ou décision)
+  | "bloque"       // échec après N tentatives, ou question ouverte
+  | "termine"      // fusionné (ou validé par l'humain)
+  | "abandonne";
+
+interface Ticket {
+  id: string;                 // "T-0012"
+  title: string;
+  status: TicketStatus;
+  type: string;               // un des types de usine.yaml (code, contrat, asset, shader, integration, correctif, epic, test_humain…)
+  priority: 1 | 2 | 3;        // 1 haute, 3 basse
+  milestone: string | null;   // "J1"
+  labels: string[];
+  depends: string[];          // ids
+  files: string[];            // fichiers autorisés (chemins relatifs au dépôt ; finissant par "/" = dossier)
+  parent: string | null;      // epic parent
+  thinking: "low" | "medium" | "high" | null;
+  captures: string[];         // scénarios de capture (chemins), relus par le relecteur visuel
+  attempts: number;
+  assignee: "pilote" | "ouvrier" | "humain" | null;
+  created: string;            // ISO
+  updated: string;            // ISO
+  body: string;               // Markdown du ticket, sans l'en-tête YAML
+  path: string;               // chemin du fichier, relatif au dépôt
+  blockedBy: string[];        // dépendances pas encore "termine" (calculé)
+  run: RunSummary | null;     // dernier passage dans l'usine (calculé)
+}
+
+type RunPhase = "preparation" | "travail" | "controles" | "relecture" | "integration" | "fini" | "echec";
+
+interface RunSummary {
+  id: string;                 // "T-0012#2" (ticket#tentative)
+  ticketId: string;
+  attempt: number;
+  phase: RunPhase;
+  status: "running" | "ok" | "ko" | "aborted";
+  startedAt: number;          // ms epoch
+  endedAt: number | null;
+  phaseTimes: Partial<Record<RunPhase, number>>;  // heure d'entrée dans chaque phase (ms epoch)
+  failedPhase: RunPhase | null; // pour un run ko/aborted : dernière phase atteinte
+  branch: string;             // "t/T-0012"
+  worktree: string;           // chemin absolu
+  worker: { conversationId: number | null; model: string; thinking: string };
+  gates: GateResult[];
+  scope: { changed: string[]; outOfScope: string[] } | null;
+  reviews: ReviewResult[];
+  captures: string[];         // URLs /api/files?path=… des PNG produits
+  error: string | null;       // raison d'échec lisible
+  tokens: { input: number; output: number };
+}
+
+interface GateResult { name: string; ok: boolean; durationMs: number; excerpt: string; logPath: string }
+
+interface ReviewResult {
+  reviewer: string;           // id du relecteur ("perimetre", "api_godot", "tests", "visuel", "perf"…)
+  label: string;              // nom lisible
+  conversationId: number | null;
+  status: "running" | "done" | "failed";
+  verdict: "accepte" | "correction" | null;
+  points: { ok: boolean; bloquant: boolean; texte: string; fichier?: string }[];
+  summary: string | null;
+}
+
+interface Milestone { id: string; title: string; total: number; done: number; status: "a_venir" | "en_cours" | "test_humain" | "valide" }
+
+interface FactoryState {
+  paused: boolean;
+  parallel: number;           // ouvriers simultanés max
+  running: string[];          // ids des tickets en cours dans l'usine
+  model: { url: string; ok: boolean; models: string[]; error: string | null };
+  pilot: { conversationId: number; busy: boolean };
+  metrics: {
+    done: number; failed: number; firstTryRate: number | null;  // 0..1
+    medianMinutes: number | null; tokensIn: number; tokensOut: number;
+  };
+}
+
+type Phase = "conception" | "validation_conception" | "architecture" | "production";
+// conception : l'agent concepteur interroge l'humain et écrit docs/conception/ ; aucun ticket ne part.
+// validation_conception : conception soumise, l'humain approuve ou refuse (avec une note).
+// architecture : seul le ticket d'architecture (fondations, contrats, docs/architecture.md, docs/plan.md) tourne.
+// production : le pilote découpe chaque jalon en tickets, les ouvriers les réalisent.
+
+interface ProjectEntry { slug: string; name: string; description: string; dir: string; createdAt: number; phase: Phase | null; actif: boolean; present: boolean }
+interface Projects { list: ProjectEntry[]; active: string | null }
+
+interface Question {
+  id: string; question: string;
+  type: "choix" | "choix_multiple" | "texte" | "nombre" | "oui_non";
+  options: string[] | null;   // pour choix / choix_multiple
+  recommande: string | null;  // recommandation de l'agent (texte libre, souvent une des options + pourquoi)
+  aide: string | null;
+}
+interface AssetRequest {
+  id: string; categorie: "modele_3d" | "texture" | "materiau" | "effet" | "son" | "musique" | "image_reference" | "interface" | "police" | "autre";
+  description: string; usage: string; obligatoire: boolean;
+  decision: "fichier" | "generer" | "inutile" | null;   // null = l'humain n'a pas encore répondu
+  fichiers: string[];         // chemins relatifs au dépôt (assets_utilisateur/…), servables par /api/files
+  note: string | null;
+}
+interface ConceptionView {
+  phase: Phase;
+  conversationId: number | null;            // conversation du concepteur (voir /api/conversations/:cid)
+  sections: { id: string; titre: string; path: string; chars: number; done: boolean }[];  // path → /api/files?path=
+  jalons: { id: string; title: string; objectif?: string; sortie?: string[] }[];
+  questions: { intro: string; items: Question[]; askedAt: number } | null;  // formulaire en attente de réponse
+  assets: AssetRequest[];
+  problemes: string[];                      // ce qui manque avant de pouvoir soumettre (calculé par le code)
+  submittedAt: number | null; approvedAt: number | null;
+  rejections: string[];                     // notes des refus précédents
+  architectureTicket: string | null;
+  references: string[];                     // fichiers de docs/reference/
+  fichiers: string[];                       // fichiers de assets_utilisateur/
+}
+
+interface TimelineEvent { at: number; ticketId: string | null; kind: string; level: "info" | "ok" | "warn" | "error"; message: string }
+
+// Une conversation d'agent simplifiée pour l'affichage
+interface ConversationView {
+  conversationId: number;
+  role: "concepteur" | "pilote" | "ouvrier" | "relecteur";
+  title: string;
+  busy: boolean;
+  messages: ConversationMessage[];
+  live: { text: string; thinking: string; tools: { name: string; args: string; output: string }[] } | null;
+  usage: { input: number; output: number };
+}
+interface ConversationMessage {
+  at: number;
+  role: "user" | "assistant" | "tool" | "system";
+  text: string;               // Markdown
+  thinking?: string;
+  toolCalls?: { id: string; name: string; args: string }[];
+  tool?: { callId: string; name: string; isError: boolean; images?: string[] };  // images : URLs data: ou /api/files
+}
+```
+
+---
+
+## Routes
+
+| Méthode | Chemin | Corps | Réponse |
+|---|---|---|---|
+| GET | `/api/projects` | — | `Projects` |
+| POST | `/api/projects` | `{ name, description?, dir?, references?: string \| string[], open?: boolean }` | `201 { project, list, active }`. Crée le dépôt du jeu depuis `template/` (dossier par défaut `~/DEV/jeux/<slug>`), copie les documents de référence (chemins de fichiers ou dossiers sur la machine) dans `docs/reference/`, commit initial, puis l'ouvre (sauf `open: false`). La conception commence dès que le modèle répond |
+| POST | `/api/projects/register` | `{ dir }` | ajoute un dépôt de jeu existant (avec `usine.yaml`) au registre |
+| POST | `/api/projects/:slug/open` | — | `Projects`. Ferme le projet ouvert (ses runs reprendront plus tard) et ouvre celui-ci |
+| GET | `/api/conception` | — | `ConceptionView` |
+| POST | `/api/conception/answers` | `{ answers: { [questionId]: string \| number \| boolean \| string[] }, }` (clé spéciale `_remarque` : texte libre) | `ConceptionView`. Réponses au formulaire en attente, transmises au concepteur |
+| POST | `/api/conception/upload?name=<nom>` | corps brut (le fichier, n'importe quel Content-Type, 200 Mo max) | `{ path }` : enregistré sous `assets_utilisateur/` |
+| POST | `/api/conception/assets` | `{ decisions: { id, decision, fichiers?, note? }[] }` | `ConceptionView`. `decision: "fichier"` exige un fichier envoyé (upload d'abord, puis son `path` dans `fichiers`) |
+| POST | `/api/conception/message` | `{ text }` | `ConceptionView`. Message libre au concepteur (pendant la validation : repasse en conception) |
+| POST | `/api/conception/approve` | `{ note? }` | `ConceptionView`. Conception commitée, ticket d'architecture créé, phase `architecture` |
+| POST | `/api/conception/reject` | `{ note }` (obligatoire) | `ConceptionView`. Retour en conception, la note part au concepteur |
+| GET | `/api/config` | — | sans projet ouvert : `{ project: null, projects: Projects, … listes vides }` ; sinon `{ project: { slug, name, description, phase }, projects, statuses: {id,label,color}[], types: {id,label}[], reviewers: {id,label,description}[], milestones: {id,title}[], links: {label,url}[] }` |
+| GET | `/api/state` | — | `{ project: { slug, name, description, dir, phase } \| null, projects: Projects, conception: ConceptionView \| null, factory: FactoryState \| null, tickets: Ticket[], runs: RunSummary[], milestones: Milestone[], timeline: TimelineEvent[] }` (runs : actifs + 50 derniers ; timeline : 200 derniers) |
+| GET | `/api/stream` | — | SSE. `event: state` → même objet que `/api/state` (au plus toutes les 500 ms quand quelque chose change, et toutes les 15 s sinon) ; `event: timeline` → un `TimelineEvent` |
+| GET | `/api/tickets/:id` | — | `{ ticket: Ticket, runs: RunSummary[], history: TimelineEvent[] }` |
+| POST | `/api/tickets` | `{ title, type?, body?, priority?, milestone?, labels?, depends?, files?, status? }` | `Ticket` créé (statut par défaut `brouillon` ; seuls `brouillon` et `pret` sont acceptés à la création) |
+| PATCH | `/api/tickets/:id` | n'importe quel sous-ensemble de `{ title, status, type, priority, milestone, labels, depends, files, body, thinking, captures }` | `Ticket`. Un ticket dans l'usine (`en_cours`, `verification`, `revue`) refuse tout changement sauf `priority` ; utiliser l'action `arreter` d'abord |
+| POST | `/api/tickets/:id/comment` | `{ text }` | `{ ok: true }` — ajouté au journal du ticket et transmis au pilote |
+| POST | `/api/tickets/:id/action` | `{ action: "relancer" \| "arreter" \| "abandonner" \| "valider" \| "refuser", note? }` | `{ ok: true }`. `valider`/`refuser` : pour un ticket `test_humain` (refuser = la note part au pilote, qui crée les correctifs) |
+| GET | `/api/runs/:runId/diff` | — | `text/plain` : le diff du run par rapport à sa base |
+| GET | `/api/conversations/:cid` | — | `ConversationView` |
+| GET | `/api/conversations/:cid/stream` | — | SSE `event: view` → `ConversationView` (à chaque commit qui la touche, au plus toutes les 300 ms) |
+| POST | `/api/pilot/message` | `{ text }` | `{ ok: true }` — message de l'humain au pilote |
+| POST | `/api/factory/:action` | — (`pause` \| `resume`) | `FactoryState` |
+| PUT | `/api/factory/parallel` | `{ parallel: 1..8 }` | `FactoryState` |
+| GET | `/api/files?path=<chemin>` | — | le fichier (image, journal, Markdown, glb, son) s'il est sous un dossier autorisé du projet : `docs/`, `assets_utilisateur/`, `.cache/shots`, `.cache/assets`, `.usine/`, worktrees. Chemin relatif au dépôt du jeu ou absolu |

@@ -1,0 +1,16 @@
+# Sans « / » final : ces chemins sont des liens symboliques dans les worktrees, et « x/ » ne correspond qu'à un dossier.
+# Outils et dépendances installés par tools/setup.sh
+/vendor
+/.bin
+/.venv
+/.cache
+/factory/node_modules/
+# État de l'usine (base durable, journaux, rapports)
+/.usine/
+# Godot
+/game/.godot/
+*.translation
+/game/export/
+# Divers
+.DS_Store
+*.log

@@ -1,0 +1,1094 @@
+// Le cœur de l'usine. Le CODE décide (quel ticket, quel ordre, quels contrôles, fusion ou correction) ; les agents Qwen
+// font le travail ouvert (écrire le code, relire, planifier). Chaque run avance par phases enregistrées dans la base
+// durable : un redémarrage reprend chaque run à sa phase, et retrouve ses conversations par requestId.
+import { EventEmitter } from "node:events";
+import { existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { basename, join, resolve } from "node:path";
+import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
+import { Harness, type Conversation, type ConversationId } from "@earendil-works/pi-durable";
+import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import { type AgentKit, type AgentSpec, createAgentKit } from "./agents.ts";
+import {
+  answersMessage, type AssetRequest, assetsMessage, type ConceptionHost, conceptionProblems, initialProject, type Phase, ProjectDoc, type ProjectState, sectionStatus,
+} from "./conception.ts";
+import { Git } from "./git.ts";
+import { createLocalModels, type ModelStatus, PROVIDER, probeModels } from "./llm.ts";
+import type { Manifest, ReviewerDef, Role } from "./manifest.ts";
+import {
+  type AgentInfo, Agents, FactorySettings, type MilestoneGate, Milestones, type ReviewResult, type Run, type RunPhase, Runs,
+  type Settings, Timeline, type TimelineEvent,
+} from "./state.ts";
+import { FACTORY_STATUSES, type Ticket, type TicketStore } from "./tickets.ts";
+import { readinessProblems, renderBody, type ToolHost, type Verdict, type WorkerReport } from "./tools.ts";
+import { fill, minutes, run, sleep, tail } from "./util.ts";
+import { sumUsage } from "./views.ts";
+
+const NOT_WORK = ["epic", "test_humain"];
+const clone = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
+
+/** Exclusion mutuelle simple pour les opérations git sur la branche principale. */
+class Mutex {
+  private last = Promise.resolve();
+  lock<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.last.then(fn, fn);
+    this.last = next.then(() => {}, () => {});
+    return next;
+  }
+}
+
+export class Factory extends EventEmitter {
+  harness!: Harness;
+  kit!: AgentKit;
+  readonly git: Git;
+  private runs = new Map<string, Run>();
+  private agents = new Map<number, AgentInfo>();
+  private reports = new Map<number, WorkerReport>();
+  private timeline: TimelineEvent[] = [];
+  private settings!: Settings;
+  private milestones = new Map<string, MilestoneGate>();
+  private driving = new Set<string>();
+  private mainLock = new Mutex();
+  private timer?: NodeJS.Timeout;
+  model: ModelStatus;
+  private closing = false;
+  private needsKickoff = false;
+  private project!: ProjectState;
+  private conceptionStarted = false;
+
+  constructor(readonly m: Manifest, readonly tickets: TicketStore) {
+    super();
+    this.setMaxListeners(100);
+    this.git = new Git(m);
+    this.model = { url: m.models.endpoint, ok: false, models: [], error: "pas encore vérifié" };
+  }
+
+  // ================================================================ ouverture et reprise
+
+  async open() {
+    mkdirSync(this.m.factory.data, { recursive: true });
+    const host: ToolHost = {
+      m: this.m,
+      tickets: this.tickets,
+      agentOf: (cid) => this.agents.get(cid),
+      runOf: (cid) => this.runOfConversation(cid),
+      recordReport: async (cid, report) => this.recordReport(cid, report),
+      recordVerdict: async (cid, verdict) => this.recordVerdict(cid, verdict),
+      event: (t, k, l, msg) => this.event(t, k, l, msg),
+      currentMilestone: () => this.currentMilestone() ?? this.m.tickets.milestones.find((x) => this.milestones.get(x.id)?.status !== "valide")?.id ?? null,
+    };
+    const chost: ConceptionHost = {
+      m: this.m,
+      state: () => this.project,
+      save: (mut) => this.saveProject(mut),
+      event: (k, l, msg) => this.event(null, k, l, msg),
+    };
+    this.kit = await createAgentKit(this.m, host, chost);
+    this.harness = await Harness.open(
+      await openNodeSqliteStorage(join(this.m.factory.data, "usine.sqlite")),
+      {
+        models: createLocalModels(this.m),
+        registry: this.kit.registry,
+        env: ({ cwd }) => new NodeExecutionEnv({ cwd: cwd ?? this.m.root }),
+        settings: {
+          progress: { partialIntervalMs: 250, outputIntervalMs: 250 },
+          toolExecution: "sequential",
+          retry: { maxRetries: 4 },
+          stream: { timeoutMs: 600_000 },
+        },
+        onReport: (r) => console.error("[durable]", r.kind, r.error instanceof Error ? r.error.message : r.error),
+      },
+      ctx,
+    );
+    this.settings = clone((await this.harness.snapshot(FactorySettings, ctx)) ?? { paused: false, parallel: null, pilotConversationId: null, controlConversationId: null });
+    for (const r of Object.values((await this.harness.snapshot(Runs, ctx))?.items ?? {})) this.runs.set(r.id, clone(r));
+    for (const a of Object.values((await this.harness.snapshot(Agents, ctx))?.items ?? {})) this.agents.set(a.conversationId, clone(a));
+    for (const g of Object.values((await this.harness.snapshot(Milestones, ctx))?.items ?? {})) this.milestones.set(g.id, clone(g));
+    this.timeline = clone((await this.harness.snapshot(Timeline, ctx))?.items ?? []);
+    this.project = { ...initialProject(), ...clone((await this.harness.snapshot(ProjectDoc, ctx)) ?? {}) };
+    await this.ensurePilot();
+    if (this.phase === "conception" || this.phase === "validation_conception") await this.ensureConcepteur();
+    if (this.phase === "production") this.needsKickoff = true; // requestId fixe : sans effet si déjà fait
+    this.harness.resume();
+    this.model = await probeModels(this.m);
+
+    // Tickets restés « dans l'usine » sans run actif (arrêt brutal pendant une transition) : retour à « prêt ».
+    for (const t of this.tickets.list())
+      if (FACTORY_STATUSES.includes(t.status) && !this.activeRunOf(t.id)) this.tickets.update(t.id, { status: "pret" }, "usine", "reprise après arrêt");
+    for (const r of this.runs.values()) if (r.status === "running") void this.drive(r.id);
+
+    this.tickets.on("created", (t: Ticket, _before: unknown, by?: string) => this.onTicketCreated(t, by));
+    this.tickets.on("changed", () => this.emitChanged());
+    this.tickets.watch();
+    this.event(null, "usine", "info", `usine ouverte : ${this.tickets.list().length} tickets, ${this.kit.apiSize} classes Godot indexées`);
+    this.timer = setInterval(() => void this.tick(), 3000);
+    void this.tick();
+  }
+
+  async close() {
+    this.closing = true;
+    clearInterval(this.timer);
+    this.tickets.close();
+    await this.kit.close();
+    await this.harness.close(ctx);
+  }
+
+  // ================================================================ état, événements
+
+  get paused() {
+    return this.settings.paused;
+  }
+  get parallel() {
+    return this.settings.parallel ?? this.m.factory.parallel;
+  }
+  get pilotId() {
+    return this.settings.pilotConversationId!;
+  }
+
+  private async saveSettings() {
+    await this.harness.commit(async (tx) => Object.assign(await tx.doc(FactorySettings), clone(this.settings)), ctx);
+    this.emitChanged();
+  }
+
+  async setPaused(paused: boolean) {
+    this.settings.paused = paused;
+    await this.saveSettings();
+    this.event(null, "usine", paused ? "warn" : "ok", paused ? "usine en pause (les runs en cours finissent)" : "usine relancée");
+  }
+
+  async setParallel(n: number) {
+    this.settings.parallel = Math.max(1, Math.min(8, Math.round(n)));
+    await this.saveSettings();
+  }
+
+  private changedTimer?: NodeJS.Timeout;
+  emitChanged() {
+    this.changedTimer ??= setTimeout(() => {
+      this.changedTimer = undefined;
+      this.emit("changed");
+    }, 250);
+  }
+
+  private timelineDirty?: NodeJS.Timeout;
+  event(ticketId: string | null, kind: string, level: TimelineEvent["level"], message: string) {
+    const e: TimelineEvent = { at: Date.now(), ticketId, kind, level, message };
+    this.timeline.push(e);
+    if (this.timeline.length > 500) this.timeline.splice(0, this.timeline.length - 500);
+    console.log(`[${level}] ${ticketId ?? "usine"} · ${message}`);
+    this.emit("timeline", e);
+    this.timelineDirty ??= setTimeout(() => {
+      this.timelineDirty = undefined;
+      if (this.closing) return;
+      void this.harness.commit(async (tx) => {
+        (await tx.doc(Timeline)).items = clone(this.timeline);
+      }, ctx);
+    }, 1000);
+  }
+
+  getTimeline() {
+    return this.timeline;
+  }
+  allRuns() {
+    return [...this.runs.values()].sort((a, b) => b.startedAt - a.startedAt);
+  }
+  runsOf(ticketId: string) {
+    return this.allRuns().filter((r) => r.ticketId === ticketId);
+  }
+  activeRunOf(ticketId: string) {
+    return this.allRuns().find((r) => r.ticketId === ticketId && r.status === "running");
+  }
+  agentInfo(cid: number) {
+    return this.agents.get(cid);
+  }
+  milestoneGates() {
+    return this.milestones;
+  }
+
+  private runOfConversation(cid: number): Run | undefined {
+    for (const r of this.runs.values())
+      if (r.worker.conversationId === cid || r.reviews.some((x) => x.conversationId === cid)) return r;
+    return undefined;
+  }
+
+  private async saveRun(r: Run) {
+    this.runs.set(r.id, r);
+    await this.harness.commit(async (tx) => {
+      (await tx.doc(Runs)).items[r.id] = clone(r);
+    }, ctx);
+    this.emitChanged();
+  }
+
+  private async setPhase(r: Run, phase: RunPhase) {
+    r.phase = phase;
+    r.phaseTimes[phase] = Date.now();
+    await this.saveRun(r);
+  }
+
+  // ================================================================ conversations
+
+  /** Crée une conversation d'agent exactement une fois : son id est enregistré par `attach` dans le même commit. */
+  private async newConversation(o: {
+    role: Role; title: string; ticketId: string | null; cwd: string; spec?: AgentSpec; thinking?: Ticket["thinking"];
+    attach: (cid: number) => void;
+  }): Promise<number> {
+    const cid = await this.harness.commit(async (tx) => {
+      const c = await tx.createConversation({ ownership: { kind: "ownerless" } });
+      await this.kit.configureNew(tx, Number(c.id), { role: o.role, spec: o.spec, cwd: o.cwd, thinking: o.thinking, title: o.title });
+      const info: AgentInfo = { conversationId: Number(c.id), role: o.role, title: o.title, ticketId: o.ticketId };
+      (await tx.doc(Agents)).items[String(c.id)] = info;
+      return Number(c.id);
+    }, ctx);
+    this.agents.set(cid, { conversationId: cid, role: o.role, title: o.title, ticketId: o.ticketId });
+    o.attach(cid);
+    return cid;
+  }
+
+  async conversation(cid: number): Promise<Conversation> {
+    const c = await this.harness.conversation(cid as ConversationId, ctx);
+    if (!c) throw new Error(`Conversation inconnue : ${cid}`);
+    return c;
+  }
+
+  /** Soumet (exactement une fois grâce au requestId) puis attend la réponse, au plus `timeoutMs`. */
+  private async ask(cid: number, content: string, requestId: string, timeoutMs: number): Promise<string> {
+    const c = await this.conversation(cid);
+    const submission = await c.submit({ type: "input", content, requestId, whenBusy: "followUp" }, ctx);
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<"timeout">((r) => (timer = setTimeout(() => r("timeout"), timeoutMs)));
+    const settled = await Promise.race([submission.wait(ctx), timeout]);
+    clearTimeout(timer);
+    if (settled === "timeout") {
+      await c.abort(ctx).catch(() => {});
+      return "timeout";
+    }
+    return settled.status === "done" ? "done" : `unanswered: ${(settled as { reason?: string }).reason ?? "?"}`;
+  }
+
+  // ================================================================ pilote
+
+  private async ensurePilot() {
+    if (this.settings.pilotConversationId && (await this.harness.conversation(this.settings.pilotConversationId as ConversationId, ctx))) return;
+    this.needsKickoff = true;
+    await this.newConversation({
+      role: "pilote",
+      title: "Pilote",
+      ticketId: null,
+      cwd: this.m.root,
+      attach: (cid) => (this.settings.pilotConversationId = cid),
+    });
+    await this.saveSettings();
+  }
+
+  /** Un événement pour le pilote : soumis une seule fois (requestId), mis en file s'il est occupé. */
+  async tellPilot(requestId: string, content: string) {
+    // Le superviseur n'entre en jeu qu'en production : avant, la conception et l'architecture sont l'affaire de l'humain.
+    if (this.phase !== "production") return void this.event(null, "pilote", "info", `message au pilote ignoré (phase ${this.phase})`);
+    const c = await this.conversation(this.pilotId);
+    await c.submit({ type: "input", content, requestId, whenBusy: "followUp" }, ctx);
+    this.emitChanged();
+  }
+
+  async pilotBusy(): Promise<boolean> {
+    const c = await this.conversation(this.pilotId);
+    const w = await c.watch(ctx, { min: 1, max: 2 });
+    try {
+      const live = (w.value.docs as Record<string, unknown>)["pi.live"] as { run?: unknown } | undefined;
+      return Boolean(live?.run);
+    } finally {
+      await w.stop();
+    }
+  }
+
+  private onTicketCreated(t: Ticket, by?: string) {
+    this.emitChanged();
+    if (by === "pilote" || by === "usine") return;
+    if (t.status === "brouillon" && !NOT_WORK.includes(t.type))
+      void this.tellPilot(
+        `nouveau:${t.id}`,
+        `Nouveau ticket ouvert par l'humain : ${t.id} « ${t.title} » (type ${t.type}${t.milestone ? `, jalon ${t.milestone}` : ""}).\n` +
+          `Lis-le (lire_ticket). S'il tient en 1 à 4 fichiers : réécris-le au format ouvrier et passe-le « pret » (modifier_ticket). ` +
+          `Sinon : passe-le en type epic et crée les tickets enfants (contrats d'abord, avec dependances et parent ${t.id}). ` +
+          `S'il manque une décision de design : demander_humain.`,
+      );
+  }
+
+  // ================================================================ projet : conception → architecture → production
+
+  get phase(): Phase {
+    return this.project.phase;
+  }
+  projectState(): ProjectState {
+    return this.project;
+  }
+
+  private async saveProject(mut: (s: ProjectState) => void) {
+    mut(this.project);
+    await this.harness.commit(async (tx) => Object.assign(await tx.doc(ProjectDoc), clone(this.project)), ctx);
+    this.emitChanged();
+  }
+
+  get concepteurId(): number | null {
+    return this.project.conceptionConversationId;
+  }
+
+  private async ensureConcepteur() {
+    const cid = this.project.conceptionConversationId;
+    if (cid && (await this.harness.conversation(cid as ConversationId, ctx))) return;
+    let created = 0;
+    await this.newConversation({
+      role: "concepteur", title: "Concepteur", ticketId: null, cwd: this.m.root,
+      attach: (id) => (created = id),
+    });
+    await this.saveProject((s) => (s.conceptionConversationId = created));
+    this.event(null, "conception", "info", "agent concepteur créé : l'entretien commence dès que le modèle répond");
+  }
+
+  private listDir(rel: string) {
+    const dir = join(this.m.root, rel);
+    return existsSync(dir) ? readdirSync(dir, { recursive: true }).map(String).filter((f) => !basename(f).startsWith(".") && statSync(join(dir, f)).isFile()) : [];
+  }
+
+  /** Premier message du concepteur (requestId fixe : envoyé une seule fois). */
+  private async conceptionKickoff() {
+    const refs = this.listDir("docs/reference");
+    const assets = this.listDir("assets_utilisateur");
+    await this.tellConcepteur(
+      "conception:demarrage",
+      `Nouveau projet : « ${this.m.project.name} »${this.m.project.description ? ` — ${this.m.project.description}` : ""}.\n\n` +
+        (refs.length
+          ? `L'humain a fourni des documents de référence (docs/reference/) : lis-les TOUS d'abord, puis pré-remplis la conception avec ce qu'ils disent et pose tes questions seulement sur ce qui manque, est ambigu ou à confirmer :\n${refs.map((f) => `- docs/reference/${f}`).join("\n")}\n\n`
+          : "Aucun document de référence : tout part de l'entretien.\n\n") +
+        (assets.length ? `Fichiers déjà fournis (assets_utilisateur/) :\n${assets.map((f) => `- assets_utilisateur/${f}`).join("\n")}\n\n` : "") +
+        `Commence l'entretien.`,
+    );
+  }
+
+  async tellConcepteur(requestId: string, content: string) {
+    const cid = this.project.conceptionConversationId;
+    if (!cid) throw new Error("Pas de concepteur pour ce projet.");
+    const c = await this.conversation(cid);
+    await c.submit({ type: "input", content, requestId, whenBusy: "followUp" }, ctx);
+    this.emitChanged();
+  }
+
+  conceptionView() {
+    const s = this.project;
+    return {
+      phase: s.phase,
+      conversationId: s.conceptionConversationId,
+      sections: sectionStatus(this.m),
+      jalons: this.m.tickets.milestones,
+      questions: s.questions,
+      assets: s.assets,
+      problemes: s.phase === "conception" ? conceptionProblems(this.m, s) : [],
+      submittedAt: s.submittedAt,
+      approvedAt: s.approvedAt,
+      rejections: s.rejections,
+      architectureTicket: s.architectureTicket,
+      references: this.listDir("docs/reference"),
+      fichiers: this.listDir("assets_utilisateur"),
+    };
+  }
+
+  private requirePhase(...ok: Phase[]) {
+    if (!ok.includes(this.phase)) throw new Error(`Impossible en phase « ${this.phase} ».`);
+  }
+
+  async answerQuestions(answers: Record<string, unknown>) {
+    this.requirePhase("conception");
+    const q = this.project.questions;
+    if (!q) throw new Error("Aucune question en attente.");
+    await this.saveProject((s) => (s.questions = null));
+    await this.tellConcepteur(`reponses:${q.askedAt}`, answersMessage(q, answers));
+  }
+
+  /** Enregistre un fichier envoyé par l'humain dans assets_utilisateur/ ; renvoie son chemin relatif au dépôt. */
+  saveUpload(name: string, data: Buffer): string {
+    const safe = basename(name).replace(/[^\w.\- ]+/g, "_").replace(/^\.+/, "") || "fichier";
+    const dir = join(this.m.root, "assets_utilisateur");
+    mkdirSync(dir, { recursive: true });
+    let file = safe;
+    for (let i = 2; existsSync(join(dir, file)); i++) file = safe.replace(/(\.[^.]*)?$/, `-${i}$1`);
+    writeFileSync(join(dir, file), data);
+    this.event(null, "assets", "info", `fichier reçu : assets_utilisateur/${file}`);
+    return `assets_utilisateur/${file}`;
+  }
+
+  async answerAssets(decisions: { id: string; decision: AssetRequest["decision"]; fichiers?: string[]; note?: string | null }[]) {
+    this.requirePhase("conception", "validation_conception");
+    for (const d of decisions) {
+      const a = this.project.assets.find((x) => x.id === d.id);
+      if (!a) throw new Error(`Asset inconnu : ${d.id}`);
+      if (d.decision === "fichier" && !(d.fichiers ?? a.fichiers).length) throw new Error(`${d.id} : envoie d'abord le fichier.`);
+    }
+    await this.saveProject((s) => {
+      for (const d of decisions) {
+        const a = s.assets.find((x) => x.id === d.id)!;
+        a.decision = d.decision;
+        if (d.fichiers) a.fichiers = d.fichiers;
+        if (d.note !== undefined) a.note = d.note;
+      }
+    });
+    const touched = this.project.assets.filter((a) => decisions.some((d) => d.id === a.id));
+    if (this.phase === "conception") await this.tellConcepteur(`assets:${Date.now()}`, assetsMessage(touched));
+  }
+
+  async conceptionMessage(text: string) {
+    this.requirePhase("conception", "validation_conception");
+    if (this.phase === "validation_conception") await this.saveProject((s) => (s.phase = "conception"));
+    await this.tellConcepteur(`humain:${Date.now()}`, `Message de l'humain : ${text}`);
+  }
+
+  async rejectConception(note: string) {
+    this.requirePhase("validation_conception");
+    if (!note.trim()) throw new Error("Dis ce qui ne va pas (note obligatoire).");
+    await this.saveProject((s) => {
+      s.phase = "conception";
+      s.rejections.push(note.trim());
+    });
+    this.event(null, "conception", "warn", `conception refusée : ${note}`);
+    await this.tellConcepteur(
+      `refus:${this.project.rejections.length}`,
+      `L'humain refuse la conception : « ${note.trim()} ».\nCorrige les sections concernées (pose des questions si besoin), puis soumets à nouveau.`,
+    );
+  }
+
+  /** Approbation humaine : la conception est commitée, puis le ticket d'architecture est créé (il passe en premier). */
+  async approveConception(note: string | null) {
+    this.requirePhase("validation_conception");
+    await this.mainLock.lock(() =>
+      this.git.commitPaths(["docs", "usine.yaml", "assets_utilisateur"], `Conception approuvée${note ? ` : ${note}` : ""}`),
+    );
+    const t = this.tickets.create(
+      {
+        title: "Architecture du jeu : fondations, contrats, plan",
+        type: "architecture",
+        status: "pret",
+        priority: 1,
+        milestone: null, // l'architecture précède les jalons : elle ne doit pas compter comme travail de M1
+        files: ["game/", "docs/architecture.md", "docs/plan.md", "skills/"],
+        thinking: "high",
+        assignee: "ouvrier",
+        body: renderBody({
+          contexte:
+            `La conception de « ${this.m.project.name} » est approuvée par l'humain : docs/conception/ (commence par 00-resume.md, puis chaque section et 11-jalons.md). ` +
+            `Les fichiers fournis par l'humain sont dans assets_utilisateur/ ; ses documents de référence (parfois du code d'exemple réutilisable) dans docs/reference/. Ce ticket pose les fondations sur lesquelles les ouvriers suivants coderont, ticket par ticket (1 à 4 fichiers chacun).` +
+            (note ? `\n\nNote de l'humain à l'approbation : ${note}` : ""),
+          contrats:
+            "Toi seul peux toucher game/src/core/ et game/project.godot. Après toi, chaque ticket ne touche que ses fichiers : tout ce qui est partagé (types, signaux, constantes, autoloads, actions d'entrée, couches physiques) doit exister à la fin de ce ticket.",
+          comportement: [
+            "Lis toute la conception et les skills qui concernent les choix techniques (outil skill).",
+            "Écris docs/architecture.md : modules (dossier, rôle, dépendances), scènes principales et leur arbre de nœuds, flux de données, signaux du bus Events, autoloads, couches et masques physiques, actions d'entrée, extension choisie pour chaque besoin (Jolt, Terrain3D ou Voxel Tools, LimboAI, Recast, Effekseer…) et pourquoi, conventions de nommage.",
+            "Crée les contrats dans game/src/core/ : class_name, enums, Resources de configuration avec les valeurs chiffrées de la conception, signaux dans events.gd, actions d'entrée dans project.godot. Chaque fonction publique typée ; les corps non triviaux peuvent rester des stubs qui renvoient une valeur neutre.",
+            "Fais de game/src/main.tscn une scène de démarrage minimale qui instancie le monde du premier jalon (même vide) sans erreur.",
+            "Écris les tests GUT des contrats (game/tests/unit/test_*.gd) : types, valeurs de configuration, signaux présents.",
+            "Écris docs/plan.md : pour chaque jalon, la liste ordonnée des tickets à venir (titre, type, fichiers, dépendances), contrats d'abord. Le pilote s'en servira pour créer les tickets.",
+            "Si un patron revient souvent dans ce jeu (ex. comment ajouter un ennemi), écris un skill de projet dans skills/<nom>.md (en-tête YAML titre, description, fichiers).",
+          ],
+          contraintes: [
+            "Godot 4.8, GDScript typé statiquement, avertissements = erreurs.",
+            "Ne code pas le gameplay : seulement ce qui est partagé, plus le squelette qui démarre.",
+            "Les chiffres viennent de la conception ; s'il en manque un, choisis et note-le dans docs/architecture.md « (choix de l'architecte) ».",
+          ],
+          criteres: [
+            "tools/check.sh passe (import, scripts, tests, gdlint)",
+            "docs/architecture.md et docs/plan.md existent et couvrent tous les jalons",
+            "chaque signal, type et action d'entrée cité dans docs/architecture.md existe dans le code",
+          ],
+          tests: ["game/tests/unit/test_contrats.gd (ou plusieurs fichiers test_*.gd) : les contrats existent et ont les valeurs de la conception"],
+          pieces_jointes: ["docs/conception/", "docs/reference/", "assets_utilisateur/"],
+        }),
+      },
+      "usine",
+    );
+    await this.saveProject((s) => {
+      s.phase = "architecture";
+      s.approvedAt = Date.now();
+      s.architectureTicket = t.id;
+    });
+    await this.git.commitTickets(`tickets : ${t.id} architecture`);
+    this.event(t.id, "conception", "ok", `conception approuvée : ${t.id} (architecture) lancé en premier`);
+  }
+
+  /** L'architecture fusionnée : la production commence, le pilote planifie le premier jalon. */
+  private async checkArchitecture() {
+    const id = this.project.architectureTicket;
+    const t = id ? this.tickets.get(id) : undefined;
+    if (!t || t.status !== "termine") return;
+    await this.saveProject((s) => (s.phase = "production"));
+    this.kit.skills.reload(); // l'architecte a pu ajouter des skills de projet
+    this.needsKickoff = true;
+    this.event(null, "usine", "ok", "architecture fusionnée : production, le pilote planifie le premier jalon");
+  }
+
+  // ================================================================ répartiteur
+
+  private ticking = false;
+  private async tick() {
+    if (this.ticking || this.closing) return;
+    this.ticking = true;
+    try {
+      this.model = await probeModels(this.m);
+      await this.checkMilestones();
+      if (this.phase === "conception" && this.model.ok && !this.conceptionStarted) {
+        this.conceptionStarted = true;
+        await this.conceptionKickoff();
+      }
+      if (this.phase === "architecture") await this.checkArchitecture();
+      if (this.needsKickoff && this.model.ok && this.phase === "production") {
+        // Attend que le modèle réponde : un premier message perdu ne serait jamais renvoyé (requestId).
+        this.needsKickoff = false;
+        await this.kickoff();
+      }
+      if (this.settings.paused || !this.model.ok) return;
+      // Pas de ticket pendant la conception ; seulement l'architecture tant qu'elle n'est pas fusionnée.
+      if (this.phase === "conception" || this.phase === "validation_conception") return;
+      const active = this.allRuns().filter((r) => r.status === "running");
+      let free = this.parallel - active.length;
+      if (free <= 0) return;
+      const busyFiles = active.flatMap((r) => this.tickets.get(r.ticketId)?.files ?? []);
+      const current = this.currentMilestone();
+      const order = this.m.tickets.milestones.map((x) => x.id);
+      const candidates = this.tickets
+        .list()
+        .filter((t) => t.status === "pret" && !NOT_WORK.includes(t.type) && !this.activeRunOf(t.id))
+        .filter((t) => this.phase === "production" || t.type === "architecture")
+        .filter((t) => this.tickets.blockedBy(t).length === 0)
+        .filter((t) => !this.m.factory.milestoneGate || !t.milestone || !current || order.indexOf(t.milestone) <= order.indexOf(current))
+        .sort((a, b) => a.priority - b.priority || a.id.localeCompare(b.id, "fr", { numeric: true }));
+      for (const t of candidates) {
+        if (free <= 0) break;
+        if (t.files.some((f) => busyFiles.some((b) => b === f || f.startsWith(b) || b.startsWith(f)))) continue;
+        const problems = readinessProblems(this.m, t, this.tickets);
+        if (problems.length) {
+          this.tickets.update(t.id, { status: "brouillon" }, "usine", `pas prêt : ${problems.join(" ; ")}`);
+          void this.tellPilot(`incomplet:${t.id}:${t.updated}`, `${t.id} était « pret » mais l'usine l'a refusé :\n- ${problems.join("\n- ")}\nCorrige-le (modifier_ticket) puis repasse-le « pret ».`);
+          continue;
+        }
+        busyFiles.push(...t.files);
+        free--;
+        await this.startRun(t);
+      }
+    } catch (e) {
+      this.event(null, "usine", "error", `répartiteur : ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      this.ticking = false;
+      this.emitChanged();
+    }
+  }
+
+  /** Premier jalon (dans l'ordre de usine.yaml) qui a des tickets et n'est pas validé. */
+  currentMilestone(): string | null {
+    for (const ms of this.m.tickets.milestones) {
+      const has = this.tickets.list().some((t) => t.milestone === ms.id && !NOT_WORK.includes(t.type));
+      if (has && this.milestones.get(ms.id)?.status !== "valide") return ms.id;
+    }
+    return null;
+  }
+
+  private async saveMilestone(g: MilestoneGate) {
+    this.milestones.set(g.id, g);
+    await this.harness.commit(async (tx) => {
+      (await tx.doc(Milestones)).items[g.id] = clone(g);
+    }, ctx);
+  }
+
+  /** Jalon dont tous les tickets de travail sont terminés : test humain (et vérification visuelle par le pilote). */
+  private async checkMilestones() {
+    if (this.phase !== "production") return;
+    for (const ms of this.m.tickets.milestones) {
+      const work = this.tickets.list().filter((t) => t.milestone === ms.id && !NOT_WORK.includes(t.type));
+      if (!work.length) continue;
+      const gate = this.milestones.get(ms.id) ?? { id: ms.id, status: "a_venir", ticketId: null };
+      const allDone = work.every((t) => ["termine", "abandonne"].includes(t.status)) && work.some((t) => t.status === "termine");
+      if (gate.status === "test_humain" && gate.ticketId) {
+        const t = this.tickets.get(gate.ticketId);
+        if (t?.status === "termine") {
+          await this.saveMilestone({ ...gate, status: "valide" });
+          this.event(null, "jalon", "ok", `jalon ${ms.id} validé par l'humain`);
+          await this.askPlan(ms.id);
+        }
+        continue;
+      }
+      if (gate.status === "valide") continue;
+      if (!allDone) {
+        if (gate.status !== "en_cours" && work.some((t) => t.status !== "brouillon")) await this.saveMilestone({ ...gate, status: "en_cours" });
+        continue;
+      }
+      if (!this.m.factory.milestoneGate) {
+        await this.saveMilestone({ ...gate, status: "valide" });
+        await this.askPlan(ms.id);
+        continue;
+      }
+      const t = this.tickets.create(
+        {
+          title: `Test humain ${ms.id} : ${ms.title}`, type: "test_humain", status: "test_humain", milestone: ms.id, assignee: "humain",
+          body: `## À tester\nLe pilote complète le journal : résumé du jalon en 5 lignes et liste de choses précises à essayer.\n\n## Objectif\n${ms.objectif ?? ms.title}\n\n## Critères de sortie\n${(ms.sortie ?? []).map((c) => `- [ ] ${c}`).join("\n") || "- [ ] voir docs/conception/11-jalons.md"}\n`,
+        },
+        "usine",
+      );
+      await this.saveMilestone({ ...gate, status: "test_humain", ticketId: t.id });
+      this.event(t.id, "jalon", "ok", `jalon ${ms.id} terminé : test humain ${t.id}`);
+      await this.tellPilot(
+        `jalon:${ms.id}`,
+        `Le jalon ${ms.id} (${ms.title}) est terminé : ${work.length} tickets. Fais la vérification de fin de jalon :\n` +
+          `1. Relis les critères de sortie de ${ms.id} (docs/conception/11-jalons.md) : pour chacun, dis comment il est vérifié (test, capture, ou à essayer par l'humain).\n` +
+          `2. Regarde les captures des scénarios standard (read sur les PNG de .cache/shots/, ou demande-les dans un ticket si un scénario manque).\n` +
+          `3. Ajoute au journal de ${t.id} (commenter_ticket) un résumé du jalon en 5 lignes, puis la liste des choses précises que l'humain doit essayer (touches, endroits, valeurs attendues).\n` +
+          `4. Si un défaut est visible, crée un ticket correctif du jalon ${ms.id}.`,
+      );
+    }
+  }
+
+  /** Après la validation d'un jalon : le pilote planifie le suivant (une seule fois par jalon). */
+  private async askPlan(validated: string) {
+    const order = this.m.tickets.milestones;
+    const i = order.findIndex((x) => x.id === validated);
+    const next = order[i + 1];
+    if (!next) return this.event(null, "jalon", "ok", "dernier jalon validé : le plan est terminé");
+    await this.tellPilot(
+      `planifier:${next.id}`,
+      `Le jalon ${validated} est validé par l'humain. Planifie maintenant le jalon ${next.id} (${next.title}) :\n` +
+        `1. Relis sa section dans docs/conception/11-jalons.md, docs/architecture.md et les sections de conception concernées.\n` +
+        `2. Lis les tickets existants de ${next.id} (lister_tickets jalon=${next.id}) : complète-les, ne crée pas de doublon.\n` +
+        `3. Crée les tickets manquants, contrats d'abord, avec leurs dépendances. Termine par la liste des tickets prêts.`,
+    );
+  }
+
+  /** Au premier démarrage : le pilote prend connaissance du projet et complète le jalon courant. */
+  private async kickoff() {
+    const current = this.currentMilestone() ?? this.m.tickets.milestones[0]?.id;
+    await this.tellPilot(
+      "demarrage",
+      `La conception est approuvée et l'architecture est fusionnée : la production commence. Jalon courant : ${current}.\n` +
+        `1. Lis docs/conception/00-resume.md, docs/architecture.md, docs/plan.md (s'il existe) puis la section ${current} de docs/conception/11-jalons.md.\n` +
+        `2. lister_tickets : des tickets existent peut-être déjà. Relis les « brouillon » et les « pret » du jalon ${current}.\n` +
+        `3. Complète le jalon : crée seulement les tickets manquants (contrats d'abord), corrige les brouillons, passe « pret » ce qui est autonome.\n` +
+        `Ne touche pas aux tickets déjà « pret » qui sont corrects. Termine par un résumé en 10 lignes maximum.`,
+    );
+  }
+
+  // ================================================================ un run
+
+  async startRun(t: Ticket) {
+    const attempt = t.attempts + 1;
+    const id = `${t.id}#${attempt}`;
+    const previous = this.runsOf(t.id).find((r) => r.status !== "running");
+    const rm = this.m.models.roles.ouvrier;
+    const r: Run = {
+      id, ticketId: t.id, attempt, phase: "preparation", status: "running", startedAt: Date.now(), endedAt: null,
+      phaseTimes: { preparation: Date.now() }, base: "", branch: `t/${t.id}`, worktree: this.git.worktreeDir(t.id),
+      worker: { conversationId: null, model: rm.model, thinking: t.thinking ?? rm.thinking }, workerOutcome: null, gates: [],
+      scope: null, reviews: [], captures: [], error: null, feedback: previous?.status === "ko" ? previous.feedback : null,
+      tokens: { input: 0, output: 0 }, stopRequested: false,
+    };
+    this.tickets.update(t.id, { status: "en_cours", attempts: attempt, assignee: "ouvrier" }, "usine", `tentative ${attempt}/${this.m.factory.maxAttempts}`);
+    await this.saveRun(r);
+    this.event(t.id, "run", "info", `${t.id} lancé (tentative ${attempt}) : ${t.title}`);
+    void this.drive(id);
+  }
+
+  async stop(ticketId: string) {
+    const r = this.activeRunOf(ticketId);
+    if (!r) return;
+    r.stopRequested = true;
+    await this.saveRun(r);
+    for (const cid of [r.worker.conversationId, ...r.reviews.map((x) => x.conversationId)])
+      if (cid) await (await this.conversation(cid)).abort(ctx).catch(() => {});
+  }
+
+  /** Fait avancer un run de phase en phase. Rejouable : chaque phase est idempotente. */
+  private async drive(runId: string) {
+    if (this.driving.has(runId)) return;
+    this.driving.add(runId);
+    try {
+      for (;;) {
+        const r = this.runs.get(runId)!;
+        if (r.status !== "running" || this.closing) return;
+        if (r.stopRequested) return await this.finish(r, "aborted", "arrêté par l'humain");
+        const t = this.tickets.get(r.ticketId);
+        if (!t) return await this.finish(r, "aborted", "ticket supprimé");
+        switch (r.phase) {
+          case "preparation": await this.phasePrepare(r, t); break;
+          case "travail": await this.phaseWork(r, t); break;
+          case "controles": await this.phaseGates(r, t); break;
+          case "relecture": await this.phaseReview(r, t); break;
+          case "integration": await this.phaseIntegrate(r, t); break;
+          default: return;
+        }
+      }
+    } catch (e) {
+      const r = this.runs.get(runId)!;
+      const msg = e instanceof Error ? e.message : String(e);
+      // À l'arrêt, le run reste « running » à sa phase : il reprendra au prochain démarrage.
+      if (!this.closing) {
+        this.event(r.ticketId, "run", "error", `erreur de l'usine (${r.phase}) : ${msg}`);
+        await this.factoryError(r, `Erreur de l'usine pendant « ${r.phase} » : ${msg}`);
+      }
+    } finally {
+      this.driving.delete(runId);
+      this.emitChanged();
+    }
+  }
+
+  private async phasePrepare(r: Run, t: Ticket) {
+    r.base ||= await this.git.head();
+    // Première tentative : on repart de la base. Tentatives suivantes : on garde le travail déjà fait sur la branche.
+    r.worktree = await this.git.prepareWorktree(t.id, r.base, r.attempt === 1 || !r.feedback);
+    if (r.attempt > 1 && r.feedback) r.base = (await run(`git merge-base HEAD ${await this.git.branch()}`, { cwd: r.worktree })).out.trim() || r.base;
+    await this.setPhase(r, "travail");
+  }
+
+  private ticketForAgent(t: Ticket) {
+    const body = t.body.replace(/\n## Journal\s*\n[\s\S]*$/, "").trim();
+    return `# ${t.id} : ${t.title}\nType : ${t.type}${t.milestone ? ` · Jalon : ${t.milestone}` : ""}\n\n## Fichiers autorisés\n${t.files.map((f) => `- \`${f}\``).join("\n")}\n\n${body}`;
+  }
+
+  /** Skills de la spécialité et ceux qui correspondent aux fichiers ou au texte du ticket : les plus utiles en entier. */
+  private skillsBrief(t: Ticket): string {
+    const base = this.m.agents.specialites[t.type]?.skills ?? [];
+    const ids = this.kit.skills.forTicket(base, t.files, `${t.title}\n${t.body}`);
+    if (!ids.length) return "";
+    const full = ids.slice(0, 3);
+    const rest = ids.slice(3);
+    return (
+      `\n## Skills pour ce ticket (vérifiés pour Godot 4.8 et les extensions installées : ils priment sur ta mémoire)\n${this.kit.skills.render(full)}\n` +
+      (rest.length ? `\nÀ charger aussi avec l'outil skill si utile : ${rest.join(", ")}.\n` : "")
+    );
+  }
+
+  private async phaseWork(r: Run, t: Ticket) {
+    if (!r.worker.conversationId)
+      await this.newConversation({
+        role: "ouvrier", title: `Ouvrier ${r.id}`, ticketId: t.id, cwd: r.worktree, thinking: t.thinking, spec: { type: t.type },
+        attach: (cid) => (r.worker.conversationId = cid),
+      });
+    await this.saveRun(r);
+    const brief =
+      `Tentative ${r.attempt}/${this.m.factory.maxAttempts}. Ton dossier de travail est le worktree ${r.worktree} (chemins relatifs à ce dossier).\n` +
+      (r.feedback
+        ? `\n## Retour de la tentative précédente — corrige SEULEMENT ceci\nLa branche contient déjà le travail précédent : ne repars pas de zéro.\n${r.feedback}\n`
+        : "") +
+      `\n${this.ticketForAgent(t)}\n${this.skillsBrief(t)}\nTu as terminé quand run_check passe. Termine par l'outil rapport.`;
+    this.event(t.id, "ouvrier", "info", `ouvrier au travail (conversation ${r.worker.conversationId})`);
+    r.workerOutcome = await this.ask(r.worker.conversationId!, brief, `run:${r.id}:travail`, this.m.factory.workerTimeoutMin * 60_000);
+    if (r.stopRequested) return;
+    await this.git.commitWork(r.worktree, `${t.id} : travail de l'ouvrier, tentative ${r.attempt} (non relu)`);
+    const report = this.reports.get(r.worker.conversationId!);
+    if (r.workerOutcome === "timeout") {
+      this.event(t.id, "ouvrier", "warn", `délai de ${this.m.factory.workerTimeoutMin} min dépassé`);
+    } else if (report?.bloque) {
+      return this.fail(r, `L'ouvrier s'est déclaré bloqué : ${report.bloque}`, `L'ouvrier précédent était bloqué :\n${report.bloque}`);
+    }
+    await this.setPhase(r, "controles");
+  }
+
+  private async phaseGates(r: Run, t: Ticket) {
+    this.tickets.update(t.id, { status: "verification" }, "usine");
+    const changed = (await this.git.changedFiles(r.worktree, r.base)).filter((f) => !f.startsWith(".cache/") && !f.startsWith(".usine/"));
+    const allowed = t.files.flatMap((f) => [f, `${f}.uid`, `${f}.import`]);
+    const outOfScope = this.git.outOfScope(changed, allowed, t.type);
+    r.scope = { changed, outOfScope };
+    r.gates = [];
+    if (changed.length === 0) return this.fail(r, "Aucun fichier modifié.", "Ta tentative précédente n'a modifié aucun fichier. Implémente le ticket.");
+    if (outOfScope.length)
+      return this.fail(
+        r,
+        `Hors périmètre : ${outOfScope.join(", ")}`,
+        `Fichiers modifiés hors de « Fichiers autorisés » (annule ces changements, ils sont interdits) :\n${outOfScope.map((f) => `- ${f}`).join("\n")}`,
+      );
+    const logDir = join(this.m.factory.data, "logs", r.id.replace("#", "-"));
+    for (const g of this.m.gates) {
+      if (g.when === "captures" && t.captures.length === 0) continue;
+      const shotsDir = g.produces ? resolve(r.worktree, fill(g.produces, { ticket: t.id })) : null;
+      const cmd = fill(g.run, { captures: t.captures.map((c) => JSON.stringify(c)).join(" "), ticket: t.id, out: JSON.stringify(shotsDir ?? "") });
+      const logPath = join(logDir, `${g.id}.log`);
+      this.event(t.id, "controle", "info", `contrôle ${g.id}…`);
+      const res = await run(cmd, { cwd: r.worktree, timeoutMs: g.timeout_s * 1000, logFile: logPath });
+      r.gates.push({ name: g.id, ok: res.code === 0, durationMs: res.durationMs, excerpt: tail(res.out, 40), logPath });
+      if (shotsDir && existsSync(shotsDir)) r.captures = readdirSync(shotsDir).filter((f) => f.endsWith(".png")).map((f) => join(shotsDir, f));
+      await this.saveRun(r);
+      if (res.code !== 0)
+        return this.fail(
+          r,
+          `Contrôle « ${g.label} » en échec${res.timedOut ? " (délai dépassé)" : ""}.`,
+          `Le contrôle « ${g.label} » (${g.run}) échoue${res.timedOut ? " : délai dépassé, cherche une boucle infinie" : ""}. Sortie :\n\`\`\`\n${tail(res.out, 50)}\n\`\`\``,
+        );
+      this.event(t.id, "controle", "ok", `contrôle ${g.id} OK (${minutes(res.durationMs)})`);
+    }
+    await this.setPhase(r, "relecture");
+  }
+
+  private reviewersFor(t: Ticket): ReviewerDef[] {
+    return this.m.agents.relecteurs.filter(
+      (rv) =>
+        (!rv.types || rv.types.includes(t.type)) &&
+        (!rv.labels || rv.labels.some((l) => t.labels.includes(l))) &&
+        (rv.when !== "captures" || t.captures.length > 0),
+    );
+  }
+
+  private async phaseReview(r: Run, t: Ticket) {
+    this.tickets.update(t.id, { status: "revue" }, "usine");
+    const reviewers = this.reviewersFor(t);
+    if (!reviewers.length) return this.setPhase(r, "integration");
+    const diff = await this.git.diff(r.worktree, r.base);
+    const report = r.worker.conversationId ? this.reports.get(r.worker.conversationId) : undefined;
+    const material =
+      `${this.ticketForAgent(t)}\n\n## Résultat des contrôles automatiques\n${r.gates.map((g) => `- ${g.name} : ${g.ok ? "OK" : "KO"}`).join("\n")}\n` +
+      `\n## Rapport de l'ouvrier\n${report ? `${report.fait}\nHypothèses : ${report.hypotheses.join(" ; ") || "aucune"}\nIncertain : ${report.incertain.join(" ; ") || "rien"}` : "(pas de rapport)"}\n` +
+      (r.captures.length ? `\n## Captures (ouvre-les avec read)\n${r.captures.map((c) => `- ${c}`).join("\n")}\n` : "") +
+      `\n## Diff (base ${r.base.slice(0, 8)})\n\`\`\`diff\n${diff.length > 80_000 ? `${diff.slice(0, 80_000)}\n… (tronqué : lis les fichiers dans le worktree)` : diff}\n\`\`\`\n` +
+      `\nLe worktree est ton dossier de travail (lecture seule). Termine par l'outil verdict.`;
+
+    await Promise.all(
+      reviewers.map(async (rv) => {
+        let rr = r.reviews.find((x) => x.reviewer === rv.id);
+        if (rr?.status === "done") return;
+        if (!rr) {
+          rr = { reviewer: rv.id, label: rv.label, conversationId: null, status: "running", verdict: null, points: [], summary: null };
+          r.reviews.push(rr);
+        }
+        const res = rr;
+        if (!res.conversationId)
+          await this.newConversation({
+            role: "relecteur", title: `${rv.label} ${r.id}`, ticketId: t.id, cwd: r.worktree, spec: { reviewer: rv, type: t.type },
+            attach: (cid) => (res.conversationId = cid),
+          });
+        await this.saveRun(r);
+        const timeout = this.m.factory.reviewerTimeoutMin * 60_000;
+        await this.ask(res.conversationId!, material, `run:${r.id}:relecture:${rv.id}`, timeout);
+        if (res.status === "running" && !r.stopRequested)
+          await this.ask(res.conversationId!, "Tu n'as pas appelé l'outil verdict. Appelle-le maintenant.", `run:${r.id}:relecture:${rv.id}:relance`, timeout);
+        if (res.status === "running") {
+          res.status = "failed";
+          res.summary = "aucun verdict rendu";
+        }
+        await this.saveRun(r);
+        this.event(t.id, "relecture", res.verdict === "correction" ? "warn" : res.status === "failed" ? "warn" : "ok", `${rv.label} : ${res.verdict ?? res.status}${res.summary ? ` — ${res.summary}` : ""}`);
+      }),
+    );
+    if (r.stopRequested) return;
+    const blocking = r.reviews.flatMap((x) =>
+      x.points.filter((p) => !p.ok && (p.bloquant || this.m.agents.reviewPolicy === "unanime")).map((p) => ({ ...p, by: x.label })),
+    );
+    const failed = r.reviews.filter((x) => x.status === "failed");
+    if (failed.length === r.reviews.length) return this.fail(r, "Aucun relecteur n'a rendu de verdict.", null, true);
+    if (blocking.length)
+      return this.fail(
+        r,
+        `Relecture : ${blocking.length} point(s) bloquant(s).`,
+        blocking.map((p, i) => `- Défaut ${i + 1} (${p.by}) : ${p.texte}${p.fichier ? `\n  Où : ${p.fichier}` : ""}`).join("\n"),
+      );
+    await this.setPhase(r, "integration");
+  }
+
+  private async phaseIntegrate(r: Run, t: Ticket) {
+    if (!this.m.factory.autoMerge) {
+      this.tickets.update(t.id, { status: "test_humain", assignee: "humain" }, "usine", "contrôles et relectures verts : fusion manuelle demandée");
+      return this.finish(r, "ok", null, false);
+    }
+    await this.mainLock.lock(async () => {
+      const dirty = await this.git.dirtyOutsideTickets();
+      if (dirty.length) throw new Error(`la branche principale a des changements non commités (${dirty.slice(0, 5).join(", ")}) : commite-les ou annule-les, puis relance le ticket`);
+      const before = await this.git.head(r.worktree);
+      const merge = await this.git.mergeMainInto(r.worktree);
+      if (!merge.ok) return void (await this.fail(r, `Conflit avec la branche principale : ${merge.conflict}`, `Conflit de fusion avec la branche principale sur : ${merge.conflict}. Reprends ces fichiers à partir de leur version actuelle.`, false, true));
+      if ((await this.git.head(r.worktree)) !== before) {
+        const check = this.m.gates.find((g) => g.id === "check");
+        if (check) {
+          const res = await run(check.run, { cwd: r.worktree, timeoutMs: check.timeout_s * 1000, logFile: join(this.m.factory.data, "logs", r.id.replace("#", "-"), "check-apres-fusion.log") });
+          r.gates.push({ name: "check après fusion", ok: res.code === 0, durationMs: res.durationMs, excerpt: tail(res.out, 40), logPath: "" });
+          if (res.code !== 0) return void (await this.fail(r, "La vérification échoue une fois la branche principale fusionnée.", `Après fusion de la branche principale, la vérification échoue :\n\`\`\`\n${tail(res.out, 50)}\n\`\`\``));
+        }
+      }
+      this.tickets.update(t.id, { status: "termine", assignee: null }, "usine", `fusionné (${r.id})`);
+      await this.git.commitTickets(`tickets : ${t.id} terminé`);
+      await this.git.integrate(t.id, t.title);
+      await this.git.removeWorktree(t.id, true);
+      await this.finish(r, "ok", null);
+      this.event(t.id, "fusion", "ok", `${t.id} fusionné en ${minutes(Date.now() - r.startedAt)} (tentative ${r.attempt})`);
+    });
+  }
+
+  // ================================================================ issues
+
+  private async finish(r: Run, status: Run["status"], error: string | null, final = true) {
+    r.status = status;
+    r.error = error;
+    r.endedAt = Date.now();
+    r.phase = status === "ok" ? "fini" : "echec";
+    r.tokens = await this.tokensOf(r);
+    await this.saveRun(r);
+    if (status === "aborted") {
+      const t = this.tickets.get(r.ticketId);
+      if (t && FACTORY_STATUSES.includes(t.status)) this.tickets.update(t.id, { status: "bloque", assignee: "humain" }, "usine", error ?? "arrêté");
+      this.event(r.ticketId, "run", "warn", `${r.id} arrêté : ${error}`);
+    }
+    void final;
+  }
+
+  /**
+   * Échec d'une tentative : retour d'information précis pour la suivante, ou blocage après le maximum.
+   * `noCharge` : la faute n'est pas celle de l'ouvrier (relecteurs muets) — la tentative ne compte pas.
+   */
+  /**
+   * Une erreur de l'usine (git, disque, outil) n'est pas la faute de l'ouvrier : pas de tentative décomptée, et le ticket
+   * passe « bloque » pour l'humain (le relancer après correction), sans boucler ni déranger le pilote.
+   */
+  private async factoryError(r: Run, error: string) {
+    r.feedback = null;
+    await this.finish(r, "ko", error);
+    const t = this.tickets.get(r.ticketId);
+    if (!t) return;
+    this.tickets.update(t.id, { status: "bloque", assignee: "humain", attempts: Math.max(0, t.attempts - 1) }, "usine", `${error} — corrige puis « Relancer ».`);
+  }
+
+  private async fail(r: Run, error: string, feedback: string | null, noCharge = false, keepWorktree = true) {
+    r.feedback = feedback;
+    await this.finish(r, "ko", error);
+    const t = this.tickets.get(r.ticketId);
+    if (!t) return;
+    if (noCharge) this.tickets.update(t.id, { attempts: Math.max(0, t.attempts - 1) }, "usine");
+    const attempts = this.tickets.require(t.id).attempts;
+    if (attempts >= this.m.factory.maxAttempts && this.phase !== "production") {
+      this.tickets.update(t.id, { status: "bloque", assignee: "humain" }, "usine", `échec après ${attempts} tentatives : ${error} — corrige ou précise le ticket, puis « Relancer ».`);
+      this.event(t.id, "run", "error", `${t.id} bloqué après ${attempts} tentatives : ${error}`);
+    } else if (attempts >= this.m.factory.maxAttempts) {
+      this.tickets.update(t.id, { status: "bloque", assignee: "pilote" }, "usine", `échec après ${attempts} tentatives : ${error}`);
+      this.event(t.id, "run", "error", `${t.id} bloqué après ${attempts} tentatives : ${error}`);
+      await this.tellPilot(
+        `bloque:${t.id}:${attempts}`,
+        `${t.id} « ${t.title} » a échoué ${attempts} fois. Dernière erreur : ${error}\n${feedback ? `Détail :\n${feedback}\n` : ""}` +
+          `Replanifie : découpe-le en tickets plus petits (contrat d'abord, exemples chiffrés), ou précise le ticket et repasse-le « pret » ` +
+          `(remets aussi ses tentatives à zéro en le recréant si nécessaire), ou demander_humain si c'est un problème de design.`,
+      );
+    } else {
+      this.tickets.update(t.id, { status: "pret" }, "usine", `tentative ${attempts} en échec : ${error}`);
+      this.event(t.id, "run", "warn", `${r.id} en échec : ${error}`);
+    }
+    void keepWorktree;
+  }
+
+  private async recordReport(cid: number, report: WorkerReport) {
+    this.reports.set(cid, report);
+    const r = this.runOfConversation(cid);
+    if (!r) return;
+    const dir = join(this.m.factory.data, "reports");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, `${r.id.replace("#", "-")}.md`),
+      `# Rapport ${r.id}\n\n${report.fait}\n\n## Hypothèses\n${report.hypotheses.map((h) => `- ${h}`).join("\n") || "- aucune"}\n\n## Incertain\n${report.incertain.map((h) => `- ${h}`).join("\n") || "- rien"}\n${report.bloque ? `\n## Bloqué\n${report.bloque}\n` : ""}`,
+    );
+    this.tickets.appendJournal(r.ticketId, "ouvrier", `rapport : ${report.fait}`);
+    this.event(r.ticketId, "ouvrier", report.bloque ? "warn" : "info", `rapport de l'ouvrier${report.bloque ? " (bloqué)" : ""}`);
+  }
+
+  private async recordVerdict(cid: number, v: Verdict) {
+    const r = this.runOfConversation(cid);
+    const rr = r?.reviews.find((x) => x.conversationId === cid);
+    if (!r || !rr) return;
+    Object.assign(rr, { status: "done", verdict: v.verdict, points: v.points, summary: v.resume } satisfies Partial<ReviewResult>);
+    await this.saveRun(r);
+  }
+
+  /** Somme des jetons des conversations d'un run. */
+  async tokensOf(r: Run) {
+    const total = { input: 0, output: 0 };
+    for (const cid of [r.worker.conversationId, ...r.reviews.map((x) => x.conversationId)]) {
+      if (!cid) continue;
+      const u = await this.usage(cid);
+      total.input += u.input;
+      total.output += u.output;
+    }
+    return total;
+  }
+
+  async usage(cid: number): Promise<{ input: number; output: number }> {
+    try {
+      const w = await (await this.conversation(cid)).watch(ctx, { min: 1, max: 2 });
+      try {
+        return sumUsage((w.value.docs as Record<string, unknown>)["pi.usage"]);
+      } finally {
+        await w.stop();
+      }
+    } catch {
+      return { input: 0, output: 0 };
+    }
+  }
+
+  // ================================================================ actions humaines
+
+  async action(ticketId: string, action: string, note: string | null) {
+    const t = this.tickets.require(ticketId);
+    switch (action) {
+      case "arreter":
+        if (!this.activeRunOf(t.id)) throw new Error("Ce ticket n'est pas dans l'usine.");
+        await this.stop(t.id);
+        return;
+      case "relancer":
+        if (this.activeRunOf(t.id)) throw new Error("Ce ticket est déjà dans l'usine.");
+        this.tickets.update(t.id, { status: "pret", attempts: 0 }, "humain", note ?? "relancé");
+        return;
+      case "abandonner":
+        if (this.activeRunOf(t.id)) await this.stop(t.id);
+        this.tickets.update(t.id, { status: "abandonne" }, "humain", note ?? undefined);
+        await this.git.removeWorktree(t.id, false);
+        return;
+      case "valider":
+        if (t.status !== "test_humain") throw new Error("Seul un ticket « test humain » se valide.");
+        this.tickets.update(t.id, { status: "termine", assignee: null }, "humain", note ?? "validé");
+        if (t.type !== "test_humain" && this.m.factory.autoMerge === false) {
+          await this.mainLock.lock(async () => {
+            await this.git.commitTickets(`tickets : ${t.id} validé`);
+            await this.git.integrate(t.id, t.title);
+            await this.git.removeWorktree(t.id, true);
+          });
+        }
+        await this.checkMilestones();
+        return;
+      case "refuser":
+        if (t.status !== "test_humain") throw new Error("Seul un ticket « test humain » se refuse.");
+        if (!note) throw new Error("Dis ce qui ne va pas (note obligatoire).");
+        this.tickets.appendJournal(t.id, "humain", `refusé : ${note}`);
+        await this.tellPilot(
+          `refus:${t.id}:${Date.now()}`,
+          `L'humain a refusé ${t.id} « ${t.title} » : « ${note} ».\nReformule son retour en critères chiffrés, puis crée les tickets correctifs (type correctif, jalon ${t.milestone ?? "courant"}). ` +
+            `Ajoute leurs ids au journal de ${t.id} (commenter_ticket). ${t.id} reste en test humain.`,
+        );
+        return;
+      default:
+        throw new Error(`Action inconnue : ${action}`);
+    }
+  }
+
+  async comment(ticketId: string, text: string) {
+    const t = this.tickets.require(ticketId);
+    this.tickets.appendJournal(t.id, "humain", text);
+    await this.tellPilot(
+      `commentaire:${t.id}:${Date.now()}`,
+      `Commentaire de l'humain sur ${t.id} « ${t.title} » (statut ${t.status}) : « ${text} ».\nAgis en conséquence (modifier le ticket s'il n'est pas dans l'usine, créer un correctif, ou répondre par commenter_ticket).`,
+    );
+  }
+
+  async humanMessage(text: string) {
+    await this.tellPilot(`humain:${Date.now()}`, `Message de l'humain : ${text}`);
+  }
+
+  /** Attente active de la fin de tous les runs (utilisé par le test de bout en bout). */
+  async idle(timeoutMs: number) {
+    const end = Date.now() + timeoutMs;
+    while (Date.now() < end) {
+      if (!this.allRuns().some((r) => r.status === "running")) return true;
+      await sleep(1000);
+    }
+    return false;
+  }
+
+  /** Captures disponibles sur disque (fichiers servables). */
+  static listPngs(dir: string) {
+    return existsSync(dir) ? readdirSync(dir).filter((f) => f.endsWith(".png")).map((f) => ({ path: join(dir, f), mtime: statSync(join(dir, f)).mtimeMs })) : [];
+  }
+}
+
+export { PROVIDER };

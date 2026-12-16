@@ -1,0 +1,141 @@
+// Les agents : un registre d'extensions commun, puis pour chaque rôle la liste EXACTE de ses outils (tirée de
+// usine.yaml) et ses consignes (fichier de prompt). Une conversation pi-durable par agent ; un ouvrier ou un relecteur
+// a une conversation neuve à chaque tentative (contexte court = petit modèle plus fiable).
+import { readFileSync } from "node:fs";
+import { configure, createRegistry, defineExtension, type Extension, type Registry, type ToolRegistration, type Tx } from "@earendil-works/pi-durable";
+import { createFitImagesExtension } from "@earendil-works/pi-durable/images/fit";
+import { createNodePiImages } from "@earendil-works/pi-durable/images/pi-images/node";
+import { createBashTool, createCodingTools } from "@earendil-works/pi-durable/tools";
+import { PROVIDER } from "./llm.ts";
+import { conceptionTools, type ConceptionHost } from "./conception.ts";
+import { type Manifest, resolveAsset, type ReviewerDef, type Role, type Thinking } from "./manifest.ts";
+import { Skills } from "./skills.ts";
+import { godotTools } from "./toolpacks/godot.ts";
+import { McpBridge } from "./toolpacks/mcp.ts";
+import { guardExtension, pilotTools, shellReadTool, type ToolHost, verdictTool, workerTools } from "./tools.ts";
+
+/** Ce qui précise un agent au-delà de son rôle : le relecteur, ou le type du ticket (spécialité de l'ouvrier). */
+export interface AgentSpec { reviewer?: ReviewerDef; type?: string }
+
+export interface AgentKit {
+  registry: Registry;
+  extensions: Extension[];
+  skills: Skills;
+  toolsFor(role: Role, spec?: AgentSpec): ToolRegistration[];
+  instructions(role: Role, spec?: AgentSpec): string;
+  configureNew(tx: Tx, cid: number, o: { role: Role; spec?: AgentSpec; cwd: string; thinking?: Thinking | null; title: string }): Promise<void>;
+  apiSize: number;
+  close(): Promise<void>;
+}
+
+const BASH_LIMIT_S = 300;
+
+export async function createAgentKit(m: Manifest, host: ToolHost, chost: ConceptionHost): Promise<AgentKit> {
+  const images = await createNodePiImages({ worker: false });
+  const coding = createCodingTools({ images });
+  const fit = createFitImagesExtension(images);
+  const garde = guardExtension();
+
+  const byName = new Map<string, ToolRegistration>();
+  for (const t of (coding.tools ?? []) as ToolRegistration[]) byName.set(t.name, t);
+  // bash sans délai par défaut : un Godot qui ne quitte pas (script en erreur avant quit()) bloquerait l'agent pour toujours.
+  // Toute commande est enveloppée dans « timeout » (300 s, le modèle peut demander moins avec le paramètre timeout).
+  const bash = createBashTool({
+    prepare: (ex) => {
+      const quoted = `'${ex.command.replace(/'/g, "'\\''")}'`;
+      ex.command = `timeout -k 10 ${BASH_LIMIT_S} bash -c ${quoted}; c=$?; [ $c -eq 124 ] && echo "[usine] commande arrêtée après ${BASH_LIMIT_S} s (un programme qui ne quitte pas ?)"; exit $c`;
+    },
+  }) as unknown as ToolRegistration;
+  byName.set("bash", bash);
+  const codingTools = ((coding.tools ?? []) as ToolRegistration[]).filter((t) => t.name !== "bash");
+  const { runCheck, rapport } = workerTools(host);
+  const skills = new Skills(m);
+  const conception = conceptionTools(chost);
+  const own: ToolRegistration[] = [
+    runCheck, rapport, verdictTool(host), shellReadTool(), ...pilotTools(host), skills.tool(), ...conception,
+  ] as unknown as ToolRegistration[];
+  let apiSize = 0;
+  if (m.toolpacks.godot) {
+    const g = godotTools(m);
+    apiSize = g.api.size;
+    own.push(...(g.tools as unknown as ToolRegistration[]));
+  }
+  const mcp = new McpBridge(m);
+  own.push(...(await mcp.tools((msg) => host.event(null, "mcp", "warn", msg))));
+  for (const t of own) byName.set(t.name, t);
+
+  const outils = defineExtension({ name: "usine-outils", tools: [...own, bash] });
+  const extensions = [{ ...coding, tools: codingTools }, fit, garde, outils] as Extension[];
+  const registry = createRegistry();
+  for (const e of extensions) registry.install(e);
+
+  const PILOT_TICKET_TOOLS = ["lister_tickets", "lire_ticket", "creer_ticket", "modifier_ticket", "commenter_ticket", "demander_humain"];
+  /** Traduit les noms de usine.yaml en outils réels. */
+  const expand = (names: string[]): ToolRegistration[] => {
+    const out = new Set<string>();
+    for (const n of names) {
+      if (n === "view_capture") out.add("read");
+      else if (n === "bash_lecture") out.add("shell_lecture");
+      else if (n === "tickets") for (const t of PILOT_TICKET_TOOLS) out.add(t);
+      else if (n === "conception") for (const t of conception) out.add(t.name);
+      else if (n.startsWith("mcp_") && !byName.has(n)) for (const k of byName.keys()) { if (k.startsWith(`${n}_`)) out.add(k); }
+      else if (byName.has(n)) out.add(n);
+      else host.event(null, "config", "warn", `outil inconnu dans usine.yaml : ${n}`);
+    }
+    return [...out].map((n) => byName.get(n)!).filter(Boolean);
+  };
+
+  const toolsFor = (role: Role, spec: AgentSpec = {}) => {
+    if (role === "concepteur") return expand(m.agents.concepteur.tools);
+    if (role === "pilote") return expand(m.agents.pilote.tools);
+    if (role === "ouvrier") return expand([...m.agents.ouvrier.tools, ...(spec.type ? (m.agents.specialites[spec.type]?.tools ?? []) : [])]);
+    return expand(["read", "bash_lecture", "verdict", ...(spec.reviewer?.tools ?? [])]);
+  };
+
+  const prompt = (path: string) => {
+    const file = resolveAsset(m, path);
+    if (!file) throw new Error(`prompt introuvable : ${path}`);
+    return readFileSync(file, "utf8").trim();
+  };
+  const instructions = (role: Role, spec: AgentSpec = {}) => {
+    const vars = (s: string) =>
+      s
+        .replaceAll("{projet}", m.project.name)
+        .replaceAll("{description}", m.project.description)
+        .replaceAll("{references}", m.project.references.map((r) => `- ${r}`).join("\n"))
+        .replaceAll("{brief}", m.project.brief.map((r) => `- ${r}`).join("\n"))
+        .replaceAll("{types}", m.tickets.types.map((t) => `- ${t.id} : ${t.description}`).join("\n"))
+        .replaceAll("{jalons}", m.tickets.milestones.map((x) => `- ${x.id} : ${x.title}${x.objectif ? ` — ${x.objectif}` : ""}`).join("\n") || "(pas encore définis)")
+        .replaceAll("{reserves}", m.workspace.reserved.map((r) => `- ${r}`).join("\n"))
+        .replaceAll("{skills}", skills.catalog() || "(aucun)");
+    if (role === "concepteur") return vars(prompt(m.agents.concepteur.prompt));
+    if (role === "pilote") return vars(prompt(m.agents.pilote.prompt));
+    if (role === "ouvrier") {
+      const sp = spec.type ? m.agents.specialites[spec.type] : undefined;
+      return vars(sp?.prompt ? `${prompt(m.agents.ouvrier.prompt)}\n\n${prompt(sp.prompt)}` : prompt(m.agents.ouvrier.prompt));
+    }
+    return vars(`${prompt("prompts/relecteur-commun.md")}\n\n${prompt(spec.reviewer!.prompt)}`);
+  };
+
+  return {
+    registry,
+    extensions,
+    skills,
+    toolsFor,
+    instructions,
+    apiSize,
+    async configureNew(tx, cid, o) {
+      const rm = m.models.roles[o.role];
+      const sp = o.role === "ouvrier" && o.spec?.type ? m.agents.specialites[o.spec.type] : undefined;
+      await configure(tx, cid as never, {
+        model: { provider: PROVIDER, modelId: rm.model },
+        thinkingLevel: o.thinking ?? sp?.thinking ?? rm.thinking,
+        extensions,
+        tools: toolsFor(o.role, o.spec),
+        instructions: instructions(o.role, o.spec),
+        cwd: o.cwd,
+      });
+    },
+    close: () => mcp.close(),
+  };
+}

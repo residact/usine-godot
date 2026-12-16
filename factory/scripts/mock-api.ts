@@ -1,0 +1,1022 @@
+// Maquette de l'API de l'usine (voir factory/API.md) pour développer l'interface web sans le vrai backend.
+// Lancement : cd factory && npx tsx scripts/mock-api.ts   →  http://127.0.0.1:4899
+// Hub : trois jeux (Trois Planètes en production, Le Jardin des brumes en conception, un troisième au dossier introuvable).
+// MOCK_PROJET=<slug> choisit le projet ouvert au démarrage (défaut : jardin-des-brumes) ; MOCK_PROJET=aucun démarre sans projet.
+import express, { type Request, type Response } from "express";
+import { fileURLToPath } from "node:url";
+
+const PORT = Number(process.env.PORT || 4899);
+const WEB = fileURLToPath(new URL("../web", import.meta.url));
+const MARKED = fileURLToPath(new URL("../node_modules/marked/lib/marked.esm.js", import.meta.url));
+
+/* ---------- Configuration ---------- */
+
+const config = {
+  statuses: [
+    { id: "brouillon", label: "Brouillon", color: "#6b7280" },
+    { id: "pret", label: "Prêt", color: "#3b82f6" },
+    { id: "en_cours", label: "En cours", color: "#8b5cf6" },
+    { id: "verification", label: "Vérification", color: "#06b6d4" },
+    { id: "revue", label: "Revue", color: "#f59e0b" },
+    { id: "test_humain", label: "Test humain", color: "#ec4899" },
+    { id: "bloque", label: "Bloqué", color: "#ef4444" },
+    { id: "termine", label: "Terminé", color: "#22c55e" },
+    { id: "abandonne", label: "Abandonné", color: "#4b5563" },
+  ],
+  types: [
+    { id: "code", label: "Code" }, { id: "contrat", label: "Contrat" }, { id: "asset", label: "Asset" },
+    { id: "shader", label: "Shader" }, { id: "integration", label: "Intégration" }, { id: "correctif", label: "Correctif" },
+    { id: "epic", label: "Epic" }, { id: "test_humain", label: "Test humain" }, { id: "architecture", label: "Architecture" },
+  ],
+  reviewers: [
+    { id: "perimetre", label: "Périmètre", description: "Vérifie que seuls les fichiers autorisés sont modifiés." },
+    { id: "api_godot", label: "API Godot", description: "Repère les API Godot 3, inexistantes ou mal utilisées." },
+    { id: "tests", label: "Tests", description: "Vérifie que les critères d'acceptation sont couverts par des tests." },
+    { id: "visuel", label: "Visuel", description: "Regarde les captures et les compare au comportement attendu." },
+    { id: "perf", label: "Performance", description: "Allocations par image, boucles coûteuses, nœuds inutiles." },
+  ],
+};
+const TP_MILESTONES = [
+  { id: "J0", title: "Socle du projet" }, { id: "J1", title: "Planète et relief" }, { id: "J2", title: "Vol newtonien" },
+  { id: "J3", title: "Caméra et contrôles" }, { id: "J4", title: "Trois planètes" },
+];
+const MODEL_LINK = { label: "Serveur de modèles", url: "http://127.0.0.1:8080/v1/models" };
+
+/* ---------- Données ---------- */
+
+const NOW = Date.now();
+const MIN = 60_000;
+const iso = (ms: number) => new Date(ms).toISOString();
+const body = (ctx: string, extra = "") => `## Contexte
+
+${ctx}
+
+## Contrats
+
+- \`PlanetBody\` expose \`radius: float\`, \`mass: float\` et \`gravity_at(pos: Vector3) -> Vector3\`.
+
+## Comportement attendu
+
+${extra || "Le comportement décrit ci-dessus est observable dans la scène de test."}
+
+## Contraintes
+
+- Godot 4.4, GDScript typé, Jolt Physics.
+- Rester dans les fichiers autorisés.
+
+## Critères d'acceptation
+
+- [ ] Le test headless passe (\`godot --headless -s tests/run.gd\`).
+- [ ] Aucune erreur dans la sortie de Godot.
+- [ ] Capture conforme au scénario.
+
+## Tests attendus
+
+- Test unitaire GDScript dans \`game/tests/\`.
+
+## Pièces jointes
+
+Aucune.
+`;
+
+type Any = any; // maquette : on reste souple
+
+let seq = 15;
+const T = (n: number, title: string, status: string, type: string, ms: string | null, labels: string[], extra: Partial<Any> = {}): Any => ({
+  id: `T-${String(n).padStart(4, "0")}`, title, status, type, priority: 2, milestone: ms, labels, depends: [], files: [],
+  parent: null, thinking: null, captures: [], attempts: 0, assignee: null,
+  created: iso(NOW - (40 - n) * 60 * MIN), updated: iso(NOW - (16 - n) * 7 * MIN),
+  body: body(`Ticket ${n} du jeu Trois Planètes : ${title.toLowerCase()}.`), path: `backlog/T-${String(n).padStart(4, "0")}.md`,
+  blockedBy: [], run: null, ...extra,
+});
+
+const tickets: Any[] = [
+  T(1, "Initialiser le projet Godot 4 avec Jolt Physics", "termine", "code", "J0", ["socle"], { attempts: 1, files: ["game/project.godot", "game/addons/"] }),
+  T(2, "Contrat : interface PlanetBody (rayon, masse, gravité)", "termine", "contrat", "J0", ["physique"], { attempts: 1, priority: 1, files: ["game/scripts/planet/planet_body.gd"] }),
+  T(3, "Scène de test headless et scénario de capture", "termine", "integration", "J0", ["tests", "outillage"], { attempts: 1, files: ["game/tests/", "tools/capture/"] }),
+  T(4, "Relief planétaire : bruit sur sphère cubique (Terrain3D)", "termine", "code", "J1", ["relief"], { attempts: 2, depends: ["T-0002"], files: ["game/scripts/planet/terrain.gd", "game/tests/planet/"] }),
+  T(5, "Valider le jalon J1 : relief planétaire", "test_humain", "test_humain", "J1", ["jalon"], { assignee: "humain", depends: ["T-0004", "T-0006", "T-0013"],
+    body: "## Contexte\n\nFin du jalon J1. Lancer le jeu et survoler la planète.\n\n## Critères d'acceptation\n\n- [ ] Le relief est continu entre les faces du cube.\n- [ ] L'atmosphère est visible depuis l'orbite.\n- [ ] 60 images/s au sol.\n" }),
+  T(6, "Shader d'atmosphère : diffusion de Rayleigh", "revue", "shader", "J1", ["rendu", "atmosphère"], { attempts: 1, priority: 1, thinking: "high",
+    files: ["game/shaders/atmosphere.gdshader", "game/scripts/planet/atmosphere.gd", "game/tests/planet/test_atmosphere.gd"], captures: ["tools/capture/atmo_orbite.json"] }),
+  T(7, "Vol newtonien : poussée, inertie et gravité de la planète", "en_cours", "code", "J2", ["physique", "vol"], { attempts: 1, priority: 1, depends: ["T-0002"],
+    files: ["game/scripts/flight/ship_controller.gd", "game/scripts/flight/thrusters.gd", "game/tests/flight/"],
+    body: body("Le vaisseau doit obéir à la mécanique newtonienne : aucune friction dans le vide, la gravité de `PlanetBody` s'applique.",
+      "- `Z`/`S` : poussée avant/arrière, `Q`/`D` : latéral, `Espace`/`Ctrl` : vertical.\n- Sans poussée, la vitesse est conservée (au frottement atmosphérique près).\n- La gravité suit `gravity_at()` à chaque pas physique.") }),
+  T(8, "Freinage assisté selon le vecteur vitesse", "pret", "code", "J2", ["vol"], { depends: ["T-0007"], files: ["game/scripts/flight/brake_assist.gd"] }),
+  T(9, "HUD de vol : vitesse, altitude, vitesse verticale", "pret", "code", "J2", ["hud"], { priority: 3, files: ["game/ui/hud/"] }),
+  T(10, "Caméra orbitale lissée autour du vaisseau", "bloque", "code", "J3", ["caméra"], { attempts: 3, files: ["game/scripts/camera/orbit_camera.gd", "game/tests/camera/"] }),
+  T(11, "Transition caméra cockpit / troisième personne", "brouillon", "code", "J3", ["caméra"], { depends: ["T-0010"] }),
+  T(12, "Placer les trois planètes et leurs orbites", "brouillon", "code", "J4", ["système solaire"], { priority: 3 }),
+  T(13, "Matériau de roche procédural (Material Maker)", "termine", "asset", "J1", ["matériaux"], { attempts: 1, files: ["game/materials/rock/"] }),
+  T(14, "Planètes en voxels (Voxel Tools)", "abandonne", "code", "J1", ["relief"], { body: "Remplacé par Terrain3D (décision D-004)." }),
+  T(15, "Drones de surface : comportement (LimboAI) et navigation (Recast)", "pret", "epic", "J4", ["ia", "drones"], { depends: ["T-0012"] }),
+];
+const byId = (id: string) => tickets.find((t) => t.id === id);
+
+const gate = (name: string, ok: boolean, ms: number, excerpt: string, runId: string) =>
+  ({ name, ok, durationMs: ms, excerpt, logPath: `.usine/logs/${runId.replace("#", "-")}/${name}.log` });
+const OKGATES = (id: string) => [
+  gate("import", true, 4200, "Godot 4.4.1 — import terminé, 0 erreur.", id),
+  gate("check", true, 11800, "tests/run.gd : 24 tests, 24 réussis, 0 échec.", id),
+  gate("perimetre", true, 90, "Tous les fichiers modifiés sont autorisés.", id),
+  gate("captures", true, 9300, "2 captures produites.", id),
+];
+const mkRun = (tid: string, attempt: number, status: string, phase: string, startAgo: number, durMin: number | null, extra: Partial<Any> = {}): Any => {
+  const id = `${tid}#${attempt}`;
+  return {
+    id, ticketId: tid, attempt, phase, status, startedAt: NOW - startAgo * MIN,
+    endedAt: durMin == null ? null : NOW - startAgo * MIN + durMin * MIN, branch: `t/${tid}`,
+    worktree: `/home/usine/worktrees/${tid}`, worker: { conversationId: 300 + Number(tid.slice(2)) * 10 + attempt, model: "qwen4-35b-a3b", thinking: "medium" },
+    gates: [], scope: null, reviews: [], captures: [], error: null, tokens: { input: 48_000 + attempt * 9000, output: 6100 + attempt * 800 }, ...extra,
+  };
+};
+const img = (name: string) => `/api/files?path=${encodeURIComponent(`.usine/captures/${name}.png`)}`;
+const rv = (reviewer: string, status: string, verdict: string | null, summary: string | null, points: Any[], cid: number) =>
+  ({ reviewer, label: config.reviewers.find((r) => r.id === reviewer)!.label, conversationId: cid, status, verdict, points, summary });
+
+const runs: Any[] = [
+  mkRun("T-0001", 1, "ok", "fini", 900, 14, { gates: OKGATES("T-0001#1"), scope: { changed: ["game/project.godot", "game/addons/jolt/jolt.gdextension"], outOfScope: [] } }),
+  mkRun("T-0002", 1, "ok", "fini", 840, 9, { gates: OKGATES("T-0002#1"), scope: { changed: ["game/scripts/planet/planet_body.gd"], outOfScope: [] } }),
+  mkRun("T-0003", 1, "ok", "fini", 800, 22, { gates: OKGATES("T-0003#1"), scope: { changed: ["game/tests/run.gd", "tools/capture/capture.gd"], outOfScope: [] } }),
+  mkRun("T-0004", 1, "ko", "echec", 700, 31, {
+    gates: [gate("import", true, 4100, "ok", "T-0004#1"), gate("check", false, 13200, "FAIL test_terrain.gd:42 — couture visible entre les faces +X et +Z (écart 0.84 m > 0.01 m)", "T-0004#1")],
+    scope: { changed: ["game/scripts/planet/terrain.gd", "game/project.godot"], outOfScope: ["game/project.godot"] }, error: "check : 1 test échoue ; project.godot modifié hors périmètre",
+  }),
+  mkRun("T-0004", 2, "ok", "fini", 640, 26, { gates: OKGATES("T-0004#2"), scope: { changed: ["game/scripts/planet/terrain.gd", "game/tests/planet/test_terrain.gd"], outOfScope: [] },
+    captures: [img("T-0004-orbite"), img("T-0004-sol")] }),
+  mkRun("T-0013", 1, "ok", "fini", 500, 18, { gates: OKGATES("T-0013#1"), scope: { changed: ["game/materials/rock/rock.tres"], outOfScope: [] } }),
+  ...[1, 2, 3].map((a) => mkRun("T-0010", a, "ko", "echec", 400 - a * 40, 24, {
+    gates: [gate("import", true, 4000, "ok", `T-0010#${a}`), gate("check", false, 12100, `FAIL test_orbit_camera.gd — la caméra traverse le relief (3 tests échouent, essai ${a})`, `T-0010#${a}`)],
+    scope: { changed: ["game/scripts/camera/orbit_camera.gd"], outOfScope: [] }, error: "check : 3 tests échouent (collision caméra/relief)",
+  })),
+  mkRun("T-0006", 1, "running", "relecture", 34, null, {
+    gates: OKGATES("T-0006#1"),
+    scope: { changed: ["game/shaders/atmosphere.gdshader", "game/scripts/planet/atmosphere.gd", "game/tests/planet/test_atmosphere.gd"], outOfScope: [] },
+    captures: [img("T-0006-orbite"), img("T-0006-crepuscule")],
+    reviews: [
+      rv("perimetre", "done", "accepte", "3 fichiers modifiés, tous autorisés.", [{ ok: true, bloquant: false, texte: "Périmètre respecté" }], 201),
+      rv("api_godot", "done", "correction", "Une API Godot 3 subsiste.", [
+        { ok: false, bloquant: true, texte: "`hint_color` n'existe plus en Godot 4 : utiliser `source_color`.", fichier: "game/shaders/atmosphere.gdshader" },
+        { ok: true, bloquant: false, texte: "`RenderingServer` correctement utilisé" }], 202),
+      rv("tests", "running", null, null, [], 203),
+      rv("visuel", "running", null, null, [], 204),
+      rv("perf", "done", "accepte", "16 pas d'intégration par pixel : acceptable.", [
+        { ok: true, bloquant: false, texte: "Pas d'allocation dans _process" },
+        { ok: false, bloquant: false, texte: "Envisager une LUT pour la densité optique", fichier: "game/shaders/atmosphere.gdshader" }], 205),
+    ],
+  }),
+  mkRun("T-0007", 1, "running", "travail", 6, null, { worker: { conversationId: 101, model: "qwen4-35b-a3b", thinking: "medium" } }),
+];
+
+/* ---------- Conversations ---------- */
+
+const conversations = new Map<number, Any>();
+const msg = (at: number, role: string, text: string, extra: Partial<Any> = {}) => ({ at, role, text, ...extra });
+
+conversations.set(1, {
+  conversationId: 1, role: "pilote", title: "Pilote de l'usine", busy: false, live: null, usage: { input: 412_000, output: 38_500 },
+  messages: [
+    msg(NOW - 300 * MIN, "system", "Tu es le pilote de l'usine. Tu découpes les idées en tickets au format ouvrier, tu réponds aux questions et tu traites les refus."),
+    msg(NOW - 290 * MIN, "user", "Je veux pouvoir **voler autour de la planète** avec une vraie physique newtonienne."),
+    msg(NOW - 289 * MIN, "assistant", "Je découpe en trois tickets :\n\n1. **T-0007** Vol newtonien (poussée, inertie, gravité)\n2. **T-0008** Freinage assisté\n3. **T-0009** HUD de vol\n\nT-0008 dépend de T-0007.",
+      { thinking: "Le contrat PlanetBody existe (T-0002). Le vol doit l'utiliser. Le freinage dépend du contrôleur.", toolCalls: [{ id: "c1", name: "create_ticket", args: JSON.stringify({ title: "Vol newtonien", milestone: "J2", files: ["game/scripts/flight/"] }) }] }),
+    msg(NOW - 289 * MIN, "tool", "T-0007 créé (statut prêt).", { tool: { callId: "c1", name: "create_ticket", isError: false } }),
+  ],
+});
+
+const WORKER_SCRIPT: { text: string; thinking: string; tool: { name: string; args: Any; output: string } }[] = [
+  { thinking: "Je lis d'abord le contrat PlanetBody pour connaître gravity_at().", text: "Je commence par lire le contrat de la planète.",
+    tool: { name: "read", args: { path: "game/scripts/planet/planet_body.gd" }, output: "class_name PlanetBody\nextends Node3D\n\n@export var radius: float = 6000.0\n@export var mass: float = 5.9e15\n\nfunc gravity_at(pos: Vector3) -> Vector3:\n\tvar d := global_position - pos\n\treturn d.normalized() * G * mass / d.length_squared()" } },
+  { thinking: "Le contrôleur sera un RigidBody3D avec custom_integrator pour maîtriser la gravité.", text: "J'écris le contrôleur du vaisseau avec un intégrateur personnalisé.",
+    tool: { name: "write", args: { path: "game/scripts/flight/ship_controller.gd" }, output: "Fichier écrit (84 lignes)." } },
+  { thinking: "Il faut un test : sans poussée, la vitesse orbitale est conservée.", text: "J'ajoute un test de conservation de la vitesse.",
+    tool: { name: "write", args: { path: "game/tests/flight/test_inertia.gd" }, output: "Fichier écrit (41 lignes)." } },
+  { thinking: "Je lance les tests headless.", text: "Je lance la suite de tests.",
+    tool: { name: "bash", args: { command: "godot --headless -s tests/run.gd -- --filter flight" }, output: "test_inertia.gd ... ok\ntest_thrust.gd ... ok\n2 tests, 2 réussis" } },
+];
+
+conversations.set(101, {
+  conversationId: 101, role: "ouvrier", title: "Ouvrier · T-0007 Vol newtonien", busy: true, usage: { input: 31_200, output: 2_400 },
+  messages: [
+    msg(NOW - 6 * MIN, "system", "Tu es un ouvrier de l'usine. Tu ne modifies que les fichiers autorisés du ticket."),
+    msg(NOW - 6 * MIN, "user", "# T-0007 Vol newtonien\n\nFichiers autorisés :\n- `game/scripts/flight/ship_controller.gd`\n- `game/scripts/flight/thrusters.gd`\n- `game/tests/flight/`"),
+  ],
+  live: null,
+});
+
+function genericConversation(cid: number): Any {
+  const reviewer = cid >= 201 && cid <= 205 ? config.reviewers[cid - 201] : null;
+  const role = reviewer ? "relecteur" : "ouvrier";
+  const c: Any = {
+    conversationId: cid, role, title: reviewer ? `Relecteur ${reviewer.label} · T-0006` : `Ouvrier · conversation ${cid}`,
+    busy: reviewer ? [203, 204].includes(cid) : false, live: null, usage: { input: 18_000, output: 1_900 },
+    messages: [
+      msg(NOW - 20 * MIN, "system", reviewer ? `Tu es le relecteur « ${reviewer.label} ». ${reviewer.description}` : "Tu es un ouvrier de l'usine."),
+      msg(NOW - 19 * MIN, "user", "Relis le diff ci-joint et rends un verdict structuré."),
+      msg(NOW - 18 * MIN, "assistant", "Je regarde le diff et les captures.", { toolCalls: [{ id: "r1", name: "read_diff", args: "{}" }] }),
+      msg(NOW - 18 * MIN, "tool", "diff --git a/game/shaders/atmosphere.gdshader ...\n(+142 −0)",
+        { tool: { callId: "r1", name: "read_diff", isError: false, images: reviewer?.id === "visuel" ? [img("T-0006-orbite")] : undefined } }),
+    ],
+  };
+  if (c.busy) c.live = { text: "Analyse en cours des points de contrôle…", thinking: "Je compare la capture au comportement attendu.", tools: [] };
+  conversations.set(cid, c);
+  return c;
+}
+
+/* ---------- Timeline, état ---------- */
+
+const timeline: Any[] = [];
+/** Événement dans le fil du projet `b` (par défaut Trois Planètes) ; diffusé seulement si c'est le projet ouvert. */
+const addEvent = (ticketId: string | null, kind: string, level: string, message: string, b: Bundle = tp) => {
+  const ev = { at: Date.now(), ticketId, kind, level, message };
+  b.timeline.push(ev);
+  if (b.timeline.length > 500) b.timeline.shift();
+  if (active() === b) for (const c of streamClients) sse(c, "timeline", ev);
+  return ev;
+};
+[[null, "usine", "info", "Usine démarrée (parallélisme 2)"], ["T-0004", "controles", "error", "check échoue : couture entre les faces"],
+  ["T-0004", "integration", "ok", "Fusionné dans main (essai 2)"], ["T-0010", "bloque", "error", "Échec après 3 tentatives"],
+  ["T-0006", "relecture", "info", "5 relecteurs lancés"], ["T-0006", "relecture", "warn", "API Godot : correction demandée"],
+  ["T-0007", "travail", "info", "Ouvrier démarré (qwen4-35b-a3b)"]].forEach((e, i) =>
+  timeline.push({ at: NOW - (7 - i) * 4 * MIN, ticketId: e[0], kind: e[1], level: e[2], message: e[3] }));
+
+const factory: Any = {
+  paused: false, parallel: 2, running: ["T-0006", "T-0007"],
+  model: { url: "http://127.0.0.1:8080/v1", ok: true, models: ["qwen4-35b-a3b", "qwen4-35b-a3b-vision"], error: null },
+  pilot: { conversationId: 1, busy: false },
+  metrics: { done: 5, failed: 4, firstTryRate: 0.67, medianMinutes: 18.5, tokensIn: 1_284_000, tokensOut: 96_300 },
+};
+
+function computeTickets(b: Bundle) {
+  for (const t of b.tickets) {
+    t.blockedBy = t.depends.filter((d: string) => b.tickets.find((x) => x.id === d)?.status !== "termine");
+    const rs = b.runs.filter((r) => r.ticketId === t.id).sort((x, y) => y.attempt - x.attempt);
+    t.run = rs[0] || null;
+  }
+}
+
+function computed(): Any {
+  const b = active();
+  if (!b) return { project: null, projects: projectsView(), conception: null, factory: null, tickets: [], runs: [], milestones: [], timeline: [] };
+  computeTickets(b);
+  const { tickets, runs, factory, timeline } = b;
+  const milestones = b.milestones.map((m) => {
+    const ts = tickets.filter((t) => t.milestone === m.id && t.status !== "abandonne");
+    const done = ts.filter((t) => t.status === "termine").length;
+    const status = ts.length && done === ts.length ? "valide" : ts.some((t) => t.status === "test_humain") ? "test_humain"
+      : ts.some((t) => t.status !== "brouillon" && t.status !== "pret") ? "en_cours" : "a_venir";
+    return { ...m, total: ts.length, done, status };
+  });
+  return {
+    project: projectInfo(b, true), projects: projectsView(), conception: conceptionView(b),
+    factory, tickets, runs: runs.slice(-50), milestones, timeline: timeline.slice(-200),
+  };
+}
+
+/* ---------- SSE ---------- */
+
+const streamClients = new Set<Response>();
+const convClients = new Map<number, Set<Response>>();
+function sse(res: Response, event: string, data: unknown) { res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`); }
+function openSse(req: Request, res: Response) {
+  res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive" });
+  res.write(": ok\n\n");
+}
+let broadcastTimer: NodeJS.Timeout | null = null;
+function changed() {
+  if (broadcastTimer) return;
+  broadcastTimer = setTimeout(() => {
+    broadcastTimer = null;
+    const s = computed();
+    for (const c of streamClients) sse(c, "state", s);
+  }, 300);
+}
+setInterval(() => { const s = computed(); for (const c of streamClients) sse(c, "state", s); }, 15_000);
+function pushConv(cid: number) {
+  const c = conversations.get(cid);
+  for (const res of convClients.get(cid) || []) sse(res, "view", c);
+}
+const touch = (t: Any) => { t.updated = new Date().toISOString(); };
+
+/* ---------- Simulation ---------- */
+
+let step = 0, charPos = 0;
+setInterval(() => {
+  const run = runs.find((r) => r.worker.conversationId === 101 && r.status === "running");
+  if (!run || factory.paused || active() !== tp) return;
+  const conv = conversations.get(101);
+  const s = WORKER_SCRIPT[step % WORKER_SCRIPT.length];
+  charPos += 14;
+  conv.busy = true;
+  conv.live = {
+    thinking: s.thinking.slice(0, charPos), text: s.text.slice(0, Math.max(0, charPos - s.thinking.length)),
+    tools: charPos > s.thinking.length + s.text.length ? [{ name: s.tool.name, args: JSON.stringify(s.tool.args), output: charPos > s.thinking.length + s.text.length + 40 ? s.tool.output : "" }] : [],
+  };
+  conv.usage.output += 14;
+  if (charPos > s.thinking.length + s.text.length + 60) {
+    const id = `w${Date.now()}`;
+    conv.messages.push(msg(Date.now(), "assistant", s.text, { thinking: s.thinking, toolCalls: [{ id, name: s.tool.name, args: JSON.stringify(s.tool.args) }] }));
+    conv.messages.push(msg(Date.now(), "tool", s.tool.output, { tool: { callId: id, name: s.tool.name, isError: false } }));
+    conv.live = null;
+    conv.usage.input += 2400;
+    run.tokens.input += 2400; run.tokens.output += 300;
+    step++; charPos = 0;
+    addEvent(run.ticketId, "outil", "info", `Ouvrier : ${s.tool.name} ${Object.values(s.tool.args)[0]}`);
+    if (step % WORKER_SCRIPT.length === 0) advance(run);
+    changed();
+  }
+  pushConv(101);
+}, 1000);
+
+function advance(run: Any) {
+  const t = byId(run.ticketId);
+  const order = ["travail", "controles", "relecture", "integration", "fini"];
+  const next = order[order.indexOf(run.phase) + 1] || "fini";
+  run.phase = next;
+  if (next === "controles") { t.status = "verification"; run.gates = OKGATES(run.id); run.scope = { changed: t.files.filter((f: string) => !f.endsWith("/")), outOfScope: [] }; }
+  if (next === "relecture") {
+    t.status = "revue";
+    run.reviews = config.reviewers.map((r, i) => rv(r.id, "done", "accepte", "Rien à signaler.", [{ ok: true, bloquant: false, texte: "Conforme" }], 400 + i));
+  }
+  if (next === "fini") {
+    run.status = "ok"; run.endedAt = Date.now(); t.status = "termine"; t.attempts = run.attempt;
+    factory.running = factory.running.filter((id: string) => id !== t.id);
+    factory.metrics.done++;
+    addEvent(t.id, "integration", "ok", `Fusionné dans main (essai ${run.attempt})`);
+    const nextT = tickets.find((x) => x.status === "pret" && x.depends.every((d: string) => byId(d)?.status === "termine") && x.type !== "epic");
+    if (nextT) startRun(nextT);
+  } else addEvent(t.id, next, "info", `Phase : ${next}`);
+  touch(t);
+}
+
+function startRun(t: Any) {
+  const attempt = runs.filter((r) => r.ticketId === t.id).length + 1;
+  t.status = "en_cours"; t.attempts = attempt; touch(t);
+  const r = mkRun(t.id, attempt, "running", "travail", 0, null, { worker: { conversationId: 101, model: "qwen4-35b-a3b", thinking: "medium" }, tokens: { input: 0, output: 0 } });
+  r.startedAt = Date.now();
+  runs.push(r);
+  factory.running.push(t.id);
+  const conv = conversations.get(101);
+  conv.title = `Ouvrier · ${t.id} ${t.title}`;
+  conv.messages = conv.messages.slice(0, 1).concat([msg(Date.now(), "user", `# ${t.id} ${t.title}\n\n${t.body}`)]);
+  step = 0; charPos = 0;
+  addEvent(t.id, "travail", "info", "Ouvrier démarré (qwen4-35b-a3b)");
+}
+
+const AMBIENT: [string | null, string, string, string][] = [
+  ["T-0006", "relecture", "info", "Relecteur Tests : lecture de test_atmosphere.gd"],
+  ["T-0006", "relecture", "info", "Relecteur Visuel : analyse de la capture orbite"],
+  [null, "modele", "info", "Serveur de modèles : 2 requêtes en cours"],
+  ["T-0007", "travail", "info", "Ouvrier : 2 fichiers modifiés"],
+  [null, "pilote", "info", "Pilote : backlog relu, rien à découper"],
+  ["T-0010", "bloque", "warn", "En attente d'une décision humaine"],
+];
+let amb = 0;
+setInterval(() => {
+  if (active() !== tp) return;
+  const a = AMBIENT[amb++ % AMBIENT.length];
+  addEvent(a[0], a[1], a[2], a[3]);
+  changed();
+}, 3000);
+
+/* ---------- Hub : projets ---------- */
+
+type Phase = "conception" | "validation_conception" | "architecture" | "production";
+type Bundle = {
+  slug: string; name: string; description: string; dir: string; createdAt: number; present: boolean;
+  phase: Phase;
+  tickets: Any[]; runs: Any[]; factory: Any; timeline: Any[];
+  milestones: { id: string; title: string }[];
+  /** État de conception (ProjectState + jalons détaillés + références). */
+  c: {
+    conversationId: number | null; questions: Any | null; assets: Any[]; submittedAt: number | null; approvedAt: number | null;
+    rejections: string[]; architectureTicket: string | null; jalons: Any[]; references: string[];
+  };
+  /** Fichiers texte du dépôt (sections de conception, références) et fichiers envoyés (assets_utilisateur/). */
+  files: Map<string, string>;
+  uploads: Map<string, { type: string; data: Buffer }>;
+};
+
+const SECTIONS = [
+  ["pitch", "Pitch et intention"], ["gameplay", "Gameplay"], ["monde", "Monde et décor"],
+  ["personnages", "Personnages, ennemis, objets"], ["direction_artistique", "Direction artistique"], ["assets", "Assets"],
+  ["interface", "Interface"], ["audio", "Audio"], ["technique", "Choix techniques"], ["perimetre", "Périmètre et risques"],
+] as const;
+const sectionPath = (id: string) => {
+  const i = SECTIONS.findIndex((s) => s[0] === id);
+  return `docs/conception/${String(i + 1).padStart(2, "0")}-${id.replace(/_/g, "-")}.md`;
+};
+const sectionsOf = (b: Bundle) => SECTIONS.map(([id, titre]) => {
+  const content = b.files.get(sectionPath(id)) ?? "";
+  return { id, titre, path: sectionPath(id), chars: content.length, done: content.trim().length >= 300 };
+});
+
+/** Texte Markdown plausible d'une section (≥ 300 caractères). */
+function sectionText(b: Bundle, id: string, titre: string, lead: string) {
+  return `# ${titre}\n\n${lead}\n\n## Décisions\n\n- Ce choix découle de l'entretien avec l'humain et des documents de référence.\n` +
+    `- Il reste cohérent avec le pitch de « ${b.name} » : ${b.description || "jeu en cours de conception"}.\n` +
+    `- Les chiffres (tailles, durées, vitesses) sont donnés en unités du jeu : 1 unité = 1 mètre.\n\n` +
+    `## Critères vérifiables\n\n- [ ] Observable dans une scène de test dédiée.\n- [ ] Capture d'écran de référence produite par l'usine.\n`;
+}
+
+function problemsOf(b: Bundle) {
+  if (b.phase !== "conception") return [];
+  const p: string[] = [];
+  for (const s of sectionsOf(b)) if (!s.done) p.push(`section « ${s.titre} » ${s.chars ? "trop courte (300 caractères minimum)" : "pas écrite"} (ecrire_section ${s.id})`);
+  if (b.c.jalons.length < 2) p.push("jalons : au moins 2 (definir_jalons), le premier jouable le plus tôt possible");
+  for (const j of b.c.jalons) if (!j.sortie?.length) p.push(`jalon ${j.id} : critères de sortie manquants`);
+  for (const a of b.c.assets) if (a.obligatoire && !a.decision) p.push(`asset « ${a.id} » : l'humain n'a pas encore répondu`);
+  if (b.c.questions) p.push("des questions attendent encore la réponse de l'humain");
+  return p;
+}
+
+const stripDir = (prefix: string, paths: string[]) => paths.filter((f) => f.startsWith(prefix)).map((f) => f.slice(prefix.length));
+function conceptionView(b: Bundle) {
+  return {
+    phase: b.phase, conversationId: b.c.conversationId, sections: sectionsOf(b), jalons: b.c.jalons, questions: b.c.questions,
+    assets: b.c.assets, problemes: problemsOf(b), submittedAt: b.c.submittedAt, approvedAt: b.c.approvedAt, rejections: b.c.rejections,
+    architectureTicket: b.c.architectureTicket, references: b.c.references,
+    fichiers: stripDir("assets_utilisateur/", [...b.uploads.keys()]),
+  };
+}
+
+let nextCid = 500;
+function newFactory(pilotCid: number): Any {
+  return {
+    paused: false, parallel: 2, running: [],
+    model: { url: "http://127.0.0.1:8080/v1", ok: true, models: ["qwen4-35b-a3b", "qwen4-35b-a3b-vision"], error: null },
+    pilot: { conversationId: pilotCid, busy: false },
+    metrics: { done: 0, failed: 0, firstTryRate: null, medianMinutes: null, tokensIn: 0, tokensOut: 0 },
+  };
+}
+function pilotConversation(cid: number, name: string) {
+  conversations.set(cid, {
+    conversationId: cid, role: "pilote", title: `Pilote · ${name}`, busy: false, live: null, usage: { input: 0, output: 0 },
+    messages: [msg(Date.now() - 60 * MIN, "system", "Tu es le pilote de l'usine. Tu attends que la conception soit approuvée pour découper les jalons en tickets.")],
+  });
+}
+function concepteurConversation(cid: number, b: Bundle, messages: Any[]) {
+  conversations.set(cid, {
+    conversationId: cid, role: "concepteur", title: `Concepteur · ${b.name}`, busy: false, live: null, usage: { input: 64_000, output: 7_200 },
+    messages: [msg(b.createdAt, "system", "Tu es le concepteur de l'usine. Tu interroges l'humain (formulaires, demandes d'assets) et tu écris docs/conception/ section par section."),
+      ...messages],
+  });
+}
+const placeholderUpload = (name: string) => ({ type: "image/svg+xml", data: Buffer.from(fakeImage(`assets_utilisateur/${name}`)) });
+
+function newBundle(o: { slug: string; name: string; description: string; dir: string; phase: Phase; createdAt?: number; present?: boolean }): Bundle {
+  const pilot = nextCid++;
+  pilotConversation(pilot, o.name);
+  return {
+    ...o, createdAt: o.createdAt ?? Date.now(), present: o.present ?? true,
+    tickets: [], runs: [], factory: newFactory(pilot), timeline: [], milestones: [],
+    c: { conversationId: null, questions: null, assets: [], submittedAt: null, approvedAt: null, rejections: [], architectureTicket: null, jalons: [], references: [] },
+    files: new Map(), uploads: new Map(),
+  };
+}
+
+/* Trois Planètes : le projet historique, en production (données ci-dessus). */
+const tp: Bundle = {
+  slug: "trois-planetes", name: "Trois Planètes", description: "Exploration spatiale newtonienne de trois planètes, sous Godot 4.",
+  dir: "/home/usine/DEV/jeux/trois-planetes", createdAt: NOW - 30 * 24 * 60 * MIN, present: true, phase: "production",
+  tickets, runs, factory, timeline, milestones: TP_MILESTONES,
+  c: {
+    conversationId: 40, questions: null, submittedAt: NOW - 29 * 24 * 60 * MIN, approvedAt: NOW - 29 * 24 * 60 * MIN + 40 * MIN,
+    rejections: ["Le vol doit être newtonien dès J2, pas « arcade » : reprends la section Gameplay."], architectureTicket: "T-0001",
+    jalons: TP_MILESTONES.map((m) => ({ ...m, objectif: `Livrer « ${m.title} » jouable.`, sortie: ["Scène de démonstration jouable", "Tests headless au vert"] })),
+    references: ["notes-vision.md"],
+    assets: [{ id: "vaisseau", categorie: "modele_3d", description: "Vaisseau du joueur, 12 m, silhouette massive", usage: "Vue troisième personne et cockpit", obligatoire: true, decision: "generer", fichiers: [], note: "Style industriel, pas de chrome" }],
+  },
+  files: new Map(), uploads: new Map([["assets_utilisateur/planete-ref.png", placeholderUpload("planete-ref.png")]]),
+};
+for (const [id, titre] of SECTIONS) tp.files.set(sectionPath(id), sectionText(tp, id, titre, `Section « ${titre} » de Trois Planètes, approuvée.`));
+tp.files.set("docs/reference/notes-vision.md", "# Notes de vision\n\nTrois planètes, une étoile, un vaisseau. Pas de friction dans le vide.\n");
+concepteurConversation(40, tp, [
+  msg(NOW - 29 * 24 * 60 * MIN, "assistant", "Conception soumise : 10 sections, 5 jalons. L'humain l'a approuvée."),
+]);
+
+/* Le Jardin des brumes : en conception, un formulaire de 4 questions et 3 demandes d'assets en attente. */
+const jdb = newBundle({
+  slug: "jardin-des-brumes", name: "Le Jardin des brumes",
+  description: "Jeu contemplatif : un robot jardinier restaure un jardin suspendu dans la brume.",
+  dir: "/home/usine/DEV/jeux/jardin-des-brumes", phase: "conception", createdAt: NOW - 50 * MIN,
+});
+jdb.c.conversationId = 50;
+jdb.c.references = ["notes-jardin.md", "croquis/serre.png"];
+jdb.files.set("docs/reference/notes-jardin.md", "# Notes\n\n- Un robot jardinier, lent et attachant.\n- La brume monte et descend avec l'heure du jour.\n- Pas de combat.\n");
+jdb.uploads.set("assets_utilisateur/brume-matin.jpg", placeholderUpload("brume-matin.jpg"));
+jdb.files.set(sectionPath("pitch"), sectionText(jdb, "pitch", "Pitch et intention",
+  "Un petit robot jardinier se réveille dans un jardin suspendu, englouti par la brume. Le joueur replante, taille, irrigue : " +
+  "chaque parcelle restaurée fait reculer la brume et révèle un morceau du jardin. Émotion visée : la sérénité, le plaisir de voir renaître."));
+jdb.files.set(sectionPath("gameplay"), sectionText(jdb, "gameplay", "Gameplay",
+  "Boucle de 30 s : repérer une plante fanée, l'arroser ou la tailler. Boucle de 5 min : restaurer une parcelle et dissiper sa brume. " +
+  "Boucle d'une heure : ouvrir une nouvelle terrasse du jardin. Contrôles : ZQSD pour se déplacer, clic gauche pour l'outil, molette pour changer d'outil."));
+jdb.files.set(sectionPath("monde"), "# Monde et décor\n\nTerrasses suspendues reliées par des passerelles. À définir : l'échelle exacte.\n");
+jdb.c.jalons = [
+  { id: "J1", title: "Une parcelle jouable", objectif: "Le robot se déplace, arrose et la brume recule sur une parcelle.", sortie: ["Déplacement fluide à 60 images/s", "La brume recule quand la parcelle est restaurée"] },
+  { id: "J2", title: "Le jardin complet", objectif: "Trois terrasses, cycle jour/nuit, musique." },
+];
+jdb.c.questions = {
+  intro: "Quelques choix structurants avant d'écrire **Monde**, **Interface** et **Technique**.",
+  askedAt: NOW - 4 * MIN,
+  items: [
+    { id: "camera", question: "Quelle caméra pour suivre le robot ?", type: "choix",
+      options: ["Troisième personne (épaule)", "Vue isométrique fixe", "Première personne"],
+      recommande: "Troisième personne (épaule) : on voit le robot jardiner et la brume autour de lui.", aide: "La caméra conditionne les contrôles et la lisibilité de la brume." },
+    { id: "saisons", question: "Quelles saisons dans la première version ?", type: "choix_multiple",
+      options: ["Printemps", "Été", "Automne", "Hiver"], recommande: "Printemps et Automne : deux ambiances contrastées suffisent pour commencer.", aide: null },
+    { id: "duree", question: "Durée visée d'une partie complète, en minutes ?", type: "nombre", options: null,
+      recommande: "90 minutes, pour finir la première version en une soirée.", aide: "Sert à dimensionner le nombre de terrasses et de plantes." },
+    { id: "danger", question: "Le robot peut-il être en danger (chute, brume toxique) ?", type: "oui_non", options: null,
+      recommande: "Non : le jeu reste contemplatif, sans échec possible.", aide: null },
+  ],
+};
+jdb.c.assets = [
+  { id: "robot_jardinier", categorie: "modele_3d", description: "Le robot jardinier (personnage joueur), 1,2 m, silhouette ronde, un arrosoir intégré",
+    usage: "Personnage joueur, visible en permanence en troisième personne", obligatoire: true, decision: null, fichiers: [], note: null },
+  { id: "musique_ambiance", categorie: "musique", description: "Nappe d'ambiance calme, 3 à 4 minutes, en boucle",
+    usage: "Fond sonore du jardin, varie avec la brume", obligatoire: false, decision: null, fichiers: [], note: null },
+  { id: "palette_reference", categorie: "image_reference", description: "Une ou deux images d'ambiance : brume, lumière dorée du matin",
+    usage: "Guide la direction artistique et les shaders de brume", obligatoire: false, decision: "fichier", fichiers: ["assets_utilisateur/brume-matin.jpg"], note: "Photo prise en Auvergne" },
+];
+concepteurConversation(50, jdb, [
+  msg(NOW - 50 * MIN, "user", "Nouveau projet : « Le Jardin des brumes ». L'humain a fourni des documents de référence (docs/reference/) : lis-les TOUS d'abord.\n- docs/reference/notes-jardin.md\n- docs/reference/croquis/serre.png\n\nCommence l'entretien."),
+  msg(NOW - 49 * MIN, "assistant", "Je lis d'abord tes notes et le croquis de la serre.", { toolCalls: [{ id: "k1", name: "read", args: JSON.stringify({ path: "docs/reference/notes-jardin.md" }) }] }),
+  msg(NOW - 49 * MIN, "tool", "# Notes\n\n- Un robot jardinier, lent et attachant.\n- La brume monte et descend avec l'heure du jour.\n- Pas de combat.", { tool: { callId: "k1", name: "read", isError: false } }),
+  msg(NOW - 40 * MIN, "assistant", "Tes notes suffisent pour écrire le **pitch** et le **gameplay**. J'ai aussi défini deux jalons.",
+    { thinking: "Pas de combat : la boucle repose sur la restauration. Le premier jalon doit être jouable vite.",
+      toolCalls: [{ id: "k2", name: "ecrire_section", args: JSON.stringify({ section: "pitch" }) }, { id: "k3", name: "ecrire_section", args: JSON.stringify({ section: "gameplay" }) }] }),
+  msg(NOW - 40 * MIN, "tool", "Section pitch écrite (612 caractères).", { tool: { callId: "k2", name: "ecrire_section", isError: false } }),
+  msg(NOW - 40 * MIN, "tool", "Section gameplay écrite (655 caractères).", { tool: { callId: "k3", name: "ecrire_section", isError: false } }),
+  msg(NOW - 4 * MIN, "assistant", "Il me manque quelques choix structurants : je t'envoie un formulaire de 4 questions, et 3 demandes d'assets.",
+    { toolCalls: [{ id: "k4", name: "poser_questions", args: JSON.stringify({ questions: 4 }) }, { id: "k5", name: "demander_assets", args: JSON.stringify({ assets: 3 }) }] }),
+  msg(NOW - 4 * MIN, "tool", "Formulaire affiché à l'humain. Ton tour s'arrête : ses réponses te reviendront dans un message.", { tool: { callId: "k4", name: "poser_questions", isError: false } }),
+  msg(NOW - 4 * MIN, "tool", "3 demandes d'assets affichées.", { tool: { callId: "k5", name: "demander_assets", isError: false } }),
+]);
+
+/* Un projet dont le dossier a disparu (present: false). */
+const absent = newBundle({ slug: "rallye-lunaire", name: "Rallye lunaire", description: "Course de buggys en basse gravité.",
+  dir: "/home/usine/DEV/jeux/rallye-lunaire", phase: "conception", createdAt: NOW - 9 * 24 * 60 * MIN, present: false });
+
+const projects: Bundle[] = [tp, jdb, absent];
+const startSlug = process.env.MOCK_PROJET ?? "jardin-des-brumes";
+let activeSlug: string | null = startSlug === "aucun" ? null : projects.some((p) => p.slug === startSlug) ? startSlug : "jardin-des-brumes";
+function active(): Bundle | null { return projects.find((p) => p.slug === activeSlug) ?? null; }
+const projectInfo = (b: Bundle, withDir: boolean) =>
+  ({ slug: b.slug, name: b.name, description: b.description, ...(withDir ? { dir: b.dir } : {}), phase: b.phase });
+function projectsView() {
+  return {
+    list: projects.map((b) => ({ slug: b.slug, name: b.name, description: b.description, dir: b.dir, createdAt: b.createdAt,
+      phase: b.present ? b.phase : null, actif: b.slug === activeSlug, present: b.present })),
+    active: activeSlug,
+  };
+}
+
+/* ---------- Simulation du concepteur ---------- */
+
+/** Le concepteur « réfléchit » puis répond ; `then` applique les effets de sa réponse (sections, questions…). */
+function concepteurReply(b: Bundle, thinking: string, text: string, then?: () => void, delay = 2200) {
+  const cid = b.c.conversationId;
+  const conv = cid != null ? conversations.get(cid) : null;
+  if (!conv) return;
+  conv.busy = true;
+  conv.live = { thinking, text: "", tools: [] };
+  pushConv(cid!);
+  setTimeout(() => {
+    conv.messages.push(msg(Date.now(), "assistant", text, { thinking }));
+    conv.live = null; conv.busy = false;
+    conv.usage.input += 5200; conv.usage.output += 380;
+    then?.();
+    pushConv(cid!);
+    changed();
+  }, delay);
+}
+const tellConcepteur = (b: Bundle, text: string) => {
+  const conv = b.c.conversationId != null ? conversations.get(b.c.conversationId) : null;
+  conv?.messages.push(msg(Date.now(), "user", text));
+};
+
+/** Soumet la conception dès que rien ne manque (c'est le code qui décide, pas l'agent). */
+function maybeSubmit(b: Bundle) {
+  if (b.phase !== "conception" || problemsOf(b).length) return;
+  b.phase = "validation_conception";
+  b.c.submittedAt = Date.now();
+  tellConcepteur(b, "[usine] Conception complète : soumise à l'humain pour validation.");
+  addEvent(null, "conception", "ok", "Conception soumise à l'humain", b);
+}
+
+function writeMissingSections(b: Bundle) {
+  for (const s of sectionsOf(b)) if (!s.done) b.files.set(s.path, sectionText(b, s.id, s.titre, `Section « ${s.titre} » écrite d'après les réponses de l'humain.`));
+  for (const j of b.c.jalons) if (!j.sortie?.length) j.sortie = ["Démonstration jouable de bout en bout", "Tests headless au vert"];
+  if (b.c.jalons.length < 2) b.c.jalons.push({ id: `J${b.c.jalons.length + 1}`, title: "Version complète", objectif: "Tout le périmètre de la première version.", sortie: ["Partie complète jouable"] });
+  addEvent(null, "conception", "info", "Concepteur : sections manquantes écrites", b);
+}
+
+const fmtAnswer = (v: unknown) => (Array.isArray(v) ? v.join(", ") : typeof v === "boolean" ? (v ? "oui" : "non") : String(v));
+
+/** Démarrage de la conception d'un nouveau projet : premier formulaire (avec une question texte). */
+function kickoff(b: Bundle) {
+  const cid = nextCid++;
+  b.c.conversationId = cid;
+  concepteurConversation(cid, b, [msg(Date.now(), "user", `Nouveau projet : « ${b.name} ».` +
+    (b.c.references.length ? `\nDocuments de référence :\n${b.c.references.map((f) => `- docs/reference/${f}`).join("\n")}` : "\nAucun document de référence.") + "\n\nCommence l'entretien.")]);
+  concepteurReply(b, "Je commence par le cœur du jeu : ce que fait le joueur et pour quelle émotion.",
+    "Bonjour ! Avant d'écrire quoi que ce soit, j'ai besoin de comprendre l'intention. Voici un premier formulaire.", () => {
+      b.c.questions = {
+        intro: "Le cœur du jeu.", askedAt: Date.now(),
+        items: [
+          { id: "joueur", question: "En une phrase, que fait le joueur la plupart du temps ?", type: "texte", options: null, recommande: null, aide: "Ex. « il pilote un vaisseau entre trois planètes »." },
+          { id: "vue", question: "2D ou 3D ?", type: "choix", options: ["3D", "2D", "2,5D (3D vue de côté)"], recommande: "3D : c'est le point fort de l'usine (Godot 4, Jolt).", aide: null },
+          { id: "multijoueur", question: "Multijoueur dans la première version ?", type: "oui_non", options: null, recommande: "Non : à garder pour plus tard.", aide: null },
+        ],
+      };
+    }, 1500);
+}
+
+/* ---------- Routes ---------- */
+
+const app = express();
+// Envoi de fichier brut : avant express.json et le contrôle du Content-Type.
+app.post("/api/conception/upload", express.raw({ type: () => true, limit: "200mb" }), (req, res) => {
+  const b = active();
+  if (!b) return fail(res, 409, NO_PROJECT);
+  const name = String(req.query.name ?? "");
+  if (!name) return fail(res, 400, "?name=<nom du fichier> manquant");
+  if (!Buffer.isBuffer(req.body) || !req.body.length) return fail(res, 400, "Fichier vide");
+  const safe = name.split(/[\\/]/).pop()!.replace(/[^\w.\- ]+/g, "_").replace(/^\.+/, "") || "fichier";
+  let file = safe;
+  for (let i = 2; b.uploads.has(`assets_utilisateur/${file}`); i++) file = safe.replace(/(\.[^.]*)?$/, `-${i}$1`);
+  const path = `assets_utilisateur/${file}`;
+  b.uploads.set(path, { type: String(req.headers["content-type"] || "application/octet-stream"), data: req.body });
+  addEvent(null, "assets", "info", `fichier reçu : ${path}`, b);
+  changed();
+  res.json({ path });
+});
+app.use(express.json());
+app.use((req, res, next) => {
+  if (["POST", "PATCH", "PUT"].includes(req.method) && req.path.startsWith("/api/") && !req.is("application/json") && req.path !== "/api/factory/pause" && req.path !== "/api/factory/resume")
+    return void res.status(415).json({ error: "Content-Type: application/json requis" });
+  next();
+});
+const fail = (res: Response, code: number, error: string) => void res.status(code).json({ error });
+const NO_PROJECT = "Aucun projet ouvert : choisis ou crée un projet.";
+// Sans projet ouvert, tout ce qui porte sur un projet répond 409.
+const PROJECT_ROUTES = /^\/api\/(tickets|runs|conversations|conception|pilot|factory|files)(\/|$)/;
+app.use((req, res, next) => {
+  if (PROJECT_ROUTES.test(req.path) && !active()) return fail(res, 409, NO_PROJECT);
+  next();
+});
+/** Le projet ouvert (garanti par le middleware ci-dessus). */
+const B = () => active()!;
+const byIdB = (id: string) => B().tickets.find((t) => t.id === id);
+
+app.get("/api/config", (_q, res) => {
+  const b = active();
+  if (!b) return void res.json({ project: null, projects: projectsView(), statuses: config.statuses, types: [], reviewers: [], milestones: [], links: [] });
+  res.json({ ...config, project: projectInfo(b, false), projects: projectsView(), milestones: b.milestones,
+    links: [{ label: "Dépôt du jeu", url: `http://127.0.0.1:3000/${b.slug}` }, MODEL_LINK] });
+});
+app.get("/api/state", (_q, res) => void res.json(computed()));
+app.get("/api/stream", (req, res) => {
+  openSse(req, res);
+  streamClients.add(res);
+  sse(res, "state", computed());
+  req.on("close", () => streamClients.delete(res));
+});
+
+/* ----- Projets ----- */
+
+app.get("/api/projects", (_q, res) => void res.json(projectsView()));
+app.post("/api/projects", (req, res) => {
+  const bd = req.body || {};
+  if (typeof bd.name !== "string" || !bd.name.trim()) return fail(res, 400, "Nom du jeu obligatoire");
+  const base = bd.name.normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "jeu";
+  let slug = base;
+  for (let i = 2; projects.some((p) => p.slug === slug); i++) slug = `${base}-${i}`;
+  const dir = typeof bd.dir === "string" && bd.dir.trim() ? bd.dir.trim().replace(/^~(?=\/|$)/, "/home/usine") : `/home/usine/DEV/jeux/${slug}`;
+  const refs: string[] = Array.isArray(bd.references) ? bd.references.map(String).filter((x: string) => x.trim())
+    : typeof bd.references === "string" && bd.references.trim() ? [bd.references.trim()] : [];
+  const b = newBundle({ slug, name: bd.name.trim(), description: typeof bd.description === "string" ? bd.description.trim() : "", dir, phase: "conception" });
+  for (const r of refs) {
+    const f = r.replace(/\/+$/, "").split("/").pop() || "reference";
+    const isDir = r.endsWith("/") || !/\.[a-z0-9]+$/i.test(f);
+    const names = isDir ? [`${f}/notes.md`, `${f}/croquis.png`] : [f];
+    for (const n of names) {
+      b.c.references.push(n);
+      if (n.endsWith(".md") || n.endsWith(".txt")) b.files.set(`docs/reference/${n}`, `# ${n}\n\n[maquette] copie de ${r}\n`);
+    }
+  }
+  projects.push(b);
+  addEvent(null, "projet", "ok", `Dépôt créé dans ${dir} (${refs.length} référence(s))`, b);
+  if (bd.open !== false) { activeSlug = slug; kickoff(b); }
+  changed();
+  res.status(201).json({ project: { slug, name: b.name, description: b.description, dir, createdAt: b.createdAt, phase: b.phase }, ...projectsView() });
+});
+app.post("/api/projects/register", (req, res) => {
+  const dir = req.body?.dir;
+  if (typeof dir !== "string" || !dir.trim()) return fail(res, 400, "dir obligatoire");
+  fail(res, 400, `[maquette] pas de usine.yaml dans ${dir}`);
+});
+app.post("/api/projects/:slug/open", (req, res) => {
+  const b = projects.find((p) => p.slug === req.params.slug);
+  if (!b) return fail(res, 404, `Projet inconnu : ${req.params.slug}`);
+  if (!b.present) return fail(res, 409, `Dossier introuvable : ${b.dir}`);
+  if (activeSlug !== b.slug) {
+    activeSlug = b.slug;
+    if (b.c.conversationId == null && b.phase === "conception") kickoff(b);
+    addEvent(null, "projet", "info", `Projet ouvert : ${b.name}`, b);
+  }
+  changed();
+  res.json(projectsView());
+});
+
+/* ----- Conception ----- */
+
+app.get("/api/conception", (_q, res) => void res.json(conceptionView(B())));
+app.post("/api/conception/answers", (req, res) => {
+  const b = B();
+  const answers = req.body?.answers;
+  if (!answers || typeof answers !== "object" || Array.isArray(answers)) return fail(res, 400, "answers : objet { idQuestion: réponse } attendu");
+  if (b.phase !== "conception") return fail(res, 409, `Impossible en phase « ${b.phase} ».`);
+  const q = b.c.questions;
+  if (!q) return fail(res, 409, "Aucune question en attente.");
+  b.c.questions = null;
+  const lines = q.items.map((it: Any) => `- **${it.question}** ${it.id in answers ? fmtAnswer(answers[it.id]) : "_(sans réponse : à toi de trancher)_"}`);
+  if (typeof answers._remarque === "string" && answers._remarque.trim()) lines.push(`\nRemarque : ${answers._remarque.trim()}`);
+  tellConcepteur(b, `Réponses de l'humain :\n\n${lines.join("\n")}`);
+  addEvent(null, "conception", "info", `Réponses au formulaire (${Object.keys(answers).length})`, b);
+  concepteurReply(b, "J'intègre les réponses et j'écris les sections qui manquent.",
+    "Merci ! J'ai tout ce qu'il me faut : j'écris les sections manquantes et je complète les jalons.", () => {
+      writeMissingSections(b);
+      maybeSubmit(b);
+    });
+  changed();
+  res.json(conceptionView(b));
+});
+app.post("/api/conception/assets", (req, res) => {
+  const b = B();
+  const d = req.body?.decisions;
+  if (!Array.isArray(d)) return fail(res, 400, "decisions : liste attendue");
+  if (b.phase !== "conception" && b.phase !== "validation_conception") return fail(res, 409, `Impossible en phase « ${b.phase} ».`);
+  for (const x of d) {
+    if (![null, "fichier", "generer", "inutile"].includes(x?.decision)) return fail(res, 400, `décision invalide pour ${String(x?.id)}`);
+    if (!b.c.assets.some((a) => a.id === x.id)) return fail(res, 400, `asset inconnu : ${String(x.id)}`);
+    if (x.decision === "fichier" && !(Array.isArray(x.fichiers) && x.fichiers.length)) return fail(res, 400, `asset « ${x.id} » : envoie d'abord un fichier`);
+    for (const f of x.fichiers || []) if (!b.uploads.has(f)) return fail(res, 400, `fichier inconnu : ${f}`);
+  }
+  for (const x of d) {
+    const a = b.c.assets.find((y) => y.id === x.id);
+    a.decision = x.decision;
+    if (Array.isArray(x.fichiers)) a.fichiers = x.fichiers.map(String);
+    if ("note" in x) a.note = x.note ? String(x.note) : null;
+  }
+  tellConcepteur(b, `Réponses sur les assets :\n\n${d.map((x: Any) => `- ${x.id} : ${x.decision ?? "sans décision"}${x.fichiers?.length ? ` (${x.fichiers.join(", ")})` : ""}${x.note ? ` — ${x.note}` : ""}`).join("\n")}`);
+  addEvent(null, "assets", "info", `Décisions sur ${d.length} asset(s)`, b);
+  concepteurReply(b, "Je reporte les décisions dans la section Assets.", "Noté : je mets à jour la section **Assets** en conséquence.", () => maybeSubmit(b), 1500);
+  changed();
+  res.json(conceptionView(b));
+});
+app.post("/api/conception/message", (req, res) => {
+  const b = B();
+  const text = req.body?.text;
+  if (typeof text !== "string" || !text.trim()) return fail(res, 400, "Texte vide");
+  if (b.phase !== "conception" && b.phase !== "validation_conception") return fail(res, 409, `Impossible en phase « ${b.phase} ».`);
+  if (b.phase === "validation_conception") { b.phase = "conception"; b.c.submittedAt = null; }
+  tellConcepteur(b, `Message de l'humain : ${text.trim()}`);
+  concepteurReply(b, "L'humain précise quelque chose : je regarde quelles sections sont touchées.",
+    `Bien reçu : « ${text.trim()} ». Je reprends les sections concernées.`, () => maybeSubmit(b));
+  changed();
+  res.json(conceptionView(b));
+});
+app.post("/api/conception/:decision", (req, res) => {
+  const b = B();
+  const note = typeof req.body?.note === "string" && req.body.note.trim() ? req.body.note.trim() : null;
+  if (!["approve", "reject"].includes(req.params.decision)) return fail(res, 404, "Décision inconnue (approve | reject)");
+  if (b.phase !== "validation_conception") return fail(res, 409, `Impossible en phase « ${b.phase} ».`);
+  if (req.params.decision === "reject") {
+    if (!note) return fail(res, 400, "Dis ce qui ne va pas (note obligatoire).");
+    b.phase = "conception"; b.c.submittedAt = null;
+    b.c.rejections.push(note);
+    addEvent(null, "conception", "warn", `conception refusée : ${note}`, b);
+    tellConcepteur(b, `L'humain refuse la conception : « ${note} ».\nCorrige les sections concernées (pose des questions si besoin), puis soumets à nouveau.`);
+    concepteurReply(b, "Le refus porte sur un point précis : je pose une question ciblée avant de corriger.",
+      "Compris. Avant de corriger, une précision :", () => {
+        b.c.questions = {
+          intro: `Suite au refus : « ${note} ».`, askedAt: Date.now(),
+          items: [
+            { id: "correction", question: "Qu'attends-tu exactement à la place ?", type: "texte", options: null, recommande: null, aide: "Sois concret : un exemple de jeu, une sensation, un chiffre." },
+            { id: "portee", question: "Quelles sections dois-je reprendre ?", type: "choix_multiple", options: ["Gameplay", "Monde et décor", "Direction artistique", "Périmètre et risques"],
+              recommande: "Gameplay et Périmètre et risques : c'est là que le refus a le plus d'effet.", aide: null },
+          ],
+        };
+      });
+  } else {
+    b.phase = "architecture"; b.c.approvedAt = Date.now();
+    b.milestones = b.c.jalons.map((j) => ({ id: j.id, title: j.title }));
+    const t = T(++seq, "Architecture du jeu : fondations, contrats, plan", "pret", "architecture", b.milestones[0]?.id ?? null, ["architecture"],
+      { priority: 1, thinking: "high", assignee: "ouvrier", files: ["game/", "docs/architecture.md", "docs/plan.md", "skills/"], created: iso(Date.now()), updated: iso(Date.now()),
+        body: `## Contexte\n\nConception approuvée${note ? ` (note : ${note})` : ""}. Poser les fondations du jeu.\n\n## Critères d'acceptation\n\n- [ ] docs/architecture.md\n- [ ] docs/plan.md\n` });
+    b.tickets.push(t);
+    b.c.architectureTicket = t.id;
+    addEvent(null, "conception", "ok", `Conception approuvée${note ? ` : ${note}` : ""}`, b);
+    addEvent(t.id, "creation", "info", "Ticket d'architecture créé", b);
+    // L'architecture « tourne » puis le projet passe en production.
+    setTimeout(() => {
+      t.status = "en_cours"; t.attempts = 1; touch(t);
+      const r = mkRun(t.id, 1, "running", "travail", 0, null, { worker: { conversationId: nextCid++, model: "qwen4-35b-a3b", thinking: "high" }, tokens: { input: 0, output: 0 } });
+      r.startedAt = Date.now();
+      b.runs.push(r); b.factory.running.push(t.id);
+      addEvent(t.id, "travail", "info", "Ouvrier démarré (architecture)", b);
+      changed();
+    }, 1500);
+    setTimeout(() => {
+      const r = b.runs.find((x) => x.ticketId === t.id);
+      if (r) { r.status = "ok"; r.phase = "fini"; r.endedAt = Date.now(); r.gates = OKGATES(r.id); }
+      t.status = "termine"; touch(t);
+      b.factory.running = b.factory.running.filter((id: string) => id !== t.id);
+      b.factory.metrics.done++;
+      b.phase = "production";
+      const j1 = b.milestones[0]?.id ?? null;
+      b.tickets.push(T(++seq, "Déplacement du personnage joueur", "pret", "code", j1, ["joueur"], { created: iso(Date.now()), updated: iso(Date.now()) }));
+      b.tickets.push(T(++seq, "Scène de démonstration du premier jalon", "brouillon", "integration", j1, ["demo"], { created: iso(Date.now()), updated: iso(Date.now()) }));
+      addEvent(t.id, "integration", "ok", "Architecture fusionnée : passage en production", b);
+      addEvent(null, "pilote", "info", `Pilote : jalon ${j1} découpé en 2 tickets`, b);
+      changed();
+    }, 12_000);
+  }
+  changed();
+  res.json(conceptionView(b));
+});
+
+/* ----- Tickets, runs, conversations, usine ----- */
+
+app.get("/api/tickets/:id", (req, res) => {
+  const b = B();
+  computeTickets(b);
+  const t = byIdB(req.params.id);
+  if (!t) return fail(res, 404, `Ticket ${req.params.id} introuvable`);
+  res.json({ ticket: t, runs: b.runs.filter((r) => r.ticketId === t.id), history: b.timeline.filter((e) => e.ticketId === t.id) });
+});
+app.post("/api/tickets", (req, res) => {
+  const b = B();
+  const bd = req.body || {};
+  if (!bd.title?.trim()) return fail(res, 400, "Le titre est obligatoire");
+  if (bd.status && !["brouillon", "pret"].includes(bd.status)) return fail(res, 400, "Statut initial : brouillon ou pret uniquement");
+  const t = T(++seq, bd.title.trim(), bd.status || "brouillon", bd.type || "code", bd.milestone ?? null, bd.labels || [],
+    { priority: bd.priority || 2, depends: bd.depends || [], files: bd.files || [], body: bd.body || "", created: iso(Date.now()), updated: iso(Date.now()) });
+  b.tickets.push(t);
+  computeTickets(b);
+  addEvent(t.id, "creation", "info", `Ticket créé par l'humain : ${t.title}`, b);
+  changed();
+  res.status(201).json(t);
+});
+const IN_FACTORY = ["en_cours", "verification", "revue"];
+app.patch("/api/tickets/:id", (req, res) => {
+  const b = B();
+  const t = byIdB(req.params.id);
+  if (!t) return fail(res, 404, `Ticket ${req.params.id} introuvable`);
+  const bd = req.body || {};
+  const keys = Object.keys(bd);
+  if (IN_FACTORY.includes(t.status) && keys.some((k) => k !== "priority"))
+    return fail(res, 409, `${t.id} est en cours dans l'usine : seule la priorité est modifiable. Utilisez « Arrêter » d'abord.`);
+  if (bd.status && IN_FACTORY.includes(bd.status)) return fail(res, 409, "Ce statut est réservé à l'usine : passez le ticket en « Prêt ».");
+  if (bd.status && !config.statuses.some((s) => s.id === bd.status)) return fail(res, 400, `Statut inconnu : ${bd.status}`);
+  for (const k of ["title", "status", "type", "priority", "milestone", "labels", "depends", "files", "body", "thinking", "captures"]) if (k in bd) t[k] = bd[k];
+  touch(t);
+  computeTickets(b);
+  addEvent(t.id, "modification", "info", `Modifié par l'humain : ${keys.join(", ")}`, b);
+  changed();
+  res.json(t);
+});
+app.post("/api/tickets/:id/comment", (req, res) => {
+  const b = B();
+  const t = byIdB(req.params.id);
+  if (!t) return fail(res, 404, `Ticket ${req.params.id} introuvable`);
+  if (!req.body?.text?.trim()) return fail(res, 400, "Commentaire vide");
+  addEvent(t.id, "commentaire", "info", `Humain : ${req.body.text}`, b);
+  const pid = b.factory.pilot.conversationId;
+  conversations.get(pid)?.messages.push(msg(Date.now(), "user", `Commentaire sur **${t.id}** : ${req.body.text}`));
+  pushConv(pid); changed();
+  res.json({ ok: true });
+});
+app.post("/api/tickets/:id/action", (req, res) => {
+  const b = B();
+  const t = byIdB(req.params.id);
+  if (!t) return fail(res, 404, `Ticket ${req.params.id} introuvable`);
+  const { action, note } = req.body || {};
+  const run = b.runs.filter((r) => r.ticketId === t.id).at(-1);
+  const stopRun = (why: string) => {
+    if (run?.status === "running") { run.status = "aborted"; run.endedAt = Date.now(); run.error = why; }
+    b.factory.running = b.factory.running.filter((id: string) => id !== t.id);
+  };
+  switch (action) {
+    case "relancer": t.status = "pret"; addEvent(t.id, "relance", "info", "Relancé par l'humain", b); break;
+    case "arreter":
+      if (!IN_FACTORY.includes(t.status)) return fail(res, 409, "Ce ticket n'est pas dans l'usine");
+      stopRun("Arrêté par l'humain"); t.status = "bloque"; addEvent(t.id, "arret", "warn", "Arrêté par l'humain", b); break;
+    case "abandonner": stopRun("Abandonné"); t.status = "abandonne"; addEvent(t.id, "abandon", "warn", "Abandonné par l'humain", b); break;
+    case "valider":
+      if (t.status !== "test_humain") return fail(res, 409, "Seul un ticket « test humain » se valide");
+      t.status = "termine"; addEvent(t.id, "validation", "ok", "Validé par l'humain", b); break;
+    case "refuser": {
+      if (t.status !== "test_humain") return fail(res, 409, "Seul un ticket « test humain » se refuse");
+      if (!note?.trim()) return fail(res, 400, "Une note est obligatoire pour refuser");
+      addEvent(t.id, "refus", "warn", `Refusé : ${note}`, b);
+      const c = T(++seq, `Correctif : ${note.slice(0, 60)}`, "brouillon", "correctif", t.milestone, ["correctif"], { parent: t.id, created: iso(Date.now()), updated: iso(Date.now()) });
+      b.tickets.push(c);
+      addEvent(c.id, "creation", "info", `Créé par le pilote après le refus de ${t.id}`, b);
+      break;
+    }
+    default: return fail(res, 400, `Action inconnue : ${action}`);
+  }
+  touch(t); computeTickets(b); changed();
+  res.json({ ok: true });
+});
+app.get("/api/runs/:runId/diff", (req, res) => {
+  const b = B();
+  const run = b.runs.find((r) => r.id === req.params.runId);
+  if (!run) return fail(res, 404, `Run ${req.params.runId} introuvable`);
+  const files: string[] = run.scope?.changed || b.tickets.find((t) => t.id === run.ticketId)?.files.filter((f: string) => !f.endsWith("/")) || [];
+  const out = files.map((f) => `diff --git a/${f} b/${f}\nindex 3f2a1c0..9b8e7d4 100644\n--- a/${f}\n+++ b/${f}\n@@ -1,8 +1,14 @@\n extends Node3D\n \n-var speed := 0.0\n+@export var thrust: float = 18.0\n+var velocity := Vector3.ZERO\n \n func _physics_process(delta: float) -> void:\n-\tposition += transform.basis.z * speed\n+\tvar g := planet.gravity_at(global_position)\n+\tvelocity += (g + _thrust_vector() * thrust) * delta\n+\tglobal_position += velocity * delta\n+\n+func _thrust_vector() -> Vector3:\n+\treturn Input.get_vector(\"gauche\", \"droite\", \"avant\", \"arriere\").normalized()\n`).join("");
+  res.type("text/plain").send(out || "");
+});
+app.get("/api/conversations/:cid", (req, res) => {
+  const cid = Number(req.params.cid);
+  if (!Number.isInteger(cid)) return fail(res, 400, "Identifiant de conversation invalide");
+  res.json(conversations.get(cid) || genericConversation(cid));
+});
+app.get("/api/conversations/:cid/stream", (req, res) => {
+  const cid = Number(req.params.cid);
+  const c = conversations.get(cid) || genericConversation(cid);
+  openSse(req, res);
+  if (!convClients.has(cid)) convClients.set(cid, new Set());
+  convClients.get(cid)!.add(res);
+  sse(res, "view", c);
+  req.on("close", () => convClients.get(cid)?.delete(res));
+});
+app.post("/api/pilot/message", (req, res) => {
+  const b = B();
+  const text = req.body?.text?.trim();
+  if (!text) return fail(res, 400, "Message vide");
+  const pid = b.factory.pilot.conversationId;
+  const conv = conversations.get(pid);
+  conv.messages.push(msg(Date.now(), "user", text));
+  conv.busy = true; b.factory.pilot.busy = true;
+  conv.live = { text: "", thinking: "L'humain écrit : je regarde le backlog pour voir ce qui est concerné.", tools: [] };
+  pushConv(pid); changed();
+  setTimeout(() => {
+    conv.messages.push(msg(Date.now(), "assistant", `Bien reçu. Je prends en compte : « ${text} ».\n\n- Je vérifie les tickets concernés\n- Je crée un brouillon si nécessaire`,
+      { thinking: conv.live.thinking }));
+    conv.live = null; conv.busy = false; b.factory.pilot.busy = false;
+    conv.usage.input += 3000; conv.usage.output += 120;
+    addEvent(null, "pilote", "info", "Pilote : message de l'humain traité", b);
+    pushConv(pid); changed();
+  }, 2500);
+  res.json({ ok: true });
+});
+app.post("/api/factory/:action", (req, res) => {
+  const b = B();
+  if (!["pause", "resume"].includes(req.params.action)) return fail(res, 400, "Action inconnue");
+  b.factory.paused = req.params.action === "pause";
+  addEvent(null, "usine", b.factory.paused ? "warn" : "ok", b.factory.paused ? "Usine mise en pause" : "Usine relancée", b);
+  changed();
+  res.json(b.factory);
+});
+app.put("/api/factory/parallel", (req, res) => {
+  const b = B();
+  const n = Number(req.body?.parallel);
+  if (!Number.isInteger(n) || n < 1 || n > 8) return fail(res, 400, "Le parallélisme doit être entre 1 et 8");
+  b.factory.parallel = n;
+  addEvent(null, "usine", "info", `Parallélisme réglé à ${n}`, b);
+  changed();
+  res.json(b.factory);
+});
+
+/* ----- Fichiers ----- */
+
+function fakeImage(p: string) {
+  const hue = [...p].reduce((a, c) => a + c.charCodeAt(0), 0) % 360;
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="400" viewBox="0 0 640 400">
+<defs><radialGradient id="p" cx="40%" cy="35%"><stop offset="0" stop-color="hsl(${hue},55%,62%)"/><stop offset="1" stop-color="hsl(${hue},60%,18%)"/></radialGradient>
+<radialGradient id="a" cx="50%" cy="50%"><stop offset=".78" stop-color="rgba(120,170,255,0)"/><stop offset=".86" stop-color="rgba(120,170,255,.55)"/><stop offset="1" stop-color="rgba(120,170,255,0)"/></radialGradient></defs>
+<rect width="640" height="400" fill="#05070d"/><circle cx="330" cy="215" r="190" fill="url(#a)"/><circle cx="330" cy="215" r="160" fill="url(#p)"/>
+<text x="14" y="388" fill="#8a93a3" font-family="monospace" font-size="13">${p.replace(/[<&>"]/g, "")}</text></svg>`;
+}
+
+app.get("/api/files", (req, res) => {
+  const b = B();
+  const p = String(req.query.path || "").replace(/^\/+/, "");
+  const up = b.uploads.get(p);
+  if (up) return void res.type(up.type).send(up.data);
+  const text = b.files.get(p);
+  if (text !== undefined) return void res.type("text/markdown; charset=utf-8").send(text);
+  if (p.endsWith(".log")) return void res.type("text/plain").send(`[maquette] journal ${p}\nGodot Engine v4.4.1.stable\n24 tests, 24 réussis\n`);
+  if (/\.(png|jpe?g|webp)$/i.test(p)) return void res.type("image/svg+xml").send(fakeImage(p));
+  fail(res, 404, "Fichier introuvable");
+});
+app.get("/vendor/marked.esm.js", (_q, res) => res.type("text/javascript").sendFile(MARKED));
+app.use(express.static(WEB));
+app.use("/api", (_q, res) => fail(res, 404, "Route inconnue"));
+
+app.listen(PORT, "127.0.0.1", () => console.log(`Maquette de l'usine : http://127.0.0.1:${PORT} (projet ouvert : ${activeSlug ?? "aucun"})`));

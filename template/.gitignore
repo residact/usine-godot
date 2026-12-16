@@ -1,0 +1,15 @@
+# Liens vers l'outillage partagé de l'usine (sans « / » final : ce sont des liens symboliques)
+/vendor
+/.bin
+/.venv
+/.cache
+# État local de l'usine pour ce projet (base durable, journaux, rapports)
+/.usine/
+# Godot
+/game/.godot/
+# Scripts d'essai des agents (godot --headless --path game -s res://.tmp/essai.gd)
+/game/.tmp/
+/game/export/
+*.translation
+.DS_Store
+*.log

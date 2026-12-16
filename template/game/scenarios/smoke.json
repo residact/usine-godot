@@ -1,0 +1,9 @@
+{
+  "scene": "res://src/main.tscn",
+  "steps": [
+    {"wait_frames": 5},
+    {"expect": "ping", "equals": "pong"},
+    {"wait_until": "ping", "equals": "pong", "timeout": 2},
+    {"screenshot": "smoke"}
+  ]
+}

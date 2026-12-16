@@ -1,0 +1,9 @@
+{
+  "scene": "res://src/debug/world_preview.tscn",
+  "steps": [
+    {"wait_frames": 5},
+    {"call": "preview_view", "args": [6000, -10, -80, 60]},
+    {"wait_frames": 30},
+    {"screenshot": "j1_preview_sky"}
+  ]
+}

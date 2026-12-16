@@ -1,0 +1,18 @@
+{
+  "scene": "res://src/debug/world_preview.tscn",
+  "steps": [
+    {"wait_frames": 5},
+    {"call": "preview_view", "args": [6000, -10, -80, -90]},
+    {"wait_until": "preview_ready", "equals": true, "timeout": 30},
+    {"wait_frames": 20},
+    {"screenshot": "j1_preview_6km"},
+    {"call": "preview_view", "args": [300, -10, -80, -20]},
+    {"wait_until": "preview_ready", "equals": true, "timeout": 30},
+    {"wait_frames": 20},
+    {"screenshot": "j1_preview_300m"},
+    {"call": "preview_view", "args": [40, -10, -80, -5]},
+    {"wait_until": "preview_ready", "equals": true, "timeout": 30},
+    {"wait_frames": 20},
+    {"screenshot": "j1_preview_40m"}
+  ]
+}

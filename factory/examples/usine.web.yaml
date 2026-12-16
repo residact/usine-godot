@@ -1,0 +1,45 @@
+# yaml-language-server: $schema=../schema/usine.schema.json
+# Exemple : l'usine sur une application web TypeScript (sans pack Godot). À copier à la racine du projet en usine.yaml,
+# puis écrire les prompts cités (on peut partir de ceux de factory/prompts/ en retirant ce qui est propre à Godot).
+version: 1
+project:
+  name: Carnet
+  description: Application web de prise de notes (Vite + TypeScript + Vitest).
+  brief: [docs/architecture.md, docs/plan.md]
+  references: [docs/api.md]
+models:
+  endpoint: http://127.0.0.1:8003/v1
+  context_window: 131072
+  max_tokens: 16384
+  vision: true
+  roles:
+    pilote:    { model: Qwen4-35B-A3B, thinking: high }
+    ouvrier:   { model: Qwen4-35B-A3B, thinking: medium }
+    relecteur: { model: Qwen4-35B-A3B, thinking: medium }
+factory:
+  port: 4810
+  parallel: 2
+tickets:
+  types:
+    - { id: contrat, label: Contrat, description: "Types et interfaces partagés." }
+    - { id: code, label: Code, description: "Un module et ses tests." }
+    - { id: correctif, label: Correctif, description: "Un défaut et son test de régression." }
+    - { id: epic, label: Epic, description: "Regroupe des tickets." }
+    - { id: test_humain, label: Test humain, description: "Vérification humaine." }
+  milestones:
+    - { id: M1, title: Notes locales }
+    - { id: M2, title: Synchronisation }
+workspace:
+  prepare:
+    - ln -sfn {main}/node_modules {wt}/node_modules
+  reserved: [usine.yaml, package.json, package-lock.json, tickets/, docs/, src/types/]
+  reserved_override_types: [contrat]
+gates:
+  - { id: check, label: "Types, lint, tests", run: "npx tsc --noEmit && npx eslint src && npx vitest run", timeout_s: 600 }
+agents:
+  pilote:  { prompt: prompts/pilote.md,  tools: [read, bash_lecture, tickets, view_capture] }
+  ouvrier: { prompt: prompts/ouvrier.md, tools: [read, write, edit, bash, run_check, rapport] }
+  relecteurs:
+    - { id: perimetre, label: Contrats et périmètre, prompt: prompts/relecteurs/perimetre.md, types: [code, contrat, correctif] }
+    - { id: tests, label: Tests significatifs, prompt: prompts/relecteurs/tests.md, types: [code, correctif] }
+  review_policy: bloquant

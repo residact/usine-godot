@@ -1,0 +1,155 @@
+# yaml-language-server: $schema={{USINE}}/factory/schema/usine.schema.json
+# Manifeste du projet (format v1). Créé par l'usine à la création du jeu, complété par l'agent de conception (jalons).
+# Chemins relatifs à ce dépôt. Prompts et skills : d'abord ce dépôt (pour surcharger), sinon ceux de l'usine.
+version: 1
+
+project:
+  name: "{{NOM}}"
+  description: "{{DESCRIPTION}}"
+  language: fr
+  # Lus par le superviseur avant de planifier.
+  brief:
+    - docs/conception/
+    - docs/architecture.md
+    - docs/plan.md
+  # Consultables à la demande.
+  references:
+    - docs/reference/
+    - docs/decisions.md
+
+models:
+  endpoint: http://127.0.0.1:8003/v1
+  api_key_env: USINE_LLM_KEY
+  context_window: 262144
+  max_tokens: 32768
+  vision: true
+  roles:
+    pilote:     { model: Qwen4-35B-A3B, thinking: high }
+    concepteur: { model: Qwen4-35B-A3B, thinking: high }
+    ouvrier:    { model: Qwen4-35B-A3B, thinking: medium }
+    relecteur:  { model: Qwen4-35B-A3B, thinking: medium }
+
+factory:
+  parallel: 3
+  worktrees: ../{{SLUG}}-wt
+  data: .usine
+  worker_timeout_min: 45
+  reviewer_timeout_min: 15
+  max_attempts: 3
+  auto_merge: true
+  milestone_gate: true
+  commit_tickets: true
+
+tickets:
+  dir: tickets
+  prefix: T
+  types:
+    - { id: architecture, label: Architecture, description: "Socle du jeu : contrats, configuration, conventions, plan. Écrit par l'architecte après la conception." }
+    - { id: contrat,      label: Contrat,      description: "Signatures, stubs, clés de configuration, signaux. Débloque des tickets de code." }
+    - { id: code,         label: Code,         description: "Implémente un module contre un contrat existant, avec ses tests." }
+    - { id: integration,  label: Intégration,  description: "Relie des modules existants : scènes, main, autoloads, scénarios de capture." }
+    - { id: shader,       label: Shader,       description: "Shader Godot (.gdshader) et son matériau." }
+    - { id: asset,        label: Asset,        description: "Modèle 3D (sculta → glb), matériau (Material Maker), effet (Effekseer), son." }
+    - { id: correctif,    label: Correctif,    description: "Corrige un défaut précis, avec test de régression." }
+    - { id: epic,         label: Epic,         description: "Regroupe des tickets ; jamais donné à un ouvrier." }
+    - { id: test_humain,  label: Test humain,  description: "Vérification ou décision humaine." }
+  # Remplis par l'agent de conception (outil definir_jalons), validés par toi.
+  milestones: []
+
+workspace:
+  # {usine} = dossier de l'usine, {main} = ce dépôt, {wt} = le worktree d'un ticket.
+  prepare:
+    - ln -sfn {usine}/vendor {wt}/vendor
+    - ln -sfn {usine}/.bin {wt}/.bin
+    - ln -sfn {usine}/.venv {wt}/.venv
+    - mkdir -p {wt}/.cache && ln -sfn {usine}/.cache/godot-api {wt}/.cache/godot-api
+    - "[ -d {main}/game/.godot ] && cp -r {main}/game/.godot {wt}/game/.godot || true"
+  reserved:
+    - usine.yaml
+    - tools/
+    - tickets/
+    - docs/
+    - game/project.godot
+    - game/addons/
+    - game/src/core/
+    - game/src/debug/debug_hook.gd
+    - .gitignore
+    - AGENTS.md
+  reserved_override_types: [architecture, contrat, integration]
+
+gates:
+  - id: check
+    label: Vérification complète (import, scripts, GUT, gdlint, API Godot 3)
+    run: tools/check.sh
+    timeout_s: 600
+  - id: captures
+    label: Captures des scénarios du ticket
+    run: tools/screens.sh --out {out} {captures}
+    when: captures
+    timeout_s: 600
+    produces: .cache/shots/{ticket}
+
+toolpacks:
+  godot:
+    godot: .bin/godot
+    project: game
+    api_docs: .cache/godot-api
+    test: tools/test.sh
+    screens: tools/screens.sh
+    asset: tools/asset.sh
+  mcp:
+    godot:
+      command: node
+      args: ["{usine}/factory/node_modules/@coding-solo/godot-mcp/build/index.js"]
+      # godot-headless : enveloppe qui ajoute --headless (sinon run_project ouvre une vraie fenêtre sur le bureau).
+      # Outils de scène (create_scene, add_node…) exclus : leur script n'est pas typé et casse sous « avertissements = erreurs ».
+      env: { GODOT_PATH: "{usine}/.bin/godot-headless", DEBUG: "false" }
+      tools: [run_project, get_debug_output, stop_project]
+
+agents:
+  concepteur:
+    prompt: prompts/concepteur.md
+    tools: [read, bash_lecture, godot_api, skill, conception]
+  pilote:
+    prompt: prompts/pilote.md
+    tools: [read, bash_lecture, godot_api, skill, tickets, view_capture]
+  ouvrier:
+    prompt: prompts/ouvrier.md
+    tools: [read, write, edit, bash, run_check, godot_api, godot_test, godot_screenshot, mcp_godot, skill, rapport]
+  # Spécialité par type de ticket : un prompt ajouté à celui de l'ouvrier, des outils et des skills chargés d'office.
+  specialites:
+    architecture: { prompt: prompts/specialites/architecture.md, thinking: high, skills: [gdscript-godot4, architecture-jeu, tests-gut, scenarios-captures] }
+    contrat:      { prompt: prompts/specialites/contrat.md, skills: [gdscript-godot4] }
+    code:         { prompt: prompts/specialites/code.md, skills: [gdscript-godot4, tests-gut] }
+    correctif:    { prompt: prompts/specialites/code.md, skills: [gdscript-godot4, tests-gut] }
+    integration:  { prompt: prompts/specialites/integration.md, skills: [gdscript-godot4, scenes-integration, scenarios-captures] }
+    shader:       { prompt: prompts/specialites/shader.md, skills: [shaders-godot, scenarios-captures] }
+    asset:        { prompt: prompts/specialites/asset.md, tools: [godot_asset], skills: [assets-3d, effekseer, material-maker] }
+  relecteurs:
+    - id: perimetre
+      label: Contrats et périmètre
+      prompt: prompts/relecteurs/perimetre.md
+      types: [architecture, code, contrat, integration, shader, correctif]
+    - id: api_godot
+      label: API Godot 4.8
+      prompt: prompts/relecteurs/api_godot.md
+      tools: [godot_api, skill]
+      types: [architecture, code, contrat, integration, shader, correctif]
+    - id: tests
+      label: Tests significatifs
+      prompt: prompts/relecteurs/tests.md
+      types: [architecture, code, correctif]
+    - id: visuel
+      label: Rendu (vision)
+      prompt: prompts/relecteurs/visuel.md
+      tools: [view_capture]
+      when: captures
+    - id: perf
+      label: Performance et frame
+      prompt: prompts/relecteurs/perf.md
+      types: [code, integration, shader]
+      labels: [perf, rendu, frame]
+  review_policy: bloquant
+
+ui:
+  links: []
