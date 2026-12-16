@@ -1065,11 +1065,24 @@ export class Factory extends EventEmitter {
       case "refuser":
         if (t.status !== "test_humain") throw new Error("Seul un ticket « test humain » se refuse.");
         if (!note) throw new Error("Dis ce qui ne va pas (note obligatoire).");
+        const sheet = note.startsWith("Retour de la feuille de test");
+        if (sheet) {
+          // Le retour complet reste lisible dans le ticket (le journal n'en garde qu'une ligne).
+          const stamp = new Date().toLocaleString("fr-FR", { dateStyle: "short", timeStyle: "short" });
+          const block = `## Retour humain du ${stamp}\n\n${note.split("\n").map((l) => `> ${l}`).join("\n")}\n\n`;
+          const body = /^## Journal\s*$/m.test(t.body) ? t.body.replace(/^## Journal\s*$/m, `${block}## Journal`) : `${t.body.trimEnd()}\n\n${block}`;
+          this.tickets.update(t.id, { body }, "humain");
+        }
         this.tickets.appendJournal(t.id, "humain", `refusé : ${note}`);
         await this.tellPilot(
           `refus:${t.id}:${Date.now()}`,
-          `L'humain a refusé ${t.id} « ${t.title} » : « ${note} ».\nReformule son retour en critères chiffrés, puis crée les tickets correctifs (type correctif, jalon ${t.milestone ?? "courant"}). ` +
-            `Ajoute leurs ids au journal de ${t.id} (commenter_ticket). ${t.id} reste en test humain.`,
+          sheet
+            ? `L'humain a refusé ${t.id} « ${t.title} » avec sa feuille de test :\n\n${note}\n\n` +
+                `Traite chaque entrée : un ticket correctif par défaut Dn (jalon ${t.milestone ?? "courant"}, critères chiffrés, test de régression ; lis les captures jointes avec read), ` +
+                `un ticket par demande An (jalon ${t.milestone ?? "courant"}), un ticket brouillon par idée In. Ne touche pas aux points marqués OK. ` +
+                `Puis commente ${t.id} (commenter_ticket) avec la correspondance « D1 → T-xxxx, … ». ${t.id} reste en test humain.`
+            : `L'humain a refusé ${t.id} « ${t.title} » : « ${note} ».\nReformule son retour en critères chiffrés, puis crée les tickets correctifs (type correctif, jalon ${t.milestone ?? "courant"}). ` +
+                `Ajoute leurs ids au journal de ${t.id} (commenter_ticket). ${t.id} reste en test humain.`,
         );
         return;
       default:

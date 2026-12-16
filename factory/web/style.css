@@ -495,3 +495,34 @@ ul.cc-links { list-style: none; margin: 0; padding: 0; display: flex; flex-direc
   #drawer { width: 100vw; }
   #links { display: none; }
 }
+
+/* ---------- Feuille de test humain ---------- */
+.test-sheet { border-top-color: #14b8a6; }
+.test-sheet[hidden] { display: none; }
+.ts-hints { color: var(--text2); font-size: 12.5px; background: var(--panel2); border-radius: var(--radius); padding: 8px 10px; margin-bottom: 10px; }
+.ts-points { display: flex; flex-direction: column; gap: 6px; }
+.ts-point { border: 1px solid var(--border); border-left: 3px solid var(--border2); border-radius: var(--radius); background: var(--panel); padding: 8px 10px; }
+.ts-point.ok { border-left-color: var(--ok); }
+.ts-point.ko { border-left-color: var(--err); background: #1d1617; }
+.ts-point.nt { border-left-color: var(--muted); opacity: .8; }
+.ts-point-head { display: flex; gap: 10px; align-items: flex-start; }
+.ts-num { flex: none; width: 22px; height: 22px; border-radius: 50%; background: var(--panel3); color: var(--text2); display: grid; place-items: center; font-size: 11.5px; }
+.ts-text { flex: 1; min-width: 0; }
+.ts-point .seg-btn { padding: 3px 9px; font-size: 12px; white-space: nowrap; }
+.ts-point .seg-btn.active.ok { background: #1f6b4b; }
+.ts-point .seg-btn.active.ko { background: #8a2f2a; }
+.ts-point .seg-btn.active.nt { background: #3b4352; }
+.ts-detail { margin: 8px 0 0 32px; display: flex; flex-direction: column; gap: 6px; }
+.ts-detail textarea, .ts-extra textarea { width: 100%; resize: vertical; }
+.ts-extras { margin-top: 14px; display: flex; flex-direction: column; gap: 6px; }
+.ts-extra { display: grid; grid-template-columns: 170px 1fr auto; gap: 6px; align-items: start; }
+.ts-extra .ts-shots { grid-column: 2; }
+.ts-add { display: flex; gap: 6px; }
+.ts-shots { display: flex; flex-wrap: wrap; gap: 6px; }
+.ts-shots .chip { display: inline-flex; align-items: center; gap: 4px; background: var(--panel3); border-radius: 10px; padding: 1px 4px 1px 9px; font-size: 11.5px; color: var(--text2); }
+.ts-shots .chip-x { background: none; border: none; color: var(--muted); cursor: pointer; font: inherit; }
+.ts-foot { position: sticky; bottom: 0; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 12px; padding: 10px 0 4px; background: var(--bg2); border-top: 1px solid var(--border); }
+.ts-count { display: flex; gap: 10px; font-size: 12.5px; }
+.ts-count .ok { color: var(--ok); }
+.ts-count .ko { color: var(--err); }
+.ts-warn { color: var(--warn); }

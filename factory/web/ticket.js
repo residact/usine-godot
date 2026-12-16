@@ -2,6 +2,7 @@
 import { api, store } from "./api.js";
 import { h, clear, fill, md, toast, modal, confirmBox, statusPill, fmtAgo, fmtDateTime, splitList, splitLines, splitComma, IN_FACTORY } from "./ui.js";
 import { renderRuns, renderDiff, renderAgents, renderHistory } from "./runs.js";
+import { mountTestSheet } from "./testsheet.js";
 
 const TABS = [["runs", "Runs"], ["diff", "Diff"], ["agents", "Agents"], ["history", "Historique"]];
 
@@ -15,11 +16,14 @@ export function mountTicket(root, id, onClose) {
   const fields = h("div.tp-fields");
   const actions = h("div.tp-actions");
   const bodyBox = h("div.tp-body");
+  const sheetBox = h("section.tp-section.test-sheet", { hidden: true });
+  let sheet = null;
   const tabBar = h("nav.subtabs");
   const tabBody = h("div.tp-tabbody");
   const commentBox = commentForm();
   const scroller = h("div.tp-scroll",
     fields, actions,
+    sheetBox,
     h("section.tp-section", bodyBox),
     h("section.tp-section", commentBox),
     h("section.tp-section", tabBar, tabBody));
@@ -54,8 +58,18 @@ export function mountTicket(root, id, onClose) {
     renderHead();
     if (!busyIn(fields)) renderFields();
     renderActions();
+    renderSheet();
     if (!editing) renderBody();
     renderTabs();
+  }
+
+  /** Ticket en test humain : feuille de test point par point (verdicts, ajouts, valider / refuser). */
+  function renderSheet() {
+    const on = data.ticket.status === "test_humain";
+    sheetBox.hidden = !on;
+    if (!on) { sheet = null; sheetBox.replaceChildren(); return; }
+    if (sheet) sheet.update();
+    else sheet = mountTestSheet(sheetBox, () => data.ticket, () => load());
   }
 
   /* ---------- En-tête et champs ---------- */
@@ -139,7 +153,9 @@ export function mountTicket(root, id, onClose) {
       onclick: () => doAction(label, action, needNote),
     }, label);
     if (IN_FACTORY.includes(t.status)) btns.push(act("Arrêter", "arreter", "warn"));
-    if (t.status === "test_humain") btns.push(act("Valider", "valider", "primary"), act("Refuser…", "refuser", "danger", true));
+    if (t.status === "test_humain") btns.push(h("button.btn.primary", {
+      onclick: () => sheetBox.scrollIntoView({ behavior: "smooth", block: "start" }),
+    }, "Feuille de test ↓"));
     if (["bloque", "abandonne", "termine", "test_humain"].includes(t.status) || (t.run && t.run.status !== "running" && t.status === "pret"))
       btns.push(act("Relancer", "relancer"));
     if (!["termine", "abandonne"].includes(t.status)) btns.push(act("Abandonner", "abandonner", "ghost"));
