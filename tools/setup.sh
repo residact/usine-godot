@@ -79,6 +79,30 @@ install_addon zylann.voxel "$VOXEL_URL" "addons/zylann.voxel"
 install_addon terrain_3d "$TERRAIN3D_URL" "addons/terrain_3d"
 install_addon effekseer "$EFFEKSEER_GODOT_URL" "addons/effekseer"
 
+# Effekseer en ligne de commande (.efkproj → .efkefc) : il lui faut libOpenGL et libGLU, extraites des paquets Ubuntu
+# (sans installation système), et un écran : Xvfb privé. Commande : .bin/effekseer-convert entrée.efkproj sortie.efkefc
+if [ -d .bin/effekseer/Tool ] && [ ! -e .bin/effekseer-libs/usr/lib/x86_64-linux-gnu/libOpenGL.so.0 ]; then
+  say "bibliothèques OpenGL pour l'outil Effekseer (paquets extraits, sans root)"
+  ( cd "$DL" && apt-get download libopengl0 libglu1-mesa >/dev/null 2>&1 ) || die "apt-get download libopengl0 libglu1-mesa a échoué"
+  for d in "$DL"/libopengl0_*.deb "$DL"/libglu1-mesa_*.deb; do dpkg-deb -x "$d" .bin/effekseer-libs; done
+fi
+cat >.bin/effekseer-convert <<'SH'
+#!/usr/bin/env bash
+# .bin/effekseer-convert entrée.efkproj sortie.efkefc : convertit un projet Effekseer en effet chargeable par Godot.
+set -euo pipefail
+[ $# -eq 2 ] || { echo "usage : effekseer-convert entrée.efkproj sortie.efkefc"; exit 2; }
+BIN="$(cd "$(dirname "$0")" && pwd)"
+in="$(realpath "$1")"; out="$(realpath -m "$2")"; mkdir -p "$(dirname "$out")"
+for n in $(seq 270 380); do [ -e "/tmp/.X$n-lock" ] || [ -e "/tmp/.X11-unix/X$n" ] || { D=$n; break; }; done
+"$BIN/Xvfb" ":$D" -screen 0 640x480x24 -nolisten tcp >/dev/null 2>&1 & X=$!
+trap 'kill $X 2>/dev/null; wait $X 2>/dev/null' EXIT
+for _ in $(seq 50); do [ -e "/tmp/.X11-unix/X$D" ] && break; sleep 0.1; done
+cd "$BIN/effekseer/Tool"
+DISPLAY=":$D" LD_LIBRARY_PATH="$BIN/effekseer-libs/usr/lib/x86_64-linux-gnu" timeout 120 ./Effekseer -cui -in "$in" -o "$out" >/dev/null 2>&1 || true
+[ -s "$out" ] && echo "OK : $out" || { echo "ÉCHEC de la conversion"; exit 1; }
+SH
+chmod +x .bin/effekseer-convert
+
 # godot-mcp lance Godot sans --headless : cette enveloppe l'impose (aucune fenêtre ne s'ouvre sur le bureau).
 printf '#!/usr/bin/env bash\nexec "$(dirname "$0")/godot" --headless "$@"\n' >.bin/godot-headless && chmod +x .bin/godot-headless
 
@@ -93,6 +117,13 @@ fi
 # ---------------------------------------------------------------- usine
 say "dépendances de l'usine"
 ( cd factory && npm ci --no-audit --no-fund --loglevel=error 2>/dev/null || npm install --no-audit --no-fund --loglevel=error )
+
+# godot-mcp : son script d'opérations n'est pas typé et casse dans un projet où les avertissements sont des erreurs.
+# On l'exempte (lui seul) de ces avertissements ; idempotent, refait après chaque npm install.
+OPS=factory/node_modules/@coding-solo/godot-mcp/build/scripts/godot_operations.gd
+if [ -f "$OPS" ] && ! grep -q '^@warning_ignore_start' "$OPS"; then
+  sed -i '2a @warning_ignore_start("untyped_declaration", "unused_variable", "unused_local_constant", "unused_private_class_variable", "shadowed_variable", "shadowed_variable_base_class", "shadowed_global_identifier", "unreachable_code", "unreachable_pattern", "standalone_expression", "standalone_ternary", "incompatible_ternary", "unassigned_variable", "unassigned_variable_op_assign", "unsafe_void_return", "int_as_enum_without_cast", "int_as_enum_without_match", "static_called_on_instance", "inferred_declaration")' "$OPS"
+fi
 
 # ---------------------------------------------------------------- référence d'API (moteur + extensions)
 # Un petit projet temporaire avec tous les addons sert à charger les GDExtensions pour en extraire la documentation.

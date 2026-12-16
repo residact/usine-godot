@@ -33,6 +33,13 @@ for sc in "$@"; do
   DISPLAY=":$DISP" VK_ICD_FILENAMES="$LVP" timeout 240 "$GODOT" --path game --rendering-driver vulkan --resolution 1280x720 \
     -- --scenario="res://$rel" --shots="$OUT" >"$log" 2>&1
   code=$?
+  # Plantage du rendu Vulkan logiciel (constaté avec Terrain3D sous lavapipe) : on refait en OpenGL (gl_compatibility).
+  if { [ $code -ge 128 ] && [ $code -ne 124 ]; } || grep -q 'Program crashed' "$log"; then
+    echo "  (rendu Vulkan planté, nouvel essai en OpenGL gl_compatibility)"
+    DISPLAY=":$DISP" timeout 240 "$GODOT" --path game --rendering-method gl_compatibility --rendering-driver opengl3 \
+      --resolution 1280x720 -- --scenario="res://$rel" --shots="$OUT" >"$log" 2>&1
+    code=$?
+  fi
   shots=$(grep -o "$OUT/[^ ]*\.png" "$log" | sort -u | tr '\n' ' ')
   case $code in
     0) echo "✔ $sc ($(( $(date +%s) - t )) s) ${shots:-$(ls "$OUT"/*.png 2>/dev/null | tr '\n' ' ')}";;

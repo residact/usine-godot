@@ -41,7 +41,7 @@ gdscript/warnings/integer_division=1
 
 [editor_plugins]
 
-# Effekseer : sans ce plugin, aucun .efkefc ne s'importe (« No loader found »).
+; Effekseer : sans ce plugin, aucun .efkefc ne s'importe (« No loader found »).
 enabled=PackedStringArray("res://addons/effekseer/plugin.cfg")
 
 [display]

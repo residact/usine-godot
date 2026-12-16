@@ -102,9 +102,9 @@ toolpacks:
       command: node
       args: ["{usine}/factory/node_modules/@coding-solo/godot-mcp/build/index.js"]
       # godot-headless : enveloppe qui ajoute --headless (sinon run_project ouvre une vraie fenêtre sur le bureau).
-      # Outils de scène (create_scene, add_node…) exclus : leur script n'est pas typé et casse sous « avertissements = erreurs ».
+      # Script d'opérations exempté des avertissements-erreurs par tools/setup.sh. update_project_uids exclu (touche tout le projet).
       env: { GODOT_PATH: "{usine}/.bin/godot-headless", DEBUG: "false" }
-      tools: [run_project, get_debug_output, stop_project]
+      tools: [run_project, get_debug_output, stop_project, create_scene, add_node, save_scene]
 
 agents:
   concepteur:

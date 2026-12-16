@@ -1,6 +1,6 @@
 ---
 titre: Effekseer (effets de particules .efkefc)
-description: Pour jouer un effet visuel Effekseer (explosion, laser, impact) — import des .efkefc, EffekseerEmitter3D, lecture/arrêt/autofree, effets d'exemple fournis, limites en headless.
+description: Pour jouer un effet visuel Effekseer (explosion, laser, impact) — conversion .efkproj → .efkefc, import des .efkefc, EffekseerEmitter3D, lecture/arrêt/autofree, effets d'exemple fournis, limites en headless.
 fichiers: ["game/src/fx/**", "game/assets/fx/**"]
 mots: [Effekseer, EffekseerEmitter3D, EffekseerEffect, EffekseerSystem, efkefc, "effet de particules"]
 ---
@@ -31,12 +31,14 @@ textures mais l'émetteur ne joue jamais (`is_playing()` false, durée 0).
 - Effets CC-0 prêts : `vendor/effekseer-samples/` — `.efkefc` dans `00_Basic/` (Laser01-03, Simple_Turbulence_Fireworks,
   Simple_Sprite_BillBoard, Simple_Ring_Shape1…), `00_MaterialBasic/`, `00_Version16/` (Aura01, Barrior01,
   ForceFieldTornado…), `02_Tktk03/` (Light, ToonHit, ToonWater), `03_Hanmado01/Effect/`. Les dossiers `01_*` ne
-  contiennent que des `.efkproj` : inutilisables.
+  contiennent que des `.efkproj` : à convertir d'abord (`.bin/effekseer-convert`, voir plus bas).
 - Copier l'effet AVEC ses dossiers voisins (`Texture/`, `Model/`, `Material/`) : les chemins internes sont relatifs
   (ex. `Texture/LaserMain01.png` à côté du `.efkefc`). Ex. `cp -r vendor/effekseer-samples/00_Basic/{Laser01.efkefc,Texture}
   game/assets/fx/`. Crédit apprécié : « Effekseer » + auteur.
-- Créer/modifier un effet demande l'éditeur graphique `.bin/effekseer/Effekseer` (humain). Sa ligne de commande
-  `-cui -in X.efkproj -o X.efkefc` existe mais plante ici (libOpenGL.so.0 absente) : pas de conversion automatique.
+- Créer/modifier un effet demande l'éditeur graphique `.bin/effekseer/Effekseer` (humain). Mais un projet `.efkproj`
+  (ex. `vendor/effekseer-samples/01_*/`) se CONVERTIT en ligne de commande, vérifié :
+  `.bin/effekseer-convert vendor/effekseer-samples/01_NextSoft01/MagicCold.efkproj game/assets/fx/magic_cold.efkefc`
+  (copie aussi ses textures à côté, mêmes chemins relatifs que dans le dossier d'origine), puis import Godot.
 - Options d'import (`.efkefc.import` › `[params]`) : `scale=1.0` (les exemples sont petits : ~1-3 m), `data_type`, `compress`.
 
 ## Recette (vérifiée : rendu visible, `finished` émis, autofree libère le nœud)

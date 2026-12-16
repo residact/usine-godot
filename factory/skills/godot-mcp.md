@@ -1,7 +1,7 @@
 ---
 titre: Outils godot-mcp (mcp_godot_*) — quand s'en servir, quand les éviter
 description: Ce que font réellement les outils mcp_godot_* (godot-mcp 0.1.1), leurs paramètres, leurs limites constatées dans ce projet, et quoi utiliser à la place (run_check, godot_test, godot_screenshot, .tscn écrit à la main).
-mots: [mcp_godot, godot-mcp, run_project, get_debug_output, stop_project]
+mots: [mcp_godot, godot-mcp, run_project, get_debug_output, stop_project, create_scene, add_node, save_scene]
 ---
 Source lue : `factory/node_modules/@coding-solo/godot-mcp/build/index.js` et `build/scripts/godot_operations.gd`.
 Chaque outil a été appelé par un vrai client MCP sur une copie du projet. `projectPath` est rempli par l'usine
@@ -12,13 +12,14 @@ Chaque outil a été appelé par un vrai client MCP sur une copie du projet. `pr
 |---|---|
 | Savoir si le code compile, si les tests passent | `run_check`, `godot_test` (jamais `run_project`) |
 | Voir le rendu, prouver un comportement en jeu | scénario + `godot_screenshot` (skill `scenarios-captures`) |
-| Créer / modifier une scène | `.tscn` texte ou code (skill `scenes-integration`) — PAS `create_scene`/`add_node` |
+| Créer / modifier une scène | `.tscn` texte ou code (skill `scenes-integration`) ; `create_scene`/`add_node` pour un squelette simple |
 | Lire les messages d'exécution du jeu (print, erreurs) | scénario + `godot_screenshot` (le log est dans la sortie) |
 | Connaître l'uid d'un fichier | inutile : référencer par `path="res://…"` |
 
 ## Les outils et ce qu'ils font vraiment
 Outils exposés par l'usine (`usine.yaml` › `toolpacks.mcp.godot.tools`) : `run_project`, `get_debug_output`,
-`stop_project`. Les autres outils du serveur (scènes, uid, éditeur…) ne sont pas exposés (voir « Limite » plus bas).
+`stop_project`, `create_scene`, `add_node`, `save_scene`. Non exposés : `get_uid`, `update_project_uids` (modifie tout
+le projet : ton travail serait rejeté), `launch_editor` et les autres.
 
 - **`run_project`** `{scene?}` → lance le jeu (`godot -d --path game [scène]`) ; l'usine force `--headless` : pas de
   fenêtre, pas de rendu, mais la logique, la physique et les `print` tournent. Un seul jeu à la fois (relancer tue le
@@ -37,14 +38,12 @@ Outils exposés par l'usine (`usine.yaml` › `toolpacks.mcp.godot.tools`) : `ru
 - **`update_project_uids`** `{}` → réenregistre toutes les ressources du projet : MODIFIE de nombreux fichiers hors
   de ton ticket → **interdit** (ton travail serait rejeté pour fichiers non autorisés).
 
-## Limite constatée dans CE projet
-`create_scene`, `add_node`, `save_scene`, `get_uid`, `update_project_uids` exécutent le script non typé
-`godot_operations.gd` avec les réglages du projet ; comme les avertissements sont des erreurs, ils échouent avec :
-```
-Failed to create scene: SCRIPT ERROR: Parse Error: Variable "debug_mode" has no static type. (Warning treated as error.)
-   at: GDScript::reload (…/godot-mcp/build/scripts/godot_operations.gd:5)
-```
-C'est pourquoi ils ne sont pas exposés : écris la scène en texte (`scenes-integration`).
+## Limite dans CE projet
+Le script d'opérations de godot-mcp n'est pas typé ; l'usine l'exempte des avertissements-erreurs (tools/setup.sh),
+donc `create_scene`, `add_node`, `save_scene` fonctionnent. Ils restent limités (racine nommée `root`, propriétés
+non scalaires ignorées, `nodeType` d'un script qui utilise un autoload refusé) : pour une scène non triviale, écris le
+`.tscn` en texte (`scenes-integration`). Une ligne `ERROR: Condition "p_owner == this"` après `create_scene` est sans
+conséquence (défaut du script d'origine).
 
 ## Si tu dois quand même lancer le jeu
 1. `mcp_godot_run_project` avec `{"scene": "res://src/demo.tscn"}` (ou rien pour `main.tscn`).

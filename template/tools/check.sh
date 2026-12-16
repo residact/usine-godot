@@ -54,7 +54,7 @@ if out=$(.venv/bin/gdlint game/src game/tests 2>&1); then step "✔" "gdlint" ""
 else step "✘" "gdlint" "$(echo "$out" | tail -1)"; echo "$out" | grep -v '^Failure' | head -30; FAIL=1; fi
 
 # 5. Noms Godot 3 (la mémoire des modèles) dans le code du jeu
-G3='\b(Spatial|KinematicBody|RigidBody|StaticBody|MeshInstance|CollisionShape|DirectionalLight|OmniLight|Position3D|SpatialMaterial|PoolVector3Array|PoolIntArray|PoolRealArray|PoolStringArray|PoolByteArray|OpenSimplexNoise)\b|\b(deg2rad|rad2deg|rand_range|stepify|linear_interpolate)\(|\.instance\(\)|\byield\(|\bexport var\b|\bonready var\b|\.translation\b|get_world\(\)'
+G3='\b(Spatial|KinematicBody|RigidBody|StaticBody|MeshInstance|CollisionShape|DirectionalLight|OmniLight|Position3D|SpatialMaterial|PoolVector3Array|PoolIntArray|PoolRealArray|PoolStringArray|PoolByteArray|OpenSimplexNoise)\b|\b(deg2rad|rad2deg|rand_range|stepify|linear_interpolate)\(|\.instance\(\)|\byield\(|(^|[[:space:]])(export|onready) var\b|\.translation\b|get_world\(\)'
 if hits=$(grep -rnE "$G3" game/src game/tests --include='*.gd' 2>/dev/null); then
   step "✘" "noms Godot 3" "(utilise godot_api pour l'équivalent Godot 4)"; echo "$hits" | head -20; FAIL=1
 else step "✔" "noms Godot 3" ""; fi

@@ -12,8 +12,9 @@ mots: [Material Maker, ptex, StandardMaterial3D, ORMMaterial3D, NoiseTexture2D, 
   Cibles réelles (noeud `material`) : `"Godot/Godot 4 Standard"`, `"Godot/Godot 4 ORM"`, `"Godot/Godot 3 Spatial"`,
   `"GLTF/Plane"`, `"Blender"`, `"Unity/3D"`… Fichiers produits pour Godot 4 : `<nom>_albedo.png`, `_orm.png`,
   `_emission.png`, `_normal.png`, `_heightmap.png`, `_sss.png` et `<nom>.tres`.
-- **Dans l'usine (Xvfb + lavapipe, sans GPU) l'export plante (segfault, Vulkan comme OpenGL)** au moment de créer
-  le périphérique de rendu de calcul. Non testé sur GPU réel. → Un agent NE PEUT PAS produire de texture Material Maker.
+- **Dans l'usine (Xvfb, rendu logiciel) Material Maker plante (segfault) dès le lancement de l'export, et même
+  l'interface (versions 1.7 et 1.8, Vulkan comme OpenGL)** : il lui faut le vrai GPU et le bureau de l'humain.
+  → Un agent NE PEUT PAS produire de texture Material Maker : il la demande à l'humain (voir plus bas).
 - Exemples `.ptex` fournis (`.bin/material_maker/examples/`) : rock, marble, bricks, medieval_wall, rusted_metal,
   lava, dry_earth, grass_with_flowers, stone_wall, paper, planet… Un humain peut les ouvrir et les exporter.
 - **Demander une texture** : ticket `test_humain` (ou note dans le rapport) qui précise : exemple `.ptex` de départ ou
