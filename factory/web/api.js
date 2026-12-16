@@ -33,7 +33,7 @@ export const api = {
   action: (id, action, note) => req("POST", `/api/tickets/${enc(id)}/action`, note ? { action, note } : { action }),
   diff: (runId) => req("GET", `/api/runs/${enc(runId)}/diff`),
   conversation: (cid) => req("GET", `/api/conversations/${enc(cid)}`),
-  pilotMessage: (text) => req("POST", "/api/pilot/message", { text }),
+  pilotMessage: (text, images = []) => req("POST", "/api/pilot/message", images.length ? { text, images } : { text }),
   factory: (action) => req("POST", `/api/factory/${enc(action)}`),
   setParallel: (parallel) => req("PUT", "/api/factory/parallel", { parallel }),
   /** Lance le jeu (tools/jouer.sh). Repli sur le relais :4801 si l'usine en cours n'a pas encore la route. */

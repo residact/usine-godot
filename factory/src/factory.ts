@@ -2,10 +2,10 @@
 // font le travail ouvert (écrire le code, relire, planifier). Chaque run avance par phases enregistrées dans la base
 // durable : un redémarrage reprend chaque run à sa phase, et retrouve ses conversations par requestId.
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { basename, extname, join, resolve } from "node:path";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
-import { Harness, type Conversation, type ConversationId } from "@earendil-works/pi-durable";
+import { Harness, type Conversation, type ConversationId, type UserInput } from "@earendil-works/pi-durable";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { type AgentKit, type AgentSpec, createAgentKit } from "./agents.ts";
@@ -280,7 +280,7 @@ export class Factory extends EventEmitter {
   }
 
   /** Un événement pour le pilote : soumis une seule fois (requestId), mis en file s'il est occupé. */
-  async tellPilot(requestId: string, content: string) {
+  async tellPilot(requestId: string, content: string | UserInput) {
     // Le superviseur n'entre en jeu qu'en production : avant, la conception et l'architecture sont l'affaire de l'humain.
     if (this.phase !== "production") return void this.event(null, "pilote", "info", `message au pilote ignoré (phase ${this.phase})`);
     const c = await this.conversation(this.pilotId);
@@ -1099,8 +1099,19 @@ export class Factory extends EventEmitter {
     );
   }
 
-  async humanMessage(text: string) {
-    await this.tellPilot(`humain:${Date.now()}`, `Message de l'humain : ${text}`);
+  /** Message libre de l'humain ; ses images (chemins du dépôt, sous assets_utilisateur/) sont jointes au message. */
+  async humanMessage(text: string, images: string[] = []) {
+    const MIME: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif" };
+    const head = `Message de l'humain : ${text}`;
+    const parts: UserInput = [{ type: "text", text: head }];
+    for (const rel of images.slice(0, 8)) {
+      const abs = resolve(this.m.root, rel);
+      const mime = MIME[extname(abs).toLowerCase()];
+      if (!abs.startsWith(join(this.m.root, "assets_utilisateur") + "/") || !mime || !existsSync(abs)) throw new Error(`Image refusée : ${rel}`);
+      if (statSync(abs).size > 15 * 1024 * 1024) throw new Error(`Image trop lourde (15 Mo max) : ${rel}`);
+      parts.push({ type: "image", data: readFileSync(abs).toString("base64"), mimeType: mime });
+    }
+    await this.tellPilot(`humain:${Date.now()}`, images.length ? parts : head);
   }
 
   /** Attente active de la fin de tous les runs (utilisé par le test de bout en bout). */

@@ -1,5 +1,6 @@
 // Conversations d'agents : vue générique (#/conversation/:cid) et vue Pilote (chat).
 import { api, store, openConversationStream } from "./api.js";
+import { imageAttacher } from "./images.js";
 import { h, clear, fill, append, md, toast, det, fmtTime, fmtTokens, lightbox } from "./ui.js";
 
 const ROLE_LABEL = { concepteur: "Concepteur", pilote: "Pilote", ouvrier: "Ouvrier", relecteur: "Relecteur" };
@@ -141,18 +142,24 @@ export function mountPilot(root) {
   }
   const conv = conversationComponent(cid, { agentLabel: "Pilote" });
   const status = h("span.pilot-status");
-  const ta = h("textarea", { rows: "3", placeholder: "Écrire au pilote : nouvelle idée, priorité, question… (Entrée pour envoyer, Maj+Entrée pour un saut de ligne)" });
+  const ta = h("textarea", { rows: "3", placeholder: "Écrire au pilote : nouvelle idée, priorité, question… Photos : 📎, glisser-déposer ou Ctrl+V. (Entrée pour envoyer, Maj+Entrée pour un saut de ligne)" });
   const btn = h("button.btn.primary", { onclick: send }, "Envoyer");
+  const att = imageAttacher("pilote");
   let sending = false;
 
   async function send() {
     const text = ta.value.trim();
-    if (!text || sending) return;
+    const images = att.paths();
+    if ((!text && !images.length) || sending) return;
     sending = true;
     btn.disabled = true;
     try {
-      await api.pilotMessage(text);
+      // Les chemins vont aussi dans le texte : le pilote peut les citer dans un ticket (et une usine pas encore
+      // redémarrée, qui ignore « images », les lui transmet quand même : il les ouvre avec read).
+      const full = images.length ? `${text || "(voir les images)"}\n\nImages jointes (dans le dépôt) : ${images.join(", ")}` : text;
+      await api.pilotMessage(full, images);
       ta.value = "";
+      att.clear();
     } catch (e) {
       toast(e.message, "error");
     } finally {
@@ -161,6 +168,8 @@ export function mountPilot(root) {
       ta.focus();
     }
   }
+  const composer = h("div.composer", att.button, ta, btn);
+  att.bind(composer);
   ta.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); } });
 
   function renderStatus() {
@@ -172,7 +181,8 @@ export function mountPilot(root) {
   root.append(h("div.pilot-view",
     h("div.toolbar", h("h2", "Pilote"), h("span.muted", "Découpe les idées en tickets, répond aux questions, traite les refus."), h("span.spacer"), status),
     conv.el,
-    h("div.composer", ta, btn)));
+    att.thumbs,
+    composer));
   return {
     update(kind) { if (kind === "state") renderStatus(); },
     unmount: conv.destroy,

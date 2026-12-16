@@ -531,3 +531,6 @@ ul.cc-links { list-style: none; margin: 0; padding: 0; display: flex; flex-direc
 .ts-shot { position: relative; display: inline-block; }
 .ts-shot img { height: 64px; max-width: 120px; object-fit: cover; border-radius: 4px; border: 1px solid var(--border2); cursor: zoom-in; display: block; }
 .ts-shot .chip-x { position: absolute; top: 2px; right: 2px; width: 18px; height: 18px; padding: 0; border-radius: 50%; background: rgba(0,0,0,.7); color: #fff; border: none; cursor: pointer; line-height: 18px; }
+.composer.over { outline: 1px dashed var(--accent); background: #182238; }
+.pilot-view > .ts-shots { padding: 8px 14px 0; flex: none; }
+.ts-shots[hidden] { display: none; }

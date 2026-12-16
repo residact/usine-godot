@@ -444,9 +444,11 @@ export function createServer(hub: Hub) {
   app.post(
     "/api/pilot/message",
     wrap(async (req) => {
-      const text = body(req).text;
-      if (typeof text !== "string" || !text.trim()) throw new HttpError(400, "Texte vide");
-      await F().humanMessage(text.trim());
+      const b = body(req);
+      const images = Array.isArray(b.images) ? b.images.filter((x): x is string => typeof x === "string") : [];
+      const text = typeof b.text === "string" ? b.text.trim() : "";
+      if (!text && !images.length) throw new HttpError(400, "Texte vide");
+      await F().humanMessage(text || "(voir les images jointes)", images);
       return { ok: true };
     }),
   );
