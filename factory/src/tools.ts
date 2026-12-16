@@ -23,6 +23,8 @@ export interface ToolHost {
   event(ticketId: string | null, kind: string, level: "info" | "ok" | "warn" | "error", message: string): void;
   /** Jalon en cours (défaut d'un ticket créé sans jalon). */
   currentMilestone?(): string | null;
+  /** Tableau de bord du pilote, recalculé par le code avant chaque requête (undefined pour les autres agents). */
+  pilotBoard?(conversationId: number): string | undefined;
 }
 
 const text = (t: string) => ({ output: [{ type: "text" as const, text: t }] });

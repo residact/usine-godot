@@ -76,6 +76,7 @@ export class Factory extends EventEmitter {
       recordVerdict: async (cid, verdict) => this.recordVerdict(cid, verdict),
       event: (t, k, l, msg) => this.event(t, k, l, msg),
       currentMilestone: () => this.currentMilestone() ?? this.m.tickets.milestones.find((x) => this.milestones.get(x.id)?.status !== "valide")?.id ?? null,
+      pilotBoard: (cid) => (cid === this.settings.pilotConversationId ? this.pilotBoard() : undefined),
     };
     const chost: ConceptionHost = {
       m: this.m,
@@ -267,7 +268,12 @@ export class Factory extends EventEmitter {
   // ================================================================ pilote
 
   private async ensurePilot() {
-    if (this.settings.pilotConversationId && (await this.harness.conversation(this.settings.pilotConversationId as ConversationId, ctx))) return;
+    const existing = this.settings.pilotConversationId ? await this.harness.conversation(this.settings.pilotConversationId as ConversationId, ctx) : null;
+    if (existing) {
+      // Un pilote créé par une version précédente reçoit le tableau de bord et ses réglages de compaction.
+      await existing.configure({ extensions: this.kit.extensions, compaction: this.kit.pilotCompaction }, ctx);
+      return;
+    }
     this.needsKickoff = true;
     await this.newConversation({
       role: "pilote",
@@ -277,6 +283,37 @@ export class Factory extends EventEmitter {
       attach: (cid) => (this.settings.pilotConversationId = cid),
     });
     await this.saveSettings();
+  }
+
+  /**
+   * Tableau de bord du pilote : son rôle en une phrase et l'état de l'usine, calculés par le code. Rendu avant chaque
+   * requête et réécrit en entier après une compaction : quoi que le résumé ait perdu, le pilote sait qui il est et où
+   * en est le jeu. Court et sans valeur qui bouge à chaque seconde (une mise à jour n'est envoyée que s'il change).
+   */
+  private pilotBoard(): string {
+    const all = this.tickets.list();
+    const work = all.filter((t) => !NOT_WORK.includes(t.type));
+    const cur = this.currentMilestone();
+    const ms = cur ? this.m.tickets.milestones.find((x) => x.id === cur) : undefined;
+    const count = (st: string) => work.filter((t) => t.status === st).length;
+    const line = (t: Ticket) => `- ${t.id} ${t.title.slice(0, 90)}${t.milestone ? ` (${t.milestone})` : ""}`;
+    const list = (title: string, ts: Ticket[], max = 10) =>
+      ts.length ? [`${title} (${ts.length}) :`, ...ts.slice(0, max).map(line), ...(ts.length > max ? [`- … et ${ts.length - max} autres (lister_tickets)`] : [])] : [];
+    const gates = this.m.tickets.milestones.map((x) => `${x.id} ${({ a_venir: "à venir", en_cours: "en cours", test_humain: "test humain", valide: "validé" } as Record<string, string>)[this.milestones.get(x.id)?.status ?? "a_venir"]}`);
+    return [
+      `Tu es le PILOTE (superviseur) de l'usine du jeu « ${this.m.project.name} ». Tu ne codes pas : tu découpes le travail en tickets, ` +
+        `tu débloques les échecs, tu vérifies les jalons et tu transformes chaque retour de l'humain en tickets. Ton rôle complet et tes règles sont dans <instructions>.`,
+      `Ce tableau est recalculé par l'usine avant chacune de tes requêtes : il fait foi, même si le début de ta conversation a été résumé. ` +
+        `En cas de doute sur un ticket, relis-le (lire_ticket) avant d'agir.`,
+      "",
+      `Phase : ${this.phase}. Jalon courant : ${ms ? `${ms.id} — ${ms.title}` : "aucun"}. Jalons : ${gates.join(", ") || "aucun"}.`,
+      `Tickets de travail : ${count("termine")} terminés, ${count("en_cours") + count("verification") + count("revue")} dans l'usine, ${count("pret")} prêts, ` +
+        `${count("brouillon")} brouillons, ${count("bloque")} bloqués, ${count("abandonne")} abandonnés.`,
+      ...list("Attendent l'humain (test_humain)", all.filter((t) => t.status === "test_humain")),
+      ...list("Bloqués : à replanifier par toi", work.filter((t) => t.status === "bloque")),
+      ...list("Dans l'usine", work.filter((t) => FACTORY_STATUSES.includes(t.status))),
+      ...list("Brouillons à compléter", work.filter((t) => t.status === "brouillon"), 6),
+    ].join("\n");
   }
 
   /** Un événement pour le pilote : soumis une seule fois (requestId), mis en file s'il est occupé. */

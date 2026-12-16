@@ -2,7 +2,7 @@
 // usine.yaml) et ses consignes (fichier de prompt). Une conversation pi-durable par agent ; un ouvrier ou un relecteur
 // a une conversation neuve à chaque tentative (contexte court = petit modèle plus fiable).
 import { readFileSync } from "node:fs";
-import { configure, createRegistry, defineExtension, type Extension, type Registry, type ToolRegistration, type Tx } from "@earendil-works/pi-durable";
+import { type CompactionSettings, configure, createRegistry, defineExtension, type Extension, section, type Registry, type ToolRegistration, type Tx } from "@earendil-works/pi-durable";
 import { createFitImagesExtension } from "@earendil-works/pi-durable/images/fit";
 import { createNodePiImages } from "@earendil-works/pi-durable/images/pi-images/node";
 import { createBashTool, createCodingTools } from "@earendil-works/pi-durable/tools";
@@ -23,6 +23,8 @@ export interface AgentKit {
   skills: Skills;
   toolsFor(role: Role, spec?: AgentSpec): ToolRegistration[];
   instructions(role: Role, spec?: AgentSpec): string;
+  /** Compaction du pilote : plus tôt et en gardant plus de contexte récent (un petit modèle se perd dans un très long contexte). */
+  pilotCompaction: CompactionSettings;
   configureNew(tx: Tx, cid: number, o: { role: Role; spec?: AgentSpec; cwd: string; thinking?: Thinking | null; title: string }): Promise<void>;
   apiSize: number;
   close(): Promise<void>;
@@ -65,7 +67,13 @@ export async function createAgentKit(m: Manifest, host: ToolHost, chost: Concept
   for (const t of own) byName.set(t.name, t);
 
   const outils = defineExtension({ name: "usine-outils", tools: [...own, bash] });
-  const extensions = [{ ...coding, tools: codingTools }, fit, garde, outils] as Extension[];
+  // Section recalculée avant chaque requête et réécrite en entier après une compaction : le pilote ne peut pas « oublier »
+  // son rôle ni l'état de l'usine, quel que soit le résumé de sa conversation.
+  const tableau = defineExtension({
+    name: "usine-tableau",
+    sections: [section("tableau_de_bord", (input) => host.pilotBoard?.(input.conversationId as unknown as number))],
+  });
+  const extensions = [{ ...coding, tools: codingTools }, fit, garde, outils, tableau] as Extension[];
   const registry = createRegistry();
   for (const e of extensions) registry.install(e);
 
@@ -117,9 +125,20 @@ export async function createAgentKit(m: Manifest, host: ToolHost, chost: Concept
     return vars(`${prompt("prompts/relecteur-commun.md")}\n\n${prompt(spec.reviewer!.prompt)}`);
   };
 
+  // Seuil : la moitié de la fenêtre (au plus 128 k jetons de contexte), et toujours de quoi écrire une réponse complète.
+  const win = m.models.contextWindow;
+  const limit = Math.min(131_072, Math.floor(win / 2));
+  const pilotCompaction: CompactionSettings = {
+    enabled: true,
+    reserveTokens: Math.max(win - limit, m.models.maxTokens + 8192),
+    keepRecentTokens: Math.min(40_000, Math.floor(limit / 3)),
+    backgroundTokens: Math.min(24_576, Math.floor(limit / 5)),
+  };
+
   return {
     registry,
     extensions,
+    pilotCompaction,
     skills,
     toolsFor,
     instructions,
@@ -134,6 +153,7 @@ export async function createAgentKit(m: Manifest, host: ToolHost, chost: Concept
         tools: toolsFor(o.role, o.spec),
         instructions: instructions(o.role, o.spec),
         cwd: o.cwd,
+        ...(o.role === "pilote" ? { compaction: pilotCompaction } : {}),
       });
     },
     close: () => mcp.close(),
