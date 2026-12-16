@@ -36,6 +36,15 @@ export const api = {
   pilotMessage: (text) => req("POST", "/api/pilot/message", { text }),
   factory: (action) => req("POST", `/api/factory/${enc(action)}`),
   setParallel: (parallel) => req("PUT", "/api/factory/parallel", { parallel }),
+  /** Lance le jeu (tools/jouer.sh). Repli sur le relais :4801 si l'usine en cours n'a pas encore la route. */
+  playGame: async () => {
+    try {
+      return await req("POST", "/api/game/play");
+    } catch (e) {
+      if (!(e instanceof ApiError) || e.message !== "Erreur 404") throw e;
+      return req("POST", "http://127.0.0.1:4801/play");
+    }
+  },
   projects: () => req("GET", "/api/projects"),
   createProject: (body) => req("POST", "/api/projects", body),
   openProject: (slug) => req("POST", `/api/projects/${enc(slug)}/open`),

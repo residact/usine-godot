@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import express, { type NextFunction, type Request, type Response } from "express";
 import type { Factory } from "./factory.ts";
 import type { Hub } from "./hub.ts";
+import { playGame } from "./play.ts";
 import type { Run } from "./state.ts";
 import { FACTORY_STATUSES, STATUSES, type Ticket, type TicketPatch } from "./tickets.ts";
 import { readView, watchView } from "./views.ts";
@@ -232,6 +233,17 @@ export function createServer(hub: Hub) {
     streams.add(send);
     req.on("close", () => streams.delete(send));
   });
+
+  // --------------------------------------------------------------- lancer le jeu
+  app.post(
+    "/api/game/play",
+    wrap((_req, res) => {
+      const r = playGame(F().m.root);
+      if (!r.ok) throw new HttpError(r.status, r.error);
+      res.status(202);
+      return { pid: r.pid, log: r.log };
+    }),
+  );
 
   // --------------------------------------------------------------- projets (hub)
   app.get("/api/projects", wrap(projects));

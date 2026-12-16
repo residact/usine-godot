@@ -1,6 +1,6 @@
 // Point d'entrée : chargement, barre du haut, routage par hash, distribution des mises à jour.
 import { api, store, connectStream } from "./api.js";
-import { h, clear, fill, append, tickElapsed } from "./ui.js";
+import { h, clear, fill, append, tickElapsed, toast } from "./ui.js";
 import { mountKanban } from "./kanban.js";
 import { mountConception } from "./conception.js";
 import { mountProjectSwitch, mountWelcome, onProjectSwitch, landingHash } from "./projects.js";
@@ -161,6 +161,7 @@ function renderTopbar() {
   conn.className = "conn " + (store.connected ? "on" : "off");
   conn.querySelector(".txt").textContent = store.connected ? "En direct" : "Reconnexion…";
 
+  document.getElementById("play-btn").hidden = !state?.project;
   const mini = clear(document.getElementById("factory-mini"));
   const f = state?.factory;
   if (!f) return;
@@ -179,6 +180,19 @@ function renderLinks() {
   }
 }
 
+async function playGame(ev) {
+  const btn = ev.currentTarget;
+  btn.disabled = true;
+  try {
+    const r = await api.playGame();
+    toast(`Jeu lancé (pid ${r.pid}) — journal : ${r.log}`, "ok");
+  } catch (e) {
+    toast(`Lancement du jeu impossible : ${e.message}`, "error");
+  } finally {
+    setTimeout(() => (btn.disabled = false), 3000);
+  }
+}
+
 /* ---------- Démarrage ---------- */
 
 async function boot() {
@@ -192,6 +206,7 @@ async function boot() {
     return;
   }
   projectSwitch = mountProjectSwitch(document.getElementById("project-switch"));
+  document.getElementById("play-btn").addEventListener("click", playGame);
   renderLinks();
   renderTopbar();
   store.on((kind, payload) => {
