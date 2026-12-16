@@ -77,7 +77,7 @@ fichier hors de la liste du ticket fait échouer la tentative.
 1. Créer un jeu, répondre au concepteur (le plus précisément possible : tout ce qui n'est pas dit sera deviné), approuver la conception.
 2. Lancer, regarder, mettre en pause si besoin.
 3. Écrire des tickets en `brouillon` (le pilote les met au format) ou directement en `pret`.
-4. **Fin de jalon** : le ticket `test_humain` liste quoi essayer. Lancer le jeu (`<usine>/.bin/godot --path <jeu>/game`), tester, puis
+4. **Fin de jalon** : le ticket `test_humain` liste quoi essayer. Lancer le jeu (`tools/jouer.sh` dans le dépôt du jeu : il réimporte puis ouvre la fenêtre), tester, puis
    « Valider » (le jalon suivant démarre) ou « Refuser » avec une note (le pilote crée des correctifs).
 5. Répondre aux questions du pilote (tickets `test_humain` « Question : … ») par un commentaire, puis « Valider ».
 

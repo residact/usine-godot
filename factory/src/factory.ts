@@ -906,9 +906,24 @@ export class Factory extends EventEmitter {
       await this.git.commitTickets(`tickets : ${t.id} terminé`);
       await this.git.integrate(t.id, t.title);
       await this.git.removeWorktree(t.id, true);
+      await this.refreshMainImport();
       await this.finish(r, "ok", null);
       this.event(t.id, "fusion", "ok", `${t.id} fusionné en ${minutes(Date.now() - r.startedAt)} (tentative ${r.attempt})`);
     });
+  }
+
+  /**
+   * Après une fusion : réimport Godot de la branche principale. Sans lui, game/.godot (ignoré par git) garde l'index des
+   * classes globales d'avant, et le jeu lancé par l'humain ne connaît pas les class_name ajoutées ; les worktrees, qui
+   * copient ce dossier, partent aussi d'un index à jour. Un échec n'est qu'un avertissement.
+   */
+  private async refreshMainImport() {
+    if (!this.m.toolpacks.godot) return;
+    const godot = this.m.toolpacks.godot;
+    const res = await run(`timeout 600 ${JSON.stringify(resolve(this.m.root, godot.godot))} --headless --path ${JSON.stringify(godot.project)} --import`, {
+      cwd: this.m.root, timeoutMs: 660_000, logFile: join(this.m.factory.data, "logs", "import-main.log"),
+    });
+    if (res.code !== 0) this.event(null, "usine", "warn", `réimport de la branche principale en échec (${join(this.m.factory.data, "logs", "import-main.log")})`);
   }
 
   // ================================================================ issues

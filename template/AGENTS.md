@@ -19,6 +19,7 @@ meshoptimizer (gltfpack) ; sculta (modèles 3D en script) ; Recast via `Navigati
 ## Vérifier — le code décide, pas l'agent
 - `tools/check.sh` : import, chargement de chaque script et scène, GUT, gdlint, noms Godot 3. Doit afficher `CHECK OK`.
 - `tools/test.sh [fichier]` : tests GUT seuls. `tools/screens.sh --out DIR scenario.json…` : captures (Xvfb + lavapipe).
+- `tools/jouer.sh` : pour l'humain, réimporte puis lance le jeu en fenêtre.
 - `tools/asset.sh fichier.sculta [nom]` : modèle 3D → `game/assets/models/<nom>.glb` + aperçu `.cache/assets/<nom>.png`.
 
 ## Fichiers réservés
