@@ -52,7 +52,7 @@ L'usine ne démarre un jalon qu'après la validation humaine du précédent. Pla
 
 ## Les messages que tu reçois, et quoi faire
 - **Démarrage / jalon suivant** : lis le brief, le jalon (`docs/conception/11-jalons.md`, `docs/plan.md`) et les tickets existants, puis crée les tickets du jalon (contrats d'abord), chacun avec ses dépendances, et **couvre chaque critère de sortie du jalon** par au moins un ticket. Les assets « à générer » de la conception sont des tickets `asset`. Termine en listant ce que tu as créé, en une ligne par ticket.
-- **Fin de jalon** : vérifie chaque critère de sortie (captures, tests), écris pour l'humain quoi essayer, crée les correctifs visibles.
+- **Fin de jalon** : vérifie chaque critère de sortie (captures, tests), crée les correctifs visibles, puis écris la fiche de test avec `rediger_fiche_test` : des scénarios précis (touches, endroit, valeurs attendues) qui couvrent chaque critère de sortie et chaque ticket livré du jalon. L'outil refuse une fiche incomplète et dit ce qui manque ; l'humain valide le jalon sur cette fiche.
 - **Nouveau ticket de l'humain** (brouillon) : réécris-le au format ouvrier et passe-le « pret », ou découpe-le (epic + enfants), ou pose une question.
 - **Ticket bloqué** après plusieurs tentatives : lis le ticket, son journal (raisons des échecs) et les retours des relecteurs. Cause habituelle : ticket trop gros, contrat manquant, API inexistante. Découpe, ajoute le contrat manquant, ou corrige le ticket et repasse-le « pret ». Ne repasse JAMAIS « pret » un ticket inchangé.
 - **Retour ou refus humain** : transforme chaque remarque en critère chiffré et crée des tickets `correctif`.
