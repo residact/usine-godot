@@ -223,6 +223,19 @@ export function assetThumb(url, ext, kind, key = null) {
 }
 const thumbKey = (a) => `${a.path}@${a.commit?.hash || Math.round(a.mtime)}`;
 
+/** Vignette d'un atelier : .glb assemblé, rendu Godot, dernière version ou icône d'attente. */
+function atelierThumb(a) {
+  if (a.assemblage?.placements?.length && a.assemblage.fichier) {
+    return assetThumb(fileUrl(a.assemblage.fichier), ".glb", a.kind, `${a.id}:asm-r${a.assemblage.rev}`);
+  }
+  if (a.assemblage?.apercu) {
+    return h("div.athumb", h("img", { src: fileUrl(a.assemblage.apercu), alt: a.titre, loading: "lazy" }));
+  }
+  const last = a.versions.at(-1);
+  if (last) return assetThumb(fileUrl(last.fichier), extOf(last.fichier), a.kind, `${a.id}:v${last.n}`);
+  return h("div.athumb", a.statut === "preparation" ? h("span.spinner") : h("span.athumb-ico", icon(KIND_ICON[a.kind] || "box", 22)));
+}
+
 /* ------------------------------------------------------------------ Modifier avec l'agent / Nouvel asset */
 
 /**
@@ -410,15 +423,12 @@ export function mountAssets(root, { query = new URLSearchParams() } = {}) {
     sort: saved.sort || "recent",
     layout: saved.layout || "grille",
     usage: saved.usage || "tous",
-    atFilter: saved.atFilter || "tous",
-    atView: saved.atView || "compact",
   };
-  let data = null, selected = query.get("p") || null, dead = false, timer = 0, gridSig = "", ateliersSig = "";
+  let data = null, selected = query.get("p") || null, dead = false, timer = 0, gridSig = "";
   const expandedAsm = new Set();
-  const expandedAt = new Set();
   let detail = null; // { path, stage: { destroy }, … }
   const persist = () => localStorage.setItem(KEY, JSON.stringify({
-    kind: f.kind, sort: f.sort, layout: f.layout, usage: f.usage, atFilter: f.atFilter, atView: f.atView,
+    kind: f.kind, sort: f.sort, layout: f.layout, usage: f.usage,
   }));
 
   const chips = h("div.kind-chips");
@@ -430,13 +440,11 @@ export function mountAssets(root, { query = new URLSearchParams() } = {}) {
     h("button", { type: "button", title: "Grille", onclick: () => setLayout("grille") }, icon("grid", 14)),
     h("button", { type: "button", title: "Liste", onclick: () => setLayout("liste") }, icon("list", 14)));
   const count = h("span.muted.small");
-  const ateliersBox = h("section.at-strip");
   const grid = h("div.agrid-sections");
   const gallery = h("div.assets-main",
     h("div.view-head",
       h("h2", "Assets"), h("span.sub", "Les modèles, textures et sons du jeu : classés par utilisation et par assemblage."), h("span.spacer"),
       h("button.btn.primary", { type: "button", onclick: () => openAtelierForm() }, icon("plus", 14), "Nouvel asset")),
-    ateliersBox,
     h("div.assets-tools", h("div.search-box", icon("search", 14), search), chips, usageSeg, h("span.spacer"), sortSel, layoutBtns),
     h("div.assets-count", count),
     grid);
@@ -452,7 +460,6 @@ export function mountAssets(root, { query = new URLSearchParams() } = {}) {
       const d = await api.assets();
       if (dead) return;
       data = d;
-      renderAteliers();
       renderGrid();
       if (selected && !detail) openDetail(selected);
       else if (detail) renderLinked();
@@ -461,132 +468,11 @@ export function mountAssets(root, { query = new URLSearchParams() } = {}) {
       fill(body, h("div.unavailable",
         icon("box", 28),
         h("h3", isMissingRoute(e) ? "Inventaire des assets indisponible" : "Inventaire illisible"),
-        h("p", isMissingRoute(e) ? `L'inventaire, la visionneuse 3D et l'atelier d'assets seront ${RESTART_HINT}.` : e.message),
+        h("p", isMissingRoute(e) ? `L'inventaire et la visionneuse 3D seront ${RESTART_HINT}.` : e.message),
         h("button.btn", { type: "button", onclick: () => location.reload() }, "Réessayer")));
       return;
     }
-    // Les ateliers bougent (versions, statuts) : rafraîchissement plus fréquent tant qu'un atelier est ouvert.
-    timer = setTimeout(load, data.ateliers.some((a) => a.statut === "en_cours" || a.statut === "preparation") ? 8000 : 30000);
-  }
-
-  function renderAteliers() {
-    const list = data.ateliers;
-    const sig = JSON.stringify([
-      f.atFilter,
-      f.atView,
-      [...expandedAt],
-      list.map((a) => [a.id, a.statut, a.versions.length, a.updatedAt, a.ticketId, a.assemblage?.rev, a.assemblage?.fichier, a.assemblage?.placements?.length, a.assemblage?.animations?.length]),
-    ]);
-    if (sig === ateliersSig) return;
-    ateliersSig = sig;
-    if (!list.length) {
-      fill(ateliersBox, h("div.at-empty", h("span.at-empty-ico", icon("sparkles", 16)),
-        h("div", h("strong", "Fais évoluer tes assets avec un agent"),
-          h("span.muted", " — ouvre un asset puis « Modifier avec l'agent », ou crée-en un nouveau. L'agent te propose des versions à regarder en 3D.")),
-        h("span.spacer"),
-        h("button.btn.small", { type: "button", onclick: () => openAtelierForm() }, icon("plus", 13), "Nouvel asset")));
-      return;
-    }
-    const openList = list.filter((a) => a.statut === "en_cours" || a.statut === "preparation");
-    const valList = list.filter((a) => a.statut === "valide");
-    const abList = list.filter((a) => a.statut === "abandonne");
-    const shown = f.atFilter === "en_cours" ? openList
-      : f.atFilter === "valide" ? valList
-        : f.atFilter === "abandonne" ? abList
-          : f.atFilter === "assemblages" ? list.filter((a) => a.assemblage?.placements?.length)
-            : [...openList, ...valList, ...abList];
-
-    const filterBtns = [
-      ["tous", `Tous`, list.length],
-      ["en_cours", `En cours`, openList.length],
-      ["valide", `Validés`, valList.length],
-      ["abandonne", `Abandonnés`, abList.length],
-      ["assemblages", `Assemblages`, list.filter((a) => a.assemblage?.placements?.length).length],
-    ].filter(([, , n]) => n > 0 || f.atFilter === "tous").map(([k, lbl, n]) =>
-      h("button.kchip" + (f.atFilter === k ? ".on" : ""), {
-        type: "button",
-        onclick: () => { f.atFilter = k; persist(); ateliersSig = ""; renderAteliers(); },
-      }, lbl, h("b", String(n))));
-
-    const viewSeg = h("div.seg",
-      [["compact", "Cartes", "grid"], ["assemblages", "Vue assemblages", "layers"]].map(([k, lbl, ico]) =>
-        h("button" + (f.atView === k ? ".on" : ""), {
-          type: "button",
-          onclick: () => { f.atView = k; persist(); ateliersSig = ""; renderAteliers(); },
-        }, icon(ico, 13), lbl)));
-
-    const cards = f.atView === "assemblages"
-      ? h("div.at-cards.asm-view", shown.map(atelierAssemblyCard))
-      : h("div.at-cards", shown.map(atelierCard));
-
-    fill(ateliersBox,
-      h("div.section-head",
-        h("h3", "Ateliers"),
-        h("div.at-filter-pills", filterBtns),
-        h("span.spacer"),
-        viewSeg),
-      shown.length ? cards : h("div.muted.small", "Aucun atelier dans ce filtre."));
-  }
-
-  function atelierThumb(a) {
-    // Préférer le .glb fusionné de l'assemblage, puis son rendu Godot, sinon la dernière version proposée.
-    if (a.assemblage?.placements?.length && a.assemblage.fichier) {
-      return assetThumb(fileUrl(a.assemblage.fichier), ".glb", a.kind, `${a.id}:asm-r${a.assemblage.rev}`);
-    }
-    if (a.assemblage?.apercu) {
-      return h("div.athumb", h("img", { src: fileUrl(a.assemblage.apercu), alt: a.titre, loading: "lazy" }));
-    }
-    const last = a.versions.at(-1);
-    if (last) return assetThumb(fileUrl(last.fichier), extOf(last.fichier), a.kind, `${a.id}:v${last.n}`);
-    return h("div.athumb", a.statut === "preparation" ? h("span.spinner") : h("span.athumb-ico", icon(KIND_ICON[a.kind] || "box", 22)));
-  }
-
-  function atelierCard(a) {
-    const pieceCount = a.assemblage?.placements?.length ? new Set(a.assemblage.placements.map((p) => p.piece)).size : 0;
-    const animCount = a.assemblage?.animations?.length ?? 0;
-    return h("a.at-card.at-" + a.statut, { href: `#/atelier/${a.id}` },
-      atelierThumb(a),
-      h("div.at-card-body",
-        h("div.at-card-head", atelierPill(a.statut), h("span.mono.muted.small", a.id),
-          pieceCount > 1 ? h("span.badge.asm", `${pieceCount} pièces`) : null,
-          animCount ? h("span.badge", `${animCount} anim.`) : null),
-        h("strong.at-card-title", a.titre),
-        h("div.muted.small", a.versions.length ? `${a.versions.length} version${a.versions.length > 1 ? "s" : ""}` : "première version en cours",
-          ` · ${fmtAgo(a.updatedAt)}`, a.ticketId ? [" · ", h("span.mono", a.ticketId)] : null)));
-  }
-
-  function atelierAssemblyCard(a) {
-    const pls = a.assemblage?.placements ?? [];
-    const pieces = [...new Set(pls.map((p) => p.piece))];
-    const animCount = a.assemblage?.animations?.length ?? 0;
-    const ptCount = a.assemblage?.points?.length ?? 0;
-    const openPieces = expandedAt.has(a.id);
-    return h("div.at-card.asm.at-" + a.statut,
-      h("a.at-asm-thumb-link", { href: `#/atelier/${a.id}` }, atelierThumb(a)),
-      h("div.at-card-body",
-        h("div.at-card-head",
-          atelierPill(a.statut),
-          h("span.mono.muted.small", a.id),
-          pieces.length ? h("span.badge.asm", `${pieces.length} pièce${pieces.length > 1 ? "s" : ""} · ${pls.length} plac.`) : null,
-          animCount ? h("span.badge", `${animCount} anim.`) : null,
-          ptCount ? h("span.badge", `${ptCount} pts`) : null,
-          h("span.spacer"),
-          a.ticketId ? h("a.tid.small", { href: `#/ticket/${a.ticketId}` }, a.ticketId) : null),
-        h("a.at-card-title", { href: `#/atelier/${a.id}` }, h("strong", a.titre)),
-        pieces.length ? h("div.at-card-pieces",
-          (openPieces ? pieces : pieces.slice(0, 6)).map((p) => {
-            const countOf = pls.filter((x) => x.piece === p).length;
-            return h("span.tag", countOf > 1 ? `${p} ×${countOf}` : p);
-          }),
-          pieces.length > 6 ? h("button.link-btn.small", {
-            type: "button",
-            onclick: () => { if (openPieces) expandedAt.delete(a.id); else expandedAt.add(a.id); ateliersSig = ""; renderAteliers(); },
-          }, openPieces ? "Réduire" : `+${pieces.length - 6} autres`) : null)
-          : h("div.muted.small", a.versions.length ? `${a.versions.length} version${a.versions.length > 1 ? "s" : ""}` : "En attente de version"),
-        h("div.at-card-head",
-          h("span.muted.small", fmtAgo(a.updatedAt)),
-          h("span.spacer"),
-          h("a.btn.small.ghost", { href: `#/atelier/${a.id}` }, "Ouvrir l'atelier →"))));
+    timer = setTimeout(load, 30000);
   }
 
   function buildHierarchy(assets) {
@@ -1028,5 +914,196 @@ export function mountAssets(root, { query = new URLSearchParams() } = {}) {
   return {
     update() {},
     unmount() { dead = true; clearTimeout(timer); detail?.stage?.destroy(); document.removeEventListener("keydown", onKey); window.removeEventListener("hashchange", onHash); },
+  };
+}
+
+const ATELIER_SORTS = [["recent", "Plus récents"], ["nom", "Nom"], ["versions", "Versions"]];
+
+/** Onglet Ateliers : liste complète des ateliers avec filtres, tri et bascule Cartes / Liste. */
+export function mountAteliers(root) {
+  const KEY = `usine-ateliers:${store.state?.project?.slug ?? "?"}`;
+  const saved = (() => { try { return JSON.parse(localStorage.getItem(KEY)) || {}; } catch { return {}; } })();
+  const f = {
+    filter: saved.filter || "tous",
+    q: "",
+    sort: saved.sort || "recent",
+    layout: saved.layout === "liste" ? "liste" : "cartes",
+  };
+  let data = null, dead = false, timer = 0, listSig = "";
+  const expandedAt = new Set();
+  const persist = () => localStorage.setItem(KEY, JSON.stringify({ filter: f.filter, sort: f.sort, layout: f.layout }));
+
+  const filterChips = h("div.kind-chips");
+  const search = h("input.search", { type: "search", placeholder: "Chercher un atelier…", oninput: (e) => { f.q = norm(e.target.value.trim()); render(); } });
+  const sortSel = h("select", { title: "Tri", value: f.sort, onchange: (e) => { f.sort = e.target.value; persist(); render(); } },
+    ATELIER_SORTS.map(([v, l]) => h("option", { value: v }, l)));
+  const layoutBtns = h("div.seg",
+    [["cartes", "Cartes", "grid"], ["liste", "Liste", "list"]].map(([k, lbl, ico]) =>
+      h("button", { type: "button", title: lbl, onclick: () => { f.layout = k; persist(); listSig = ""; render(); } }, icon(ico, 14), lbl)));
+  const count = h("span.muted.small");
+  const listBox = h("div.at-list-wrap");
+  const view = h("div.assets-main",
+    h("div.view-head",
+      h("h2", "Ateliers"), h("span.sub", "Création, retouche et assemblage d'assets en 3D avec un agent."), h("span.spacer"),
+      h("button.btn.primary", { type: "button", onclick: () => openAtelierForm() }, icon("plus", 14), "Nouvel atelier")),
+    h("div.assets-tools", h("div.search-box", icon("search", 14), search), filterChips, h("span.spacer"), sortSel, layoutBtns),
+    h("div.assets-count", count),
+    listBox);
+  const body = h("div.assets-body", view);
+  root.append(h("div.assets", body));
+
+  async function load() {
+    clearTimeout(timer);
+    try {
+      const d = await api.assets();
+      if (dead) return;
+      data = d;
+      render();
+    } catch (e) {
+      if (dead) return;
+      fill(body, h("div.unavailable",
+        icon("sparkles", 28),
+        h("h3", isMissingRoute(e) ? "Ateliers indisponibles" : "Ateliers illisibles"),
+        h("p", isMissingRoute(e) ? `L'atelier d'assets sera ${RESTART_HINT}.` : e.message),
+        h("button.btn", { type: "button", onclick: () => location.reload() }, "Réessayer")));
+      return;
+    }
+    timer = setTimeout(load, data.ateliers.some((a) => a.statut === "en_cours" || a.statut === "preparation") ? 8000 : 30000);
+  }
+
+  function matches(a) {
+    if (f.filter === "en_cours" && a.statut !== "en_cours" && a.statut !== "preparation") return false;
+    if (f.filter === "valide" && a.statut !== "valide") return false;
+    if (f.filter === "abandonne" && a.statut !== "abandonne") return false;
+    if (f.filter === "assemblages" && !a.assemblage?.placements?.length) return false;
+    if (f.q) {
+      const pieces = a.assemblage?.placements?.map((p) => p.piece).join(" ") || "";
+      if (!norm(`${a.id} ${a.titre} ${a.cible || ""} ${a.ticketId || ""} ${pieces}`).includes(f.q)) return false;
+    }
+    return true;
+  }
+
+  function sortAteliers(items) {
+    const rank = (s) => (s === "en_cours" || s === "preparation" ? 0 : s === "valide" ? 1 : 2);
+    return items.sort((a, b) => {
+      if (f.sort === "nom") return a.titre.localeCompare(b.titre, "fr");
+      if (f.sort === "versions") return (b.versions.length - a.versions.length) || (b.updatedAt - a.updatedAt);
+      if (f.filter === "tous" && rank(a.statut) !== rank(b.statut)) return rank(a.statut) - rank(b.statut);
+      return b.updatedAt - a.updatedAt;
+    });
+  }
+
+  function render() {
+    if (!data) return;
+    const all = data.ateliers;
+    const openCount = all.filter((a) => a.statut === "en_cours" || a.statut === "preparation").length;
+    const valCount = all.filter((a) => a.statut === "valide").length;
+    const abCount = all.filter((a) => a.statut === "abandonne").length;
+    const asmCount = all.filter((a) => a.assemblage?.placements?.length).length;
+
+    const filters = [
+      ["tous", "Tous", all.length],
+      ["en_cours", "En cours", openCount],
+      ["valide", "Validés", valCount],
+      ["abandonne", "Abandonnés", abCount],
+      ["assemblages", "Assemblages", asmCount],
+    ].filter(([, , n]) => n > 0 || f.filter === "tous");
+    fill(filterChips, filters.map(([k, lbl, n]) => h("button.kchip" + (f.filter === k ? ".on" : ""), {
+      type: "button",
+      onclick: () => { f.filter = k; persist(); listSig = ""; render(); },
+    }, lbl, h("b", String(n)))));
+
+    for (const [i, b] of [...layoutBtns.children].entries()) b.classList.toggle("on", (i === 0) === (f.layout === "cartes"));
+
+    const shown = sortAteliers(all.filter(matches));
+    count.textContent = `${shown.length} atelier${shown.length > 1 ? "s" : ""}${shown.length !== all.length ? ` sur ${all.length}` : ""} (${openCount} en cours, ${asmCount} assemblage${asmCount > 1 ? "s" : ""})`;
+
+    const sig = JSON.stringify([
+      f, [...expandedAt],
+      shown.map((a) => [a.id, a.statut, a.titre, a.cible, a.versions.length, a.updatedAt, a.ticketId, a.assemblage?.rev, a.assemblage?.fichier, a.assemblage?.placements?.length, a.assemblage?.animations?.length, a.assemblage?.points?.length]),
+    ]);
+    if (sig === listSig) return;
+    listSig = sig;
+
+    if (!all.length) {
+      fill(listBox, h("div.at-empty",
+        h("span.at-empty-ico", icon("sparkles", 16)),
+        h("div", h("strong", "Aucun atelier pour le moment"),
+          h("span.muted", " — ouvre un nouvel atelier pour créer ou modifier un asset 3D avec l'agent.")),
+        h("span.spacer"),
+        h("button.btn.small.primary", { type: "button", onclick: () => openAtelierForm() }, icon("plus", 13), "Nouvel atelier")));
+      return;
+    }
+    if (!shown.length) {
+      fill(listBox, h("div.empty", "Aucun atelier ne correspond à ces filtres."));
+      return;
+    }
+    fill(listBox, f.layout === "liste"
+      ? h("div.at-cards.liste", shown.map(atelierRow))
+      : h("div.at-cards.cartes", shown.map(atelierAssemblyCard)));
+  }
+
+  function atelierAssemblyCard(a) {
+    const pls = a.assemblage?.placements ?? [];
+    const pieces = [...new Set(pls.map((p) => p.piece))];
+    const animCount = a.assemblage?.animations?.length ?? 0;
+    const ptCount = a.assemblage?.points?.length ?? 0;
+    const openPieces = expandedAt.has(a.id);
+    return h("div.at-card.asm.at-" + a.statut,
+      h("a.at-asm-thumb-link", { href: `#/atelier/${a.id}` }, atelierThumb(a)),
+      h("div.at-card-body",
+        h("div.at-card-head",
+          atelierPill(a.statut),
+          h("span.mono.muted.small", a.id),
+          pieces.length ? h("span.badge.asm", `${pieces.length} pièce${pieces.length > 1 ? "s" : ""} · ${pls.length} plac.`) : null,
+          animCount ? h("span.badge", `${animCount} anim.`) : null,
+          ptCount ? h("span.badge", `${ptCount} pts`) : null,
+          h("span.spacer"),
+          a.ticketId ? h("a.tid.small", { href: `#/ticket/${a.ticketId}` }, a.ticketId) : null),
+        h("a.at-card-title", { href: `#/atelier/${a.id}` }, h("strong", a.titre)),
+        a.cible ? h("div.mono.muted.small", a.cible) : null,
+        pieces.length ? h("div.at-card-pieces",
+          (openPieces ? pieces : pieces.slice(0, 6)).map((p) => {
+            const countOf = pls.filter((x) => x.piece === p).length;
+            return h("span.tag", countOf > 1 ? `${p} ×${countOf}` : p);
+          }),
+          pieces.length > 6 ? h("button.link-btn.small", {
+            type: "button",
+            onclick: () => { if (openPieces) expandedAt.delete(a.id); else expandedAt.add(a.id); listSig = ""; render(); },
+          }, openPieces ? "Réduire" : `+${pieces.length - 6} autres`) : null)
+          : h("div.muted.small", a.versions.length ? `${a.versions.length} version${a.versions.length > 1 ? "s" : ""}` : "En attente de version"),
+        h("div.at-card-head",
+          h("span.muted.small", fmtAgo(a.updatedAt)),
+          h("span.spacer"),
+          h("a.btn.small.ghost", { href: `#/atelier/${a.id}` }, "Ouvrir l'atelier →"))));
+  }
+
+  function atelierRow(a) {
+    const pls = a.assemblage?.placements ?? [];
+    const pieces = [...new Set(pls.map((p) => p.piece))];
+    const animCount = a.assemblage?.animations?.length ?? 0;
+    const meta = [
+      h("span", KIND_LABEL[a.kind] || a.kind),
+      pieces.length ? h("span", `${pieces.length} pièce${pieces.length > 1 ? "s" : ""}`) : null,
+      animCount ? h("span", `${animCount} anim.`) : null,
+      h("span", a.versions.length ? `${a.versions.length} version${a.versions.length > 1 ? "s" : ""}` : "en attente"),
+    ];
+    return h("a.at-row.at-" + a.statut, { href: `#/atelier/${a.id}`, title: a.titre },
+      atelierThumb(a),
+      h("div.at-row-main",
+        h("div.at-row-top", h("strong.at-row-title", a.titre), h("span.mono.muted.small", a.id)),
+        h("div.at-row-sub.muted.small",
+          pieces.length ? pieces.slice(0, 5).join(", ") + (pieces.length > 5 ? ` (+${pieces.length - 5})` : "")
+            : (a.cible || "Nouvel asset")),
+        h("div.acard-meta", meta)),
+      atelierPill(a.statut),
+      a.ticketId ? h("a.tid.small", { href: `#/ticket/${a.ticketId}`, onclick: (e) => e.stopPropagation() }, a.ticketId) : h("span"),
+      h("span.muted.small", fmtAgo(a.updatedAt)));
+  }
+
+  load();
+  return {
+    update() {},
+    unmount() { dead = true; clearTimeout(timer); },
   };
 }

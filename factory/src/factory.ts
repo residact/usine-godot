@@ -2143,6 +2143,32 @@ export class Factory extends EventEmitter {
         this.tickets.update(t.id, { status: "pret", attempts: 0, ...(isExternalAssignee(t.assignee) ? { assignee: "ouvrier" as TicketAssignee } : {}) }, "humain", note ?? "relancé");
         return;
       }
+      case "pilote": {
+        if (this.activeRunOf(t.id)) throw new Error("Ce ticket est déjà dans l'usine.");
+        if (!this.producing) throw new Error("Le pilote n'est actif qu'en phase de production.");
+        this.tickets.update(
+          t.id,
+          { status: "bloque", assignee: "pilote" },
+          "humain",
+          note ? `remonté au pilote : ${note}` : "remonté au pilote",
+        );
+        const last = this.runsOf(t.id)[0];
+        const fb = last?.feedback ? last.feedback.slice(0, 2500) : "";
+        await this.tellPilot(
+          `escalade-humain:${t.id}:${Date.now()}`,
+          `L'humain te remonte le ticket ${t.id} « ${t.title} » (type ${t.type}, statut bloque).\n` +
+            (note ? `Consigne de l'humain : « ${note} »\n` : "") +
+            `Fichiers autorisés actuels : ${t.files.length ? t.files.join(", ") : "(aucun)"}\n` +
+            (last ? `Dernier run (${last.id} · ${last.status} en phase ${last.phase}) : ${last.error ?? "échec"}\n` : "") +
+            (fb ? `Détail du dernier échec :\n${fb}\n` : "") +
+            `\nAction attendue :\n` +
+            `1. Lis ${t.id} (lire_ticket) et vérifie les fichiers/tests impactés (chercher_usages / read).\n` +
+            `2. Diagnostique la cause racine du blocage.\n` +
+            `3. Corrige le périmètre (« Fichiers autorisés ») ou la contradiction de contrat puis repasse ${t.id} en « pret », OU découpe-le en sous-tickets prérequis plus petits (contrats d'abord), OU appelle demander_humain s'il s'agit d'un choix de design.`,
+        );
+        this.event(t.id, "pilote", "info", `${t.id} remonté au pilote par l'humain${note ? ` : ${note}` : ""}`);
+        return;
+      }
       case "abandonner":
         if (this.activeRunOf(t.id)) await this.stop(t.id);
         this.tickets.update(t.id, { status: "abandonne" }, "humain", note ?? undefined);
@@ -3849,11 +3875,13 @@ export class Factory extends EventEmitter {
       `- **URL de l'usine** : \`${baseUrl}\``,
       `- **Dépôt du jeu** : \`${this.m.root}\``,
       `- **Phase actuelle** : \`${this.phase}\` · **Jalon courant** : \`${this.currentMilestone() ?? "aucun"}\``,
+      `- **Skills IA prêts à l'emploi** : \`usine-assist\` (assistance générale) et \`usine-debloquer\` (déblocage ciblé d'un ticket bloqué)`,
       `- **CLI prête à l'emploi** : \`tools/assist.sh\` (dans le dépôt du jeu)`,
       "",
       "## Décider : prendre pour soi vs déléguer à un ouvrier",
       "- **Déléguer à l'ouvrier (`assignTo: \"worker\"`)** : bug localisé (1–4 fichiers), contrat clair, critère et test précis.",
       "- **Prendre pour soi (`assignTo: \"self\"` ou `claim`)** : échecs répétés (≥ 2 tentatives), bug transversal/physique/architecture, refonte multi-fichiers ou fichier réservé bloqué.",
+      "- **Remonter au pilote** : `POST /api/tickets/:id/action` avec `{ \"action\": \"pilote\", \"note\": \"...\" }`.",
       "",
       "## Endpoints HTTP (`/api/assist/*`)",
       "- `GET  /api/assist/context` : état, tickets bloqués, échecs récents, tickets externes, perfs.",

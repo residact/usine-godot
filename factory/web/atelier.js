@@ -88,11 +88,11 @@ export function mountAtelier(root, id) {
       render();
     } catch (e) {
       if (dead) return;
-      fill(head, h("a.btn.ghost.small", { href: "#/assets" }, "← Assets"), h("h2", `Atelier ${id}`));
+      fill(head, h("a.btn.ghost.small", { href: "#/ateliers" }, "← Ateliers"), h("h2", `Atelier ${id}`));
       fill(body, h("div.unavailable", icon("sparkles", 28),
         h("h3", isMissingRoute(e) ? "Atelier d'assets indisponible" : "Atelier introuvable"),
         h("p", isMissingRoute(e) ? `L'atelier d'assets sera ${RESTART_HINT}.` : e.message),
-        h("a.btn", { href: "#/assets" }, "Retour aux assets")));
+        h("a.btn", { href: "#/ateliers" }, "Retour aux ateliers")));
       return;
     }
     // En préparation ou en cours : on suit les nouvelles versions.
@@ -131,7 +131,7 @@ export function mountAtelier(root, id) {
   function renderHead() {
     const cur = a.versions.find((v) => v.n === selV);
     fill(head,
-      h("a.btn.ghost.small", { href: a.cible ? `#/assets?p=${encodeURIComponent(a.cible)}` : "#/assets" }, icon("chevron-left", 15), "Assets"),
+      h("a.btn.ghost.small", { href: "#/ateliers" }, icon("chevron-left", 15), "Ateliers"),
       h("h2", a.titre), h("span.mono.muted.small", a.id),
       atelierPill(a.statut),
       h("span.akind", icon(KIND_ICON[a.kind] || "box", 12), KIND_LABEL[a.kind] || a.kind),

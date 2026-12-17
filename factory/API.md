@@ -220,7 +220,7 @@ interface ConversationMessage {
 | POST | `/api/tickets` | `{ title, type?, body?, priority?, milestone?, labels?, depends?, files?, status? }` | `Ticket` créé (statut par défaut `brouillon` ; seuls `brouillon` et `pret` sont acceptés à la création) |
 | PATCH | `/api/tickets/:id` | n'importe quel sous-ensemble de `{ title, status, type, priority, milestone, labels, depends, files, body, thinking, captures }` | `Ticket`. Un ticket dans l'usine (`en_cours`, `verification`, `revue`) refuse tout changement sauf `priority` ; utiliser l'action `arreter` d'abord |
 | POST | `/api/tickets/:id/comment` | `{ text }` | `{ ok: true }` — ajouté au journal du ticket et transmis au pilote |
-| POST | `/api/tickets/:id/action` | `{ action: "relancer" \| "arreter" \| "abandonner" \| "valider" \| "refuser", note? }` | `{ ok: true }`. `valider`/`refuser` : pour un ticket `test_humain` (refuser = la note part au pilote, qui crée les correctifs) |
+| POST | `/api/tickets/:id/action` | `{ action: "relancer" \| "pilote" \| "arreter" \| "abandonner" \| "valider" \| "refuser", note? }` | `{ ok: true }`. `pilote` : remonte un ticket bloqué au pilote avec note facultative ; `valider`/`refuser` : pour un ticket `test_humain` (refuser = la note part au pilote, qui crée les correctifs) |
 | GET | `/api/runs/:runId/diff` | — | `text/plain` : le diff du run par rapport à sa base |
 | GET | `/api/conversations/:cid` | — | `ConversationView` |
 | GET | `/api/conversations/:cid/stream` | — | SSE `event: view` → `ConversationView` (à chaque commit qui la touche, au plus toutes les 300 ms) |

@@ -45,6 +45,7 @@ Commandes :
      --keep-worktree                  Conserve le worktree t/<ID>
      --agent <nom>                    Nom de l'IA
   comment <ID> "<texte>" [--agent X] [--notify-pilot]
+  escalate <ID> [--note "..."]        Remonte un ticket bloqué au pilote de l'usine
   pilot "<message>"                   Envoie un message direct au pilote de l'usine
   pause | resume                      Met l'usine en pause ou la relance
 EOF
@@ -218,6 +219,13 @@ async function main() {
       notifyPilot: !!flags["notify-pilot"],
     });
     console.log(JSON.stringify(res, null, 2));
+    return;
+  }
+  if (cmd === "escalate") {
+    const id = pos[0];
+    if (!id) throw new Error("Usage : escalate <ID> [--note \"...\"]");
+    const note = typeof flags.note === "string" && flags.note.trim() ? flags.note.trim() : undefined;
+    console.log(JSON.stringify(await req("POST", `/api/tickets/${encodeURIComponent(id)}/action`, note ? { action: "pilote", note } : { action: "pilote" }), null, 2));
     return;
   }
   if (cmd === "pilot") {

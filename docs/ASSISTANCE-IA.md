@@ -75,24 +75,25 @@ Toutes les routes détaillées figurent dans [factory/API.md](../factory/API.md)
 - `POST /api/assist/tickets/:id/complete` : vérifie, fusionne dans `main`, nettoie le worktree, met à jour les jalons et prévient le pilote.
 - `POST /api/assist/tickets/:id/release` : rend un ticket (`worker`, `draft`, `blocked`).
 - `POST /api/assist/tickets/:id/comment` : ajoute une note au journal (et optionnellement au pilote).
+- `POST /api/tickets/:id/action` (`{ action: "pilote", note? }`, ou `./tools/assist.sh escalate <ID>`) : remonte un ticket bloqué au pilote de l'usine.
 
 ---
 
 ## 5. Intégration par outil IA (compatible nativement dès la création du jeu)
 
-Chaque jeu créé par `usine-godot` embarque automatiquement les fichiers suivants :
+Chaque jeu créé par `usine-godot` embarque automatiquement les fichiers suivants (skills **`usine-assist`** et **`usine-debloquer`**) :
 
 | Outil IA | Découverte automatique dans le dépôt du jeu |
 |---|---|
-| **pi.dev** | Lit `.agents/skills/usine-assist/SKILL.md` et `AGENTS.md` |
-| **Gemini CLI** | Lit `GEMINI.md`, `AGENTS.md` et `.agents/skills/usine-assist/SKILL.md` |
-| **Claude Code** | Lit `CLAUDE.md` et `.claude/skills/usine-assist/SKILL.md` |
-| **Codex / Cursor / Antigravity** | Lisent `AGENTS.md` et `.agents/skills/usine-assist/SKILL.md` |
+| **pi.dev** | Lit `.agents/skills/usine-assist/SKILL.md`, `.agents/skills/usine-debloquer/SKILL.md` et `AGENTS.md` |
+| **Gemini CLI** | Lit `GEMINI.md`, `AGENTS.md` et `.agents/skills/usine-{assist,debloquer}/SKILL.md` |
+| **Claude Code** | Lit `CLAUDE.md` et `.claude/skills/usine-{assist,debloquer}/SKILL.md` |
+| **Codex / Cursor / Antigravity** | Lisent `AGENTS.md` et `.agents/skills/usine-{assist,debloquer}/SKILL.md` |
 | **Tout autre agent / script** | Lit `GET http://127.0.0.1:4800/api/assist/guide` ou exécute `./tools/assist.sh guide` |
 
 ### Mettre à jour un jeu créé avant cette fonctionnalité
 
 Copie depuis `template/` vers la racine du dépôt de ton jeu :
 - `tools/assist.sh` (`chmod +x`)
-- `.agents/skills/usine-assist/SKILL.md` et `.claude/skills/usine-assist/SKILL.md`
+- `.agents/skills/usine-assist/SKILL.md`, `.agents/skills/usine-debloquer/SKILL.md` et leurs équivalents dans `.claude/skills/`
 - `CLAUDE.md`, `GEMINI.md` (en remplaçant `{{NOM}}` par le nom du jeu) et le bloc correspondant dans `AGENTS.md` + `usine.yaml` (`workspace.reserved`).

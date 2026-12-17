@@ -28,7 +28,7 @@ meshoptimizer (gltfpack) ; sculta (modèles 3D en script) ; Recast via `Navigati
 
 ## Assistance IA externe (pi.dev, Gemini CLI, Claude Code, Codex, Antigravity…)
 Un agent IA externe peut intervenir ponctuellement quand l'usine bloque ou régresse :
-- Skill standard : `.agents/skills/usine-assist/SKILL.md` (et `.claude/skills/usine-assist/SKILL.md`).
-- CLI : `./tools/assist.sh status | ticket <ID> | create | claim <ID> | complete <ID> | release <ID>` (API HTTP `/api/assist/*`, `USINE_URL=http://127.0.0.1:4800`).
+- Skills standards : `.agents/skills/usine-assist/SKILL.md` (général), `.agents/skills/usine-debloquer/SKILL.md` (ticket bloqué) — également sous `.claude/skills/`.
+- CLI : `./tools/assist.sh status | ticket <ID> | create | claim <ID> | complete <ID> | release <ID> | escalate <ID>` (API HTTP `/api/assist/*`, `USINE_URL=http://127.0.0.1:4800`).
 - **Tâche simple / localisée (1–4 fichiers)** → `./tools/assist.sh create --assign worker` : validée et prise en charge par les ouvriers de l'usine.
 - **Tâche difficile / transversale / échecs répétés** → `./tools/assist.sh create --assign self` ou `claim <ID>` : worktree isolé dédié, vérifié par `tools/check.sh`, puis clôturé et fusionné proprement par `./tools/assist.sh complete <ID>`.

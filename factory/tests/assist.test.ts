@@ -187,3 +187,35 @@ test("assist : création worker vs self, claim, vérif check, fusion dans main e
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("action pilote : remonte un ticket bloqué au pilote avec le contexte et la note", async () => {
+  const root = makeTempProject();
+  try {
+    const f = makeTestFactory(root);
+    const created = await f.assistCreateTicket({
+      title: "Contrat bloqué sur player.gd",
+      type: "correctif",
+      assignTo: "draft",
+      milestone: "M1",
+      files: ["game/src/player.gd"],
+    });
+    f.tickets.update(created.ticket.id, { status: "bloque", assignee: "humain" }, "usine", "contradiction");
+
+    const sent: Array<{ requestId: string; content: unknown }> = [];
+    (f as unknown as { tellPilot: (id: string, c: unknown) => Promise<void> }).tellPilot = async (requestId, content) => {
+      sent.push({ requestId, content });
+    };
+
+    await f.action(created.ticket.id, "pilote", "élargir aux tests impacted");
+    const t = f.tickets.require(created.ticket.id);
+    assert.equal(t.status, "bloque");
+    assert.equal(t.assignee, "pilote");
+    assert.equal(sent.length, 1);
+    assert.match(sent[0].requestId, new RegExp(`^escalade-humain:${created.ticket.id}:`));
+    assert.match(String(sent[0].content), /Contrat bloqué sur player\.gd/);
+    assert.match(String(sent[0].content), /élargir aux tests impacted/);
+    assert.match(f.assistGuide("http://127.0.0.1:4800"), /usine-debloquer/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

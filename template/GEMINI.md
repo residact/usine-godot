@@ -4,7 +4,7 @@ Lis d'abord [AGENTS.md](AGENTS.md) pour les conventions Godot 4.8 du jeu.
 
 ## Assistance ponctuelle à l'usine (`usine-godot`)
 Pour aider l'usine quand un ticket bloque ou échoue :
-- Charge et suis le skill `.agents/skills/usine-assist/SKILL.md`.
+- Charge et suis `.agents/skills/usine-debloquer/SKILL.md` (pour un ticket bloqué) ou `.agents/skills/usine-assist/SKILL.md` (assistance générale).
 - Utilise `./tools/assist.sh` (ou `$USINE_URL/api/assist/*`) :
   - `./tools/assist.sh status` pour inspecter les tickets bloqués, échecs et verrous de fichiers.
   - `./tools/assist.sh create --assign worker` pour déléguer une tâche simple et bien bornée aux ouvriers de l'usine.

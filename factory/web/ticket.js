@@ -163,8 +163,106 @@ export function mountTicket(root, id, onClose) {
       const rp = t.status === "bloque" && t.run?.resumePhase && t.run.resumePhase !== "preparation" ? t.run.resumePhase : null;
       btns.push(act(rp ? `Reprendre (${PHASE_LABELS[rp] || rp})` : "Relancer", "relancer", rp ? "primary" : ""));
     }
+    if (t.status === "bloque") {
+      const inProd = store.state?.project?.phase === "production";
+      btns.push(h("button.btn", {
+        type: "button",
+        disabled: !inProd,
+        title: inProd ? "Demander au pilote de diagnostiquer, corriger le périmètre ou découper ce ticket bloqué" : "Disponible uniquement en phase de production",
+        onclick: () => escalateToPilot(t),
+      }, icon("chat", 14), "Remonter au pilote"));
+      btns.push(h("button.btn", {
+        type: "button",
+        title: "Copier le prompt prêt pour le skill usine-debloquer et confier le ticket à une IA externe",
+        onclick: () => openExternalAgentModal(t, data.runs || []),
+      }, icon("sparkles", 14), "Agent externe"));
+    }
     if (!["termine", "abandonne"].includes(t.status)) btns.push(act("Abandonner", "abandonner", "ghost"));
     fill(actions, ...btns);
+  }
+
+  async function escalateToPilot(t) {
+    const note = await new Promise((resolve) => {
+      const ta = h("textarea", {
+        rows: "4",
+        placeholder: "Consigne facultative pour le pilote (ex. élargir les fichiers autorisés, découper le ticket, corriger un contrat…)",
+      });
+      modal({
+        title: `Remonter ${t.id} au pilote`,
+        body: h("div",
+          h("p.muted", "Le pilote reçoit le contexte complet du blocage et le dernier échec pour arbitrer, élargir le périmètre ou découper le ticket."),
+          ta),
+        actions: [
+          { label: "Annuler", onClick: (c) => { c(); resolve(null); } },
+          { label: "Remonter au pilote", kind: "primary", onClick: (c) => { c(); resolve(ta.value.trim()); } },
+        ],
+      });
+      setTimeout(() => ta.focus(), 30);
+    });
+    if (note === null) return;
+    try {
+      await api.action(t.id, "pilote", note || undefined);
+      toast(`${t.id} remonté au pilote`, "ok");
+      load();
+    } catch (e) {
+      toast(e.message, "error");
+    }
+  }
+
+  function copyText(text, taEl, okMsg) {
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(text).then(() => toast(okMsg, "ok")).catch(() => fallbackCopy(taEl, okMsg));
+    } else fallbackCopy(taEl, okMsg);
+  }
+
+  function fallbackCopy(el, okMsg) {
+    if (!el) return;
+    el.focus();
+    el.select();
+    try { document.execCommand("copy"); toast(okMsg, "ok"); }
+    catch { toast("Sélectionne et copie manuellement (Ctrl+C).", "warn"); }
+  }
+
+  function openExternalAgentModal(t, runs) {
+    const proj = store.state?.project;
+    const dir = proj?.dir || "<dossier-du-jeu>";
+    const last = runs[0];
+    const errLine = last?.error ? `\nDernier échec (${last.id} · ${last.phase}) : ${last.error}` : "";
+    const promptText = [
+      `Utilise le skill \`usine-debloquer\` pour analyser et débloquer le ticket ${t.id} « ${t.title} » du jeu « ${proj?.name || "Jeu"} ».`,
+      ``,
+      `Contexte :`,
+      `- Dépôt du jeu : ${dir}`,
+      `- URL de l'usine : ${location.origin}`,
+      `- Ticket : ${t.id} (statut=${t.status}, type=${t.type}, tentatives=${t.attempts})`,
+      `- Fichiers autorisés : ${t.files.length ? t.files.join(", ") : "(aucun)"}${errLine}`,
+      ``,
+      `Procédure :`,
+      `1. Inspecte \`./tools/assist.sh ticket ${t.id}\` et \`./tools/assist.sh status\`.`,
+      `2. Choisis selon la matrice du skill \`usine-debloquer\` :`,
+      `   - Problème simple / localisé → délègue aux ouvriers (\`./tools/assist.sh create --assign worker ...\`) ou ajuste puis relance.`,
+      `   - Problème complexe / transversal / contradiction → prends la main (\`./tools/assist.sh claim ${t.id} --agent <ton-ia>\`), corrige dans le worktree, vérifie \`./tools/check.sh\`, puis clôt avec \`./tools/assist.sh complete ${t.id} --agent <ton-ia>\`.`,
+    ].join("\n");
+    const cmdText = `cd ${JSON.stringify(dir)} && ./tools/assist.sh ticket ${t.id}\n./tools/assist.sh claim ${t.id} --agent mon-ia`;
+    const promptTa = h("textarea.mono.ext-assist-prompt", { rows: "11", readOnly: true, value: promptText });
+    const cmdTa = h("textarea.mono.ext-assist-cmd", { rows: "2", readOnly: true, value: cmdText });
+    modal({
+      title: `Confier ${t.id} à un agent externe`,
+      wide: true,
+      body: h("div.ext-assist-box",
+        h("p.muted", "Copie ce prompt dans ton agent IA externe (Antigravity, Claude Code, Gemini CLI, pi.dev, Codex, Cursor…) : il charge automatiquement le skill ",
+          h("span.mono", "usine-debloquer"), " et respecte les verrous de l'usine."),
+        h("div.field", h("span.field-label", "Prompt prêt à coller (skill usine-debloquer)"), promptTa),
+        h("div.field",
+          h("div.ext-cmd-head", h("span.field-label", "Ou en ligne de commande (CLI universelle)"),
+            h("button.btn.small.ghost", { type: "button", onclick: () => copyText(cmdText, cmdTa, "Commande copiée") }, "Copier la commande")),
+          cmdTa),
+        h("div.muted.small", "Skills embarqués : ", h("span.mono", ".agents/skills/usine-debloquer/SKILL.md"), " · ", h("span.mono", ".claude/skills/usine-debloquer/SKILL.md"))),
+      actions: [
+        { label: "Fermer", onClick: (c) => c() },
+        { label: "Copier le prompt", kind: "primary", onClick: (c) => { copyText(promptText, promptTa, "Prompt copié dans le presse-papiers"); c(); } },
+      ],
+    });
   }
 
   async function doAction(label, action, needNote) {
