@@ -2,6 +2,7 @@
 // pilote, shell en lecture seule, garde-fous de bash. Les schémas stricts font le travail de structure à la place du
 // modèle : une erreur de validation lui revient avec le champ fautif, il corrige.
 import type { Context } from "@earendil-works/chord/context";
+import type { AssembleArgs, CompareArgs, EbaucherArgs, GenererArgs, ProposeArgs, ReferencesArgs, ToolOutput } from "./atelier.ts";
 import { defineExtension, defineTool, hook, ToolTask, type ToolExecutionApi } from "@earendil-works/pi-durable";
 import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import type { Manifest } from "./manifest.ts";
@@ -27,7 +28,13 @@ export interface ToolHost {
   pilotBoard?(conversationId: number): string | undefined;
   /** Une requête au modèle s'est terminée : durée et jetons (mesures de l'usine). */
   /** Atelier d'assets : une version proposée par l'agent (voir atelier.ts). */
-  proposeVersion?(conversationId: number, a: { fichier: string; source?: string; apercu?: string; note: string }, cwd: string): Promise<string>;
+  proposeVersion?(conversationId: number, a: ProposeArgs, cwd: string): Promise<string>;
+  /** Atelier d'assets : assemblage des pièces et réglages de matière, rendu Godot renvoyé à l'agent. */
+  assembleAtelier?(conversationId: number, a: AssembleArgs, cwd: string): Promise<ToolOutput>;
+  measureReferences?(conversationId: number, a: ReferencesArgs, cwd: string): Promise<ToolOutput>;
+  compareReference?(conversationId: number, a: CompareArgs, cwd: string): Promise<ToolOutput>;
+  generatePiece?(conversationId: number, a: GenererArgs, cwd: string): Promise<ToolOutput>;
+  ebaucher?(conversationId: number, a: EbaucherArgs, cwd: string): Promise<ToolOutput>;
   /** Fiche de test de fin de jalon : le code vérifie qu'elle couvre tout, puis la publie dans le ticket de test. */
   writeMilestoneSheet?(jalon: string, scenarios: { couvre: string[]; etapes: string; attendu: string }[]): Promise<string>;
   /** Plafond de jetons de réponse du rôle de cette conversation (undefined : celui du modèle). */

@@ -94,3 +94,17 @@ Collisions :
 - Textures : sculta ne peint pas de texture (couleurs `mat`, couleurs de sommets `vcolor(...)`, UV `unwrap()`) ; une
   texture procédurale vient de Material Maker (skill `material-maker`).
 - Taille de fichier : `-noq` garde des flottants (gros mais sans extension `KHR_mesh_quantization`).
+- sculta, constaté (0.4.7) :
+  - `b | mirror(x)` renvoie l'original ET son symétrique (2 composantes) : ne pas ajouter l'original une seconde fois ;
+  - une variable dont le nom commence par `_` est un intermédiaire : elle n'est pas exportée avec `--scene` ;
+  - profil de côté (points `(y, z)`) extrudé selon X : `extrude2d(pts, -l, l) | rot(90,0,90)` ; profil de face
+    (points `(x, z)`) extrudé selon Y : `extrude2d(pts, -l, l) | rot(90,0,0)` ;
+  - silhouette exacte : `volume | intersect(prisme)` (ex. un loft arrondi un peu trop grand, coupé par le prisme du
+    profil de côté) ; c'est ce que fournit `.cache/references/silhouettes.sculta` après `mesurer_references`.
+
+```
+_aile = box(2, 1, 0.1, at=(2, 0, 0))
+ailes = _aile | mirror(x) | mat("aile", color=(0.9,0.5,0.2))           # x de -3 à 3, deux ailes
+_prof = extrude2d([(0,0),(4,0),(4,1),(0,1)], -0.5, 0.5) | rot(90,0,90)  # profil (y, z) épais en x
+cote = _prof | intersect(box(0.6, 10, 10)) | mat("coque", color=(0.8,0.8,0.8))  # x ±0.3, y 0..4, z 0..1
+```

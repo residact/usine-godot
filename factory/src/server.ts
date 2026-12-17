@@ -260,7 +260,7 @@ export function createServer(hub: Hub) {
 
   // --------------------------------------------------------------- atelier d'assets
   app.get("/api/ateliers", wrap(() => ({ ateliers: F().listAteliers() })));
-  app.get("/api/ateliers/:id", wrap((req) => F().getAtelier(String(req.params.id))));
+  app.get("/api/ateliers/:id", wrap((req) => F().atelierView(String(req.params.id))));
   app.post(
     "/api/ateliers",
     wrap(async (req, res) => {
@@ -283,7 +283,7 @@ export function createServer(hub: Hub) {
       const text = typeof b.text === "string" ? b.text.trim() : "";
       if (!text && !images.length) throw new HttpError(400, "Message vide");
       await F().messageAtelier(String(req.params.id), text, images);
-      return F().getAtelier(String(req.params.id));
+      return F().atelierView(String(req.params.id));
     }),
   );
   app.post(
@@ -294,6 +294,27 @@ export function createServer(hub: Hub) {
     }),
   );
   app.post("/api/ateliers/:id/abandonner", wrap(async (req) => F().abandonnerAtelier(String(req.params.id))));
+  app.put(
+    "/api/ateliers/:id/assemblage",
+    wrap(async (req) => {
+      const b = body(req);
+      if (!Array.isArray(b.placements)) throw new HttpError(400, "placements : liste attendue");
+      const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+      if (b.versions !== undefined && !isObj(b.versions)) throw new HttpError(400, "versions : objet { piece: n } attendu");
+      if (b.materiaux !== undefined && !isObj(b.materiaux)) throw new HttpError(400, "materiaux : objet { \"piece/materiau\": réglages } attendu");
+      try {
+        await F().setAssemblage(String(req.params.id), {
+          placements: b.placements as Parameters<Factory["setAssemblage"]>[1]["placements"],
+          versions: (b.versions ?? {}) as Record<string, number>,
+          materiaux: (b.materiaux ?? {}) as Parameters<Factory["setAssemblage"]>[1]["materiaux"],
+        });
+        return F().atelierView(String(req.params.id));
+      } catch (e) {
+        throw new HttpError(400, e instanceof Error ? e.message : String(e));
+      }
+    }),
+  );
+  app.post("/api/ateliers/:id/apercu", wrap(async (req) => { await F().apercuAtelier(String(req.params.id)); return F().atelierView(String(req.params.id)); }));
 
   // --------------------------------------------------------------- personnel (modèles, réflexion, limites)
   app.get("/api/staff", wrap(() => F().staffView()));

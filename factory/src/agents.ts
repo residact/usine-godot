@@ -61,6 +61,26 @@ export async function createAgentKit(m: Manifest, host: ToolHost, chost: Concept
         if (!host.proposeVersion) throw new Error("atelier indisponible");
         return host.proposeVersion(cid, a, cwd);
       },
+      assembleAtelier: (cid, a, cwd) => {
+        if (!host.assembleAtelier) throw new Error("atelier indisponible");
+        return host.assembleAtelier(cid, a, cwd);
+      },
+      measureReferences: (cid, a, cwd) => {
+        if (!host.measureReferences) throw new Error("atelier indisponible");
+        return host.measureReferences(cid, a, cwd);
+      },
+      compareReference: (cid, a, cwd) => {
+        if (!host.compareReference) throw new Error("atelier indisponible");
+        return host.compareReference(cid, a, cwd);
+      },
+      generatePiece: (cid, a, cwd) => {
+        if (!host.generatePiece) throw new Error("atelier indisponible");
+        return host.generatePiece(cid, a, cwd);
+      },
+      ebaucher: (cid, a, cwd) => {
+        if (!host.ebaucher) throw new Error("atelier indisponible");
+        return host.ebaucher(cid, a, cwd);
+      },
     }),
   ] as unknown as ToolRegistration[];
   let apiSize = 0;
@@ -131,7 +151,7 @@ export async function createAgentKit(m: Manifest, host: ToolHost, chost: Concept
     if (role === "concepteur") return expand(m.agents.concepteur.tools);
     if (role === "pilote") return expand(m.agents.pilote.tools);
     if (spec.atelier)
-      return expand([...m.agents.ouvrier.tools.filter((t) => t !== "rapport" && t !== "run_check"), ...(m.agents.specialites.asset?.tools ?? ["godot_asset"]), "proposer_version"]);
+      return expand([...m.agents.ouvrier.tools.filter((t) => t !== "rapport" && t !== "run_check"), ...(m.agents.specialites.asset?.tools ?? ["godot_asset"]), "proposer_version", "assembler", "mesurer_references", "generer_piece", "ebaucher", "comparer_reference"]);
     if (role === "ouvrier") return expand([...m.agents.ouvrier.tools, ...(spec.type ? (m.agents.specialites[spec.type]?.tools ?? []) : [])]);
     return expand(["read", "bash_lecture", "verdict", ...(spec.reviewer?.tools ?? [])]);
   };

@@ -88,6 +88,10 @@ export const api = {
   atelierMessage: (id, text, images = []) => req("POST", `/api/ateliers/${enc(id)}/message`, images.length ? { text, images } : { text }),
   validerAtelier: (id, version, note) => req("POST", `/api/ateliers/${enc(id)}/valider`, { ...(version ? { version } : {}), ...(note ? { note } : {}) }),
   abandonnerAtelier: (id) => req("POST", `/api/ateliers/${enc(id)}/abandonner`),
+  /** Assemblage complet : { placements, versions, materiaux } (voir API.md). */
+  atelierAssemblage: (id, body) => req("PUT", `/api/ateliers/${enc(id)}/assemblage`, body),
+  /** Rendu Godot de l'assemblage (quelques secondes). */
+  atelierApercu: (id) => req("POST", `/api/ateliers/${enc(id)}/apercu`),
   /** Envoie un fichier brut (corps = le fichier) ; renvoie { path } relatif au dépôt du jeu. */
   /** kind : « asset » (fichier du jeu, commité) ou « piece » (pièce jointe de retour, hors git). */
   upload: async (file, kind = "asset") => {

@@ -3,8 +3,13 @@
 // durable : un redémarrage reprend chaque run à sa phase, et retrouve ses conversations par requestId.
 import { EventEmitter } from "node:events";
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { type Atelier, AtelierDoc, type AtelierVersion } from "./atelier.ts";
-import { basename, extname, join, relative, resolve } from "node:path";
+import { type AssembleArgs, type Assemblage, type Atelier, AtelierDoc, type AtelierVersion, type MateriauArgs, type PlacementArgs, PRINCIPAL, pieceOf, type ProposeArgs, type ReferencesArgs, type CompareArgs, type EbaucherArgs, type GenererArgs, type ToolOutput } from "./atelier.ts";
+import { type Comparaison, compareGlb, renderGlb, VUES } from "./apercu.ts";
+import { bulleSculta, bulleSurSculta, type Contours, exprPiece, loftSculta, plaqueSculta, revolutionSculta, tableau } from "./silhouettes.ts";
+import { ebauche } from "./ebauche.ts";
+import { assembleGlb, assemblyBox, glbMaterials, hexToLinear, type Reglage, type Vec3 } from "./gltf.ts";
+import { createHash } from "node:crypto";
+import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { Harness, type Conversation, type ConversationId, type UserInput } from "@earendil-works/pi-durable";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
@@ -17,7 +22,7 @@ import { Git } from "./git.ts";
 import { applyLocalModels, createLocalModels, type ModelStatus, PROVIDER, probeModels } from "./llm.ts";
 import type { MutableModels } from "@earendil-works/pi-ai/models";
 import YAML from "yaml";
-import { type Manifest, type MilestoneDef, type ReviewerDef, type Role, roleMaxTokens, type Thinking } from "./manifest.ts";
+import { type Manifest, type MilestoneDef, USINE_ROOT, type ReviewerDef, type Role, roleMaxTokens, type Thinking } from "./manifest.ts";
 import {
   type AgentInfo, Agents, FactorySettings, type InferenceStat, type Metrics, MetricsDoc, type MilestoneGate, Milestones, type ReviewResult, type Run, type RunPhase, Runs,
   type Settings, Timeline, type TimelineEvent,
@@ -39,6 +44,44 @@ class Mutex {
     this.last = next.then(() => {}, () => {});
     return next;
   }
+}
+
+/** Nom de pièce sûr pour un chemin et une clé (« Train avant » → train_avant) ; "" si rien ne reste. */
+/**
+ * Les contours des vues de référence en script sculta : un prisme par vue (côté : extrudé en X, dessus : en Z,
+ * face : en Y), dont l'intersection est la « coque brute » qui a exactement ces silhouettes.
+ */
+function silhouettesSculta(res: Comparaison): string | null {
+  const ccw = (c: number[][]) => (c.reduce((s, p, i) => s + p[0]! * c[(i + 1) % c.length]![1]! - c[(i + 1) % c.length]![0]! * p[1]!, 0) > 0 ? c : [...c].reverse());
+  const pts = (c: number[][]) => `[${ccw(c).map((p) => `(${p[0]},${p[1]})`).join(",")}]`;
+  const byPlan = new Map<string, { vue: string; contours: number[][][]; taille: number[] }>();
+  for (const v of res.vues) {
+    const m = v.mesures;
+    if (!m?.contours_sculta?.length || !m.plan_sculta || byPlan.has(m.plan_sculta)) continue;
+    byPlan.set(m.plan_sculta, { vue: v.vue, contours: m.contours_sculta, taille: m.taille_m });
+  }
+  if (!byPlan.size) return null;
+  const reach = Math.ceil(Math.max(...[...byPlan.values()].flatMap((v) => v.taille)) * 0.6 + 1);
+  const prism = (c: number[][][], tail: string) => {
+    const one = c.map((k) => `extrude2d(${pts(k)}, -${reach}, ${reach})`);
+    return `${one.length > 1 ? `union([${one.join(", ")}])` : one[0]}${tail}`;
+  };
+  const lines = [
+    "# Silhouettes des vues de référence (mesurer_references), en mètres, repère sculta (Z en haut, avant +Y), centrées.",
+    "# Chaque prisme a exactement le contour d'une vue ; leur intersection est la coque brute. Usage : intersecte tes",
+    "# volumes arrondis (loft, cylindres…) avec ces prismes pour qu'ils aient la silhouette exacte des images.",
+  ];
+  const names: string[] = [];
+  const xy = byPlan.get("xy"), yz = byPlan.get("yz"), xz = byPlan.get("xz");
+  if (xy) { lines.push(`# vue ${xy.vue}`, `_haut = ${prism(xy.contours, "")}`); names.push("_haut"); }
+  if (yz) { lines.push(`# vue ${yz.vue}`, `_cote = ${prism(yz.contours, " | rot(90,0,90)")}`); names.push("_cote"); }
+  if (xz) { lines.push(`# vue ${xz.vue}`, `_face = ${prism(xz.contours, " | rot(90,0,0)")}`); names.push("_face"); }
+  lines.push(`# exemple : coque brute (bloc anguleux, à remplacer par tes pièces) :`, `# brut = ${names.map((n, i) => (i ? `intersect(${n})` : n)).join(" | ")} | mat("coque", color=(0.8,0.8,0.8))`);
+  return lines.join("\n") + "\n";
+}
+
+function slugPiece(s: string): string {
+  return s.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9_-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 40);
 }
 
 export class Factory extends EventEmitter {
@@ -95,6 +138,11 @@ export class Factory extends EventEmitter {
         return r ? roleMaxTokens(this.m, r) : undefined;
       },
       proposeVersion: (cid, a, cwd) => this.proposeVersion(cid, a, cwd),
+      assembleAtelier: (cid, a, cwd) => this.assembleAtelier(cid, a, cwd),
+      measureReferences: (cid, a, cwd) => this.measureReferences(cid, a, cwd),
+      compareReference: (cid, a, cwd) => this.compareReference(cid, a, cwd),
+      generatePiece: (cid, a, cwd) => this.generatePiece(cid, a, cwd),
+      ebaucher: (cid, a, cwd) => this.ebaucher(cid, a, cwd),
     };
     const chost: ConceptionHost = {
       m: this.m,
@@ -131,6 +179,16 @@ export class Factory extends EventEmitter {
     this.atelierNext = at?.next ?? 1;
     // Un atelier resté en préparation (arrêt pendant le worktree) n'a pas d'agent : il est fermé.
     for (const a of this.ateliers.values()) if (a.statut === "preparation") { a.statut = "abandonne"; await this.saveAtelier(a); }
+    // Agents d'atelier en cours : outils et consignes à jour (pièces, assemblage…), comme le concepteur.
+    for (const a of this.ateliers.values()) {
+      if (a.statut !== "en_cours" || !a.conversationId) continue;
+      const c = await this.harness.conversation(a.conversationId as ConversationId, ctx).catch(() => null);
+      const spec: AgentSpec = { type: "asset", atelier: true };
+      await c?.configure({ extensions: this.kit.extensions, tools: this.kit.toolsFor("ouvrier", spec), instructions: this.kit.instructions("ouvrier", spec) }, ctx);
+      // Images de la discussion dans sa copie de travail (les anciens ateliers ne les y avaient pas).
+      if (a.images) this.syncReferenceImages(a);
+      else void this.backfillAtelierImages(a).then(() => this.syncReferenceImages(a)).catch(() => {});
+    }
     await this.ensurePilot();
     if (this.phase === "conception" || this.phase === "validation_conception") await this.ensureConcepteur();
     if (this.phase === "production") this.needsKickoff = true; // requestId fixe : sans effet si déjà fait
@@ -1854,6 +1912,7 @@ export class Factory extends EventEmitter {
     const a: Atelier = {
       id, titre: o.titre.trim(), description: o.description.trim(), kind: o.kind || "modele", cible: o.cible ?? null, usage: (o.usage ?? "").trim(),
       statut: "preparation", conversationId: 0, worktree: "", versions: [], ticketId: null, createdAt: now, updatedAt: now,
+      images: [...(o.images ?? [])],
     };
     await this.saveAtelier(a);
     this.event(null, "atelier", "info", `atelier ${id} ouvert : ${a.titre} (préparation de la copie de travail)`);
@@ -1872,7 +1931,10 @@ export class Factory extends EventEmitter {
           `Atelier ${id} — ${a.cible ? `MODIFIER l'asset existant ${a.cible}${src ? ` (source : ${src})` : ""}` : `CRÉER un nouvel asset (${a.kind})`} : « ${a.titre} ».\n\n` +
           `Demande de l'humain :\n${a.description}\n\n` +
           (a.usage ? `Usage dans le jeu : ${a.usage}\n\n` : "") +
-          `Tu es dans une copie du jeu (${a.worktree}) : rien n'y est fusionné. Produis une première version, regarde-la, puis proposer_version.`;
+          `Tu es dans une copie du jeu (${a.worktree}) : rien n'y est fusionné. Produis une première version, regarde-la, puis proposer_version.` +
+          this.referencesNote(a);
+        a.imagesAnnoncees = this.syncReferenceImages(a).length;
+        await this.saveAtelier(a);
         const c = await this.conversation(a.conversationId);
         await c.submit({ type: "input", content: o.images?.length ? this.withImages(head, o.images) : head, requestId: `atelier:${id}:debut`, whenBusy: "followUp" }, ctx);
       } catch (e) {
@@ -1894,15 +1956,24 @@ export class Factory extends EventEmitter {
   async messageAtelier(id: string, text: string, images: string[] = []) {
     const a = this.getAtelier(id);
     if (a.statut !== "en_cours") throw new Error(`Atelier ${id} : ${a.statut === "preparation" ? "encore en préparation" : "fermé"}`);
-    const head = `Retour de l'humain : ${text || "(voir les images)"}`;
+    let head = `Retour de l'humain : ${text || "(voir les images)"}`;
+    if (a.assemblage?.parHumain) {
+      head += `\n\nL'humain a modifié l'assemblage dans l'interface (repars de cet état, ne l'écrase pas) :\n${this.describeAssemblage(a)}`;
+      a.assemblage.parHumain = false;
+      await this.saveAtelier(a);
+    }
+    // Images pas encore signalées à l'agent (nouvelles, ou d'avant la copie dans son dossier) : leurs chemins chez lui.
+    if (images.length) a.images = [...(a.images ?? []), ...images];
+    const synced = this.syncReferenceImages(a);
+    if (synced.length > (a.imagesAnnoncees ?? 0)) { head += this.referencesNote(a, synced.slice(a.imagesAnnoncees ?? 0)); a.imagesAnnoncees = synced.length; }
+    a.updatedAt = Date.now();
+    await this.saveAtelier(a);
     const c = await this.conversation(a.conversationId);
     await c.submit({ type: "input", content: images.length ? this.withImages(head, images) : head, requestId: `atelier:${id}:${Date.now()}`, whenBusy: "followUp" }, ctx);
-    a.updatedAt = Date.now();
-    this.emitChanged();
   }
 
   /** Appelé par l'outil proposer_version : fige une copie de la version (fichier, source, aperçu) hors de la copie de travail. */
-  async proposeVersion(cid: number, p: { fichier: string; source?: string; apercu?: string; note: string }, cwd: string): Promise<string> {
+  async proposeVersion(cid: number, p: ProposeArgs, cwd: string): Promise<string> {
     const a = [...this.ateliers.values()].find((x) => x.conversationId === cid);
     if (!a) throw new Error("Cette conversation n'est pas un atelier.");
     const inside = (rel: string) => {
@@ -1911,6 +1982,43 @@ export class Factory extends EventEmitter {
       return abs;
     };
     const file = inside(p.fichier);
+    const piece = p.piece ? slugPiece(p.piece) : PRINCIPAL;
+    if (!piece) throw new Error("Nom de pièce invalide : lettres, chiffres, _ ou - (ex. coque, aile, train_avant).");
+    // Contrôles du code : l'agent ne peut pas montrer un rendu périmé ni un modèle aux pièces flottantes.
+    if (/\.(glb|gltf)$/i.test(file)) {
+      const guess = resolve(cwd, p.apercu ?? `.cache/assets/${basename(file).replace(/\.[^.]+$/, "")}.png`);
+      if (!existsSync(guess)) throw new Error("Refusé : aucun aperçu. Lance godot_asset, REGARDE l'aperçu (outil read), compare-le à la demande, puis reproposer.");
+      if (statSync(guess).mtimeMs + 1500 < statSync(file).mtimeMs)
+        throw new Error("Refusé : l'aperçu est plus ancien que le .glb (tu ne l'as pas regardé après ta dernière modification). Régénère-le avec godot_asset, regarde-le, puis reproposer.");
+    }
+    let multi: string[] = [];
+    if (p.source && /\.sculta$/i.test(p.source) && !p.pieces_separees) {
+      const src = inside(p.source);
+      const sculta = `"${process.env.USINE_SCULTA ?? join(USINE_ROOT, "factory/node_modules/.bin/sculta")}"`;
+      const ev = await run(`${sculta} eval --scene --json "${src}"`, { cwd, timeoutMs: 60_000 });
+      let info: Record<string, { components?: number }> = {};
+      try { info = JSON.parse(ev.out.slice(ev.out.indexOf("{"))).parts ?? {}; } catch { /* sortie illisible : pas de contrôle */ }
+      const parts = Object.keys(info);
+      multi = Object.entries(info).filter(([, v]) => (v.components ?? 1) > 1).map(([k, v]) => `${k} (${v.components})`);
+      const r = await run(`${sculta} lint --scene --critique "${src}"`, { cwd, timeoutMs: 60_000 });
+      const contacts = /^contacts:\s*(.*)$/m.exec(r.out)?.[1] ?? "";
+      const links = [...contacts.matchAll(/([\w]+)<->([\w]+)=(INTERSECTING|CONTACT|TOUCHING)/g)];
+      if (parts.length > 1) {
+        const comp = new Map(parts.map((x) => [x, x]));
+        const find = (x: string): string => (comp.get(x) === x ? x : find(comp.get(x)!));
+        for (const [, x, y] of links) if (comp.has(x!) && comp.has(y!)) comp.set(find(x!), find(y!));
+        const groups = new Map<string, string[]>();
+        for (const x of parts) groups.set(find(x), [...(groups.get(find(x)) ?? []), x]);
+        if (groups.size > 1) {
+          const sorted = [...groups.values()].sort((x, y) => y.length - x.length);
+          throw new Error(
+            `Refusé : pièces flottantes (sans contact avec le reste) : ${sorted.slice(1).map((g) => g.join("+")).join(" ; ")}. ` +
+              "Rattache-les (chevauchement léger ou contact), regénère, regarde l'aperçu sous plusieurs angles, puis reproposer. " +
+              "Si elles doivent vraiment être séparées, rappelle proposer_version avec pieces_separees=true.",
+          );
+        }
+      }
+    }
     const n = a.versions.length + 1;
     const dir = join(this.m.factory.data, "atelier", a.id, `v${n}`);
     mkdirSync(dir, { recursive: true });
@@ -1923,21 +2031,587 @@ export class Factory extends EventEmitter {
     const guess = p.apercu ?? (/\.(glb|gltf)$/i.test(file) ? `.cache/assets/${basename(file).replace(/\.[^.]+$/, "")}.png` : null);
     if (guess && existsSync(resolve(cwd, guess))) apercu = keep(inside(guess));
     else if (/\.(png|jpe?g|webp)$/i.test(file)) apercu = null;
-    const v: AtelierVersion = { n, fichier: keep(file), source: p.source ? keep(inside(p.source)) : null, apercu, note: p.note.trim(), at: Date.now() };
+    const before = new Set(a.versions.map(pieceOf));
+    const v: AtelierVersion = { n, ...(piece !== PRINCIPAL ? { piece } : {}), fichier: keep(file), source: p.source ? keep(inside(p.source)) : null, apercu, note: p.note.trim(), at: Date.now() };
     a.versions.push(v);
+    // Deuxième pièce : l'asset devient un assemblage (la première pièce reste à l'origine).
+    if (!a.assemblage && before.size && !before.has(piece)) {
+      const as = this.assemblageOf(a);
+      for (const x of before) as.placements.push({ id: `${x}-1`, piece: x, position: [0, 0, 0], rotation: [0, 0, 0], echelle: [1, 1, 1] });
+    }
+    if (a.assemblage) await this.rebuildAssemblage(a);
     await this.saveAtelier(a);
-    this.event(null, "atelier", "ok", `atelier ${a.id} : version ${n} proposée`);
-    return `Version ${n} montrée à l'humain. Attends son retour.`;
+    this.event(null, "atelier", "ok", `atelier ${a.id} : version ${n} proposée (pièce ${piece})`);
+    const unplaced = a.assemblage && !a.assemblage.placements.some((x) => x.piece === piece);
+    return `Version ${n} de la pièce « ${piece} » montrée à l'humain. Attends son retour.` +
+      (unplaced ? `\nLa pièce « ${piece} » n'est pas encore dans l'assemblage : place-la avec assembler (et regarde le rendu) avant de finir ton tour.` : "") +
+      (multi.length ? `\nAttention : ces pièces contiennent des morceaux non reliés entre eux : ${multi.join(", ")}. Si ce sont des morceaux flottants, c'est un défaut à corriger à la prochaine version.` : "");
   }
 
-  /** L'humain valide une version : elle est commitée dans assets_utilisateur/atelier/, puis un ticket l'intègre au jeu. */
+  // ---------------------------------------------------------------- bibliothèque de textures d'un atelier
+
+  private hashes = new Map<string, { mtime: number; size: number; hash: string }>();
+  /** Empreinte d'un fichier (gardée tant qu'il ne change pas). */
+  private fileHash(abs: string): string | null {
+    try {
+      const st = statSync(abs);
+      const hit = this.hashes.get(abs);
+      if (hit && hit.mtime === st.mtimeMs && hit.size === st.size) return hit.hash;
+      const hash = createHash("sha1").update(readFileSync(abs)).digest("hex");
+      this.hashes.set(abs, { mtime: st.mtimeMs, size: st.size, hash });
+      return hash;
+    } catch { return null; }
+  }
+
+  /**
+   * Ateliers d'avant l'enregistrement des images : retrouve les images que l'humain a jointes à la discussion en
+   * comparant leur contenu aux fichiers reçus (pièces jointes, assets_utilisateur).
+   */
+  private async backfillAtelierImages(a: Atelier) {
+    if (a.images || !a.conversationId) return;
+    const conv = await this.harness.conversation(a.conversationId as ConversationId, ctx).catch(() => null);
+    if (!conv) return;
+    const w = await conv.watch(ctx, { min: 200, max: 400 });
+    const wanted: string[] = [];
+    try {
+      const raw = w.value as unknown as { entries: readonly { model?: readonly { role?: string; content?: unknown }[] }[] };
+      for (const e of raw.entries) for (const m of e.model ?? []) {
+        if (m.role !== "user" || !Array.isArray(m.content)) continue;
+        for (const p of m.content as { type?: string; data?: string }[])
+          if (p.type === "image" && p.data) wanted.push(createHash("sha1").update(Buffer.from(p.data, "base64")).digest("hex"));
+      }
+    } finally {
+      await w.stop();
+    }
+    const byHash = new Map<string, string>();
+    for (const dir of [join(this.m.factory.data, "pieces"), join(this.m.root, "assets_utilisateur")]) {
+      if (!existsSync(dir)) continue;
+      for (const f of readdirSync(dir)) {
+        if (!/\.(png|jpe?g|webp)$/i.test(f)) continue;
+        const h = this.fileHash(join(dir, f));
+        if (h && !byHash.has(h)) byHash.set(h, relative(this.m.root, join(dir, f)));
+      }
+    }
+    a.images = [...new Set(wanted.map((h) => byHash.get(h)).filter((x): x is string => !!x))];
+    await this.saveAtelier(a);
+    this.event(null, "atelier", "info", `atelier ${a.id} : ${a.images.length} image(s) de la discussion retrouvée(s)`);
+  }
+
+  /**
+   * Textures proposées pour cet atelier, sans doublon de contenu : d'abord les images envoyées dans la discussion
+   * (références et textures de l'asset), puis les textures déjà posées dans l'atelier.
+   */
+  atelierBibliotheque(a: Atelier): { chemin: string; source: "discussion" | "atelier" }[] {
+    const seen = new Set<string>();
+    const out: { chemin: string; source: "discussion" | "atelier" }[] = [];
+    const add = (rel: string, source: "discussion" | "atelier") => {
+      if (!/\.(png|jpe?g)$/i.test(rel)) return;
+      const h = this.fileHash(join(this.m.root, rel));
+      if (!h || seen.has(h)) return;
+      seen.add(h);
+      out.push({ chemin: rel, source });
+    };
+    for (const p of a.images ?? []) add(p, "discussion");
+    const dir = join(this.m.factory.data, "atelier", a.id, "textures");
+    if (existsSync(dir))
+      for (const f of readdirSync(dir).map((x) => ({ x, t: statSync(join(dir, x)).mtimeMs })).sort((p, q) => q.t - p.t))
+        add(relative(this.m.root, join(dir, f.x)), "atelier");
+    return out;
+  }
+
+  /** Vue d'un atelier pour l'interface : l'atelier et sa bibliothèque de textures. */
+  atelierView(id: string) {
+    const a = this.getAtelier(id);
+    if (!a.images && a.conversationId) void this.backfillAtelierImages(a).catch(() => {});
+    return { ...a, bibliotheque: this.atelierBibliotheque(a) };
+  }
+
+  // ---------------------------------------------------------------- pièces et assemblage
+
+  private assemblageOf(a: Atelier): Assemblage {
+    return (a.assemblage ??= { rev: 0, placements: [], versions: {}, materiaux: {}, fichier: null, apercu: null, apercuRev: 0, parHumain: false });
+  }
+
+  /** Version retenue d'une pièce : celle choisie dans l'assemblage, sinon la plus récente. */
+  private pieceVersion(a: Atelier, piece: string): AtelierVersion | undefined {
+    const vs = a.versions.filter((v) => pieceOf(v) === piece);
+    const want = a.assemblage?.versions[piece];
+    return vs.find((v) => v.n === want) ?? vs.at(-1);
+  }
+
+  private pieceMaterials(a: Atelier, piece: string): string[] {
+    const v = this.pieceVersion(a, piece);
+    if (!v || !/\.glb$/i.test(v.fichier)) return [];
+    try { return glbMaterials(readFileSync(join(this.m.root, v.fichier))); } catch { return []; }
+  }
+
+  /** Copie figée d'une texture dans le dossier de l'atelier (nom préfixé par son empreinte). */
+  private freezeTexture(a: Atelier, abs: string): string {
+    if (!existsSync(abs) || !statSync(abs).isFile()) throw new Error(`Texture introuvable : ${abs}`);
+    if (!/\.(png|jpe?g)$/i.test(abs)) throw new Error(`Texture ${basename(abs)} : PNG ou JPEG attendu`);
+    const data = readFileSync(abs);
+    const dir = join(this.m.factory.data, "atelier", a.id, "textures");
+    const dest = join(dir, `${createHash("sha1").update(data).digest("hex").slice(0, 8)}-${basename(abs).replace(/[^\w.\-]+/g, "_")}`);
+    if (!existsSync(dest)) { mkdirSync(dir, { recursive: true }); writeFileSync(dest, data); }
+    return relative(this.m.root, dest);
+  }
+
+  /**
+   * Applique des changements d'assemblage (contrôlés par le code). `texBase` : dossier où chercher les textures
+   * relatives (copie de travail de l'agent) ; null pour l'humain (chemins du dépôt : upload, asset du jeu).
+   */
+  private applyAssemblage(a: Atelier, x: AssembleArgs & { materiauxComplets?: MateriauArgs[] }, texBase: string | null) {
+    const as = this.assemblageOf(a);
+    const pieces = new Set(a.versions.map(pieceOf));
+    const known = (p: string) => {
+      if (!pieces.has(p)) throw new Error(`Pièce inconnue : « ${p} ». Pièces proposées : ${[...pieces].join(", ") || "aucune"} (propose d'abord une version avec proposer_version et son paramètre piece).`);
+      return p;
+    };
+    const vec = (v: number[] | undefined, def: Vec3, what: string): Vec3 => {
+      if (v === undefined) return def;
+      if (v.length !== 3 || v.some((c) => typeof c !== "number" || !Number.isFinite(c))) throw new Error(`${what} : trois nombres attendus [x, y, z]`);
+      return [v[0]!, v[1]!, v[2]!];
+    };
+    if (x.versions) for (const { piece, version } of x.versions) {
+      known(piece);
+      if (!a.versions.some((v) => v.n === version && pieceOf(v) === piece)) throw new Error(`La version ${version} n'est pas une version de « ${piece} ».`);
+      as.versions[piece] = version;
+    }
+    if (x.placements) {
+      const count = new Map<string, number>();
+      as.placements = x.placements.map((p: PlacementArgs) => {
+        const piece = known(p.piece);
+        const k = (count.get(piece) ?? 0) + 1;
+        count.set(piece, k);
+        const echelle = vec(p.echelle, [1, 1, 1], `échelle de ${piece}`);
+        if (echelle.some((c) => Math.abs(c) < 1e-4)) throw new Error(`échelle de ${piece} : aucune composante nulle`);
+        return { id: `${piece}-${k}`, piece, position: vec(p.position, [0, 0, 0], `position de ${piece}`), rotation: vec(p.rotation, [0, 0, 0], `rotation de ${piece}`), echelle };
+      });
+    }
+    const setMat = (m: MateriauArgs) => {
+      known(m.piece);
+      const mats = this.pieceMaterials(a, m.piece);
+      if (mats.length && !mats.includes(m.materiau)) throw new Error(`Matériau « ${m.materiau} » absent de « ${m.piece} ». Ses matériaux : ${mats.join(", ")}.`);
+      const key = `${m.piece}/${m.materiau}`;
+      // effacer : repart de zéro ; avec d'autres réglages dans le même appel, ils s'appliquent ensuite.
+      if (m.effacer) delete as.materiaux[key];
+      const r: Reglage = { ...(as.materiaux[key] ?? {}) };
+      const unit = (v: number, w: string) => { if (!Number.isFinite(v) || v < 0 || v > 1) throw new Error(`${w} : entre 0 et 1`); return v; };
+      if (m.couleur !== undefined) { if (m.couleur) { hexToLinear(m.couleur); r.couleur = m.couleur.toLowerCase(); } else delete r.couleur; }
+      if (m.emission !== undefined) { if (m.emission) { hexToLinear(m.emission); r.emission = m.emission.toLowerCase(); } else delete r.emission; }
+      if (m.metal !== undefined) r.metal = unit(m.metal, "metal");
+      if (m.rugosite !== undefined) r.rugosite = unit(m.rugosite, "rugosite");
+      if (m.taille !== undefined) { if (!(m.taille > 0)) throw new Error("taille : nombre de mètres > 0"); r.taille = m.taille; }
+      if (m.decalage !== undefined) {
+        const d = m.decalage;
+        if (!Array.isArray(d) || d.length !== 2 || d.some((x) => typeof x !== "number" || !Number.isFinite(x))) throw new Error("decalage : deux nombres [du, dv]");
+        // Une case de plus ou de moins ne change rien : ramené dans [0, 1).
+        const w = (x: number) => Math.round((((x % 1) + 1) % 1) * 10000) / 10000;
+        if (d[0] === 0 && d[1] === 0) delete r.decalage; else r.decalage = [w(d[0]!), w(d[1]!)];
+      }
+      if (m.angle !== undefined) {
+        if (!Number.isFinite(m.angle)) throw new Error("angle : nombre de degrés");
+        const a = Math.round((((m.angle % 360) + 540) % 360 - 180) * 10) / 10;
+        if (a === 0) delete r.angle; else r.angle = a;
+      }
+      if (m.projection !== undefined) {
+        if (m.projection && !a.projection) throw new Error("projection : pas de vues de référence mesurées (mesurer_references d'abord).");
+        if (m.projection) r.projection = true; else delete r.projection;
+      }
+      if (m.texture !== undefined) {
+        if (!m.texture) delete r.texture;
+        else {
+          const inAtelier = join(this.m.factory.data, "atelier", a.id, "textures") + "/";
+          const abs = texBase ? resolve(texBase, m.texture) : resolve(this.m.root, m.texture);
+          const root = texBase ?? this.m.root;
+          if (!abs.startsWith(root + "/")) throw new Error(`Texture hors du dossier : ${m.texture}`);
+          r.texture = abs.startsWith(inAtelier) ? relative(this.m.root, abs) : this.freezeTexture(a, abs);
+        }
+      }
+      if (Object.keys(r).length) as.materiaux[key] = r;
+      else delete as.materiaux[key];
+    };
+    if (x.materiauxComplets) { as.materiaux = {}; x.materiauxComplets.forEach(setMat); }
+    for (const m of x.materiaux ?? []) setMat(m);
+  }
+
+  /** Reconstruit le .glb fusionné de l'assemblage (nouvelle révision). */
+  private async rebuildAssemblage(a: Atelier) {
+    const as = this.assemblageOf(a);
+    as.rev++;
+    const dir = join(this.m.factory.data, "atelier", a.id, "assemblage");
+    mkdirSync(dir, { recursive: true });
+    const parts = as.placements.flatMap((p) => {
+      const v = this.pieceVersion(a, p.piece);
+      if (!v || !/\.glb$/i.test(v.fichier)) return [];
+      return [{ nom: p.id, piece: p.piece, glb: readFileSync(join(this.m.root, v.fichier)), position: p.position, rotation: p.rotation, echelle: p.echelle }];
+    });
+    if (!parts.length) { as.fichier = null; return; }
+    const proj = a.projection && existsSync(join(this.m.root, a.projection.texture)) ? a.projection : undefined;
+    as.boite = assemblyBox(parts);
+    const sortie: { colonnesModele?: Record<string, number[]> } = {};
+    const glb = assembleGlb(parts, (piece, mat) => as.materiaux[`${piece}/${mat}`], (t) => readFileSync(join(this.m.root, t)), proj, sortie);
+    if (sortie.colonnesModele) as.colonnes = sortie.colonnesModele; else delete as.colonnes;
+    const file = join(dir, `assemblage-r${as.rev}.glb`);
+    writeFileSync(file, glb);
+    for (const f of readdirSync(dir)) if (/^assemblage-r\d+\.glb$/.test(f) && f !== basename(file)) rmSync(join(dir, f), { force: true });
+    as.fichier = relative(this.m.root, file);
+  }
+
+  /** Rendu Godot de la révision courante (null si fait, sinon la raison). */
+  private async renderAssemblage(a: Atelier): Promise<string | null> {
+    const as = a.assemblage;
+    if (!as?.fichier) return "aucune pièce placée";
+    if (as.apercu && as.apercuRev === as.rev && existsSync(join(this.m.root, as.apercu))) return null;
+    const dir = join(this.m.factory.data, "atelier", a.id, "assemblage");
+    const out = join(dir, `apercu-r${as.rev}.png`);
+    const err = await renderGlb(this.m.root, join(this.m.root, as.fichier), out, join(this.m.factory.data, "godot-apercu"));
+    if (err) return err;
+    for (const f of readdirSync(dir)) if (/^apercu-r\d+\.png$/.test(f) && f !== basename(out)) rmSync(join(dir, f), { force: true });
+    as.apercu = relative(this.m.root, out);
+    as.apercuRev = as.rev;
+    return null;
+  }
+
+  /** L'assemblage en quelques lignes, pour l'agent. */
+  private describeAssemblage(a: Atelier): string {
+    const as = a.assemblage;
+    if (!as) return "(pas d'assemblage : une seule pièce)";
+    const r = (v: Vec3) => `[${v.map((c) => Math.round(c * 1000) / 1000).join(", ")}]`;
+    const pieces = [...new Set(a.versions.map(pieceOf))];
+    const lines = [
+      `Placements (repère Godot, mètres, degrés) :`,
+      ...(as.placements.length ? as.placements.map((p) => `- ${p.id} : pièce ${p.piece} (v${this.pieceVersion(a, p.piece)?.n ?? "?"}) position ${r(p.position)} rotation ${r(p.rotation)} échelle ${r(p.echelle)}`) : ["- aucun"]),
+    ];
+    const unplaced = pieces.filter((x) => !as.placements.some((p) => p.piece === x));
+    if (unplaced.length) lines.push(`Pièces non placées : ${unplaced.join(", ")}`);
+    const mats = Object.entries(as.materiaux);
+    if (mats.length) {
+      lines.push("Réglages de matière :");
+      for (const [k, v] of mats) lines.push(`- ${k} : ${Object.entries(v).map(([kk, vv]) => `${kk}=${vv}`).join(" ")}`);
+    }
+    for (const x of pieces) lines.push(`Matériaux de ${x} : ${this.pieceMaterials(a, x).join(", ") || "?"}`);
+    return lines.join("\n");
+  }
+
+  /**
+   * Images de la discussion copiées dans la copie de travail de l'agent (.cache/references/), pour qu'il les mesure et
+   * les pose en texture. Renvoie leurs chemins relatifs à son dossier.
+   */
+  private syncReferenceImages(a: Atelier): string[] {
+    if (!a.worktree || !existsSync(a.worktree)) return [];
+    const dir = join(a.worktree, ".cache", "references");
+    const out: string[] = [];
+    for (const img of a.images ?? []) {
+      const src = join(this.m.root, img);
+      if (!existsSync(src)) continue;
+      const dest = join(dir, basename(img));
+      if (!existsSync(dest)) { mkdirSync(dir, { recursive: true }); copyFileSync(src, dest); }
+      out.push(relative(a.worktree, dest));
+    }
+    return out;
+  }
+
+  /** Phrase pour l'agent : où sont les images de l'humain dans son dossier. */
+  private referencesNote(a: Atelier, imgs = this.syncReferenceImages(a)): string {
+    if (!imgs.length) return "";
+    return `\n\nImages de l'humain, copiées dans ton dossier (références à mesurer, textures à poser) :\n${imgs.map((x) => `- ${x}`).join("\n")}`;
+  }
+
+  private atelierOfConversation(cid: number): Atelier {
+    const a = [...this.ateliers.values()].find((y) => y.conversationId === cid);
+    if (!a) throw new Error("Cette conversation n'est pas un atelier.");
+    return a;
+  }
+
+  /** Outil mesurer_references : fige les vues de référence de l'atelier et en donne les mesures en mètres. */
+  async measureReferences(cid: number, x: ReferencesArgs, cwd: string): Promise<ToolOutput> {
+    const a = this.atelierOfConversation(cid);
+    if (!(x.longueur > 0 && x.longueur < 10_000)) throw new Error("longueur : la longueur réelle de l'objet en mètres (> 0).");
+    if (!x.references?.length) throw new Error("references : au moins une vue (le côté et le dessus de préférence).");
+    const dir = join(this.m.factory.data, "atelier", a.id, "references");
+    mkdirSync(dir, { recursive: true });
+    const refs: { vue: string; image: string }[] = [];
+    for (const r of x.references) {
+      const vue = r.vue === "cote" ? "cote_gauche" : r.vue;
+      if (!(VUES as readonly string[]).includes(vue)) throw new Error(`vue inconnue : ${r.vue} (${VUES.join(", ")})`);
+      if (refs.some((y) => y.vue === vue)) throw new Error(`vue ${vue} donnée deux fois`);
+      const abs = resolve(cwd, r.image);
+      if (!(abs.startsWith(cwd + "/") || abs.startsWith(this.m.root + "/")) || !existsSync(abs) || !statSync(abs).isFile()) throw new Error(`Image introuvable dans ton dossier : ${r.image}`);
+      if (!/\.(png|jpe?g|webp)$/i.test(abs)) throw new Error(`${r.image} : PNG, JPEG ou WebP attendu`);
+      const dest = join(dir, `${vue}${extname(abs).toLowerCase()}`);
+      copyFileSync(abs, dest);
+      refs.push({ vue, image: relative(this.m.root, dest) });
+    }
+    a.references = refs;
+    a.longueur = x.longueur;
+    await this.saveAtelier(a);
+    const mdir = join(dir, "mesures");
+    rmSync(mdir, { recursive: true, force: true });
+    const res = await compareGlb(this.m.root, null, refs.map((r) => ({ vue: r.vue, image: join(this.m.root, r.image) })), mdir, join(this.m.factory.data, "godot-apercu"), x.longueur);
+    if (typeof res === "string") throw new Error(res);
+    // Planche de projection (les vues recadrées) : peinture des matériaux en `projection`.
+    const atlas = join(mdir, "projection.jpg");
+    if (res.projection && existsSync(atlas)) {
+      const dest = join(dir, `projection-${createHash("sha1").update(readFileSync(atlas)).digest("hex").slice(0, 8)}.jpg`);
+      for (const f of readdirSync(dir)) if (/^projection-[0-9a-f]+\.jpg$/.test(f)) rmSync(join(dir, f), { force: true });
+      copyFileSync(atlas, dest);
+      a.projection = { texture: relative(this.m.root, dest), vues: res.projection, ...(res.colonnes ? { colonnes: res.colonnes } : {}) };
+    } else delete a.projection;
+    // Contours par plan (repère sculta), base de generer_piece.
+    const contours: Contours = {};
+    for (const v of res.vues) {
+      const m = v.mesures;
+      if (m?.plan_sculta && m.contours_sculta?.length && !contours[m.plan_sculta as keyof Contours]) contours[m.plan_sculta as keyof Contours] = m.contours_sculta;
+    }
+    const cfile = join(dir, "contours.json");
+    writeFileSync(cfile, JSON.stringify(contours));
+    a.contours = relative(this.m.root, cfile);
+    // Silhouettes en sculta dans le dossier de l'agent : la forme exacte des vues, à intersecter avec ses volumes.
+    const sil = silhouettesSculta(res);
+    const silRel = ".cache/references/silhouettes.sculta";
+    if (sil) { mkdirSync(join(cwd, ".cache/references"), { recursive: true }); writeFileSync(join(cwd, silRel), sil); }
+    await this.saveAtelier(a);
+    if (a.assemblage) { await this.rebuildAssemblage(a); await this.saveAtelier(a); }
+    this.event(null, "atelier", "info", `atelier ${a.id} : ${refs.length} vue(s) de référence mesurée(s)`);
+    const out: ToolOutput = [{ type: "text", text:
+      `${refs.length} vue(s) de référence enregistrée(s) pour ${a.id} (longueur ${x.longueur} m).\n\n${this.describeMesures(res)}` +
+      (sil ? `\n\nSilhouettes exactes (contours des vues, repère sculta, centrées) écrites dans ${silRel} : variables _haut, _cote, _face (prismes à intersecter) et un exemple de coque brute. Copie le bloc en tête de ton .sculta.` : "") +
+      (contours.xy && contours.yz ? `\n\nÉtendues pleines par station (repère sculta, pour choisir les zones de generer_piece) :\n${tableau(contours, 32)}` : "") +
+      (a.projection ? `\nPlanche de projection prête : assembler(materiaux=[{piece, materiau, projection: true}]) peint ce matériau avec les vues de référence (couleurs, panneaux, marquages).` : "") }];
+    if (res.image) out.push({ type: "text", text: "Détourage (référence | silhouette retenue) : si une silhouette inclut le sol, une ombre ou perd une partie de l'objet, dis-le à l'humain et méfie-toi de ses mesures." }, { type: "image", data: readFileSync(res.image).toString("base64"), mimeType: "image/png" });
+    return out;
+  }
+
+  /** Mesures des références, lisibles par l'agent : boîte et profils tranche par tranche. */
+  private describeMesures(res: Comparaison): string {
+    const f = (v: number | null | undefined) => (v === null || v === undefined ? "—" : `${v >= 0 ? "+" : ""}${v.toFixed(2)}`);
+    const lines: string[] = [
+      "Mesures en mètres, depuis le centre de chaque silhouette ; « horizontal » va de la gauche à la droite de l'image, « vertical » du bas vers le haut.",
+    ];
+    for (const v of res.vues) {
+      if (v.erreur) { lines.push(`\n${v.vue} : ${v.erreur}`); continue; }
+      const m = v.mesures;
+      if (!m) { lines.push(`\n${v.vue} : ${v.mesures_note ?? "pas de mesure"}`); continue; }
+      const [h, vv] = m.axes_image;
+      lines.push(`\n${v.vue} — horizontal = axe ${h}, vertical = axe ${vv} ; taille ${m.taille_m[0].toFixed(2)} × ${m.taille_m[1].toFixed(2)} m`);
+      lines.push(`  tranches verticales (position horizontale : haut / bas) : ${(m.colonnes ?? []).map((c) => `${f(c[0])}: ${f(c[1])}/${f(c[2])}`).join(" ; ")}`);
+      lines.push(`  tranches horizontales (position verticale : gauche / droite) : ${(m.rangees ?? []).map((c) => `${f(c[0])}: ${f(c[1])}/${f(c[2])}`).join(" ; ")}`);
+    }
+    return lines.join("\n");
+  }
+
+  /** Comparaison d'un .glb aux références de l'atelier, mise en forme pour l'agent (texte + planche). */
+  private async compareOutput(a: Atelier, glb: string, cible: string): Promise<ToolOutput> {
+    if (!a.references?.length) return [{ type: "text", text: "Pas de références : appelle d'abord mesurer_references avec les vues que l'humain a fournies." }];
+    const dir = join(this.m.factory.data, "atelier", a.id, "comparaison");
+    rmSync(dir, { recursive: true, force: true });
+    const res = await compareGlb(this.m.root, glb, a.references.map((r) => ({ vue: r.vue, image: join(this.m.root, r.image) })), dir, join(this.m.factory.data, "godot-apercu"), a.longueur);
+    if (typeof res === "string") return [{ type: "text", text: `Comparaison impossible : ${res}` }];
+    const ok = res.vues.filter((v) => typeof v.iou === "number");
+    const moyenne = ok.length ? ok.reduce((s, v) => s + v.iou!, 0) / ok.length : 0;
+    a.comparaison = { cible, vues: ok.map((v) => ({ vue: v.vue, iou: v.iou! })), moyenne, at: Date.now() };
+    await this.saveAtelier(a);
+    const r2 = (n: number) => n.toFixed(2);
+    const lines = [`Comparaison de ${cible} aux références — recouvrement moyen ${r2(moyenne)} (objectif ≥ 0.85 par vue ; < 0.7 : forme à revoir).`];
+    for (const v of res.vues) {
+      if (v.erreur || typeof v.iou !== "number") { lines.push(`- ${v.vue} : ${v.erreur ?? "pas de résultat"}`); continue; }
+      lines.push(`- ${v.vue} : IoU ${r2(v.iou)}${v.miroir ? " (meilleur en miroir : la référence est vue de l'autre côté ou l'avant est inversé)" : ""} ; ` +
+        `taille modèle ${v.modele_m?.map(r2).join(" × ")} m, référence à la même échelle ${v.reference_m?.map(r2).join(" × ")} m ` +
+        `(rapport largeur/hauteur ${r2(v.aspect_modele ?? 0)} contre ${r2(v.aspect_reference ?? 0)})`);
+      // Les plus gros écarts de profil, positions dans le repère du modèle.
+      const top = [...(v.ecarts ?? [])].sort((p, q) => Math.abs(q.reference - q.modele) - Math.abs(p.reference - p.modele)).slice(0, 6);
+      for (const e of top) lines.push(`    à ${e.le_long_de}=${e.a >= 0 ? "+" : ""}${r2(e.a)} : étendue en ${e.mesure} ${r2(e.modele)} m au lieu de ${r2(e.reference)} m (${e.modele > e.reference ? "trop" : "pas assez"})`);
+    }
+    lines.push("Les tailles de référence sont ramenées à l'échelle de ton modèle (même plus grande dimension) : corrige d'abord les proportions, puis les profils. Rouge : manque au modèle ; cyan : en trop.");
+    const out: ToolOutput = [{ type: "text", text: lines.join("\n") }];
+    if (res.image) out.push({ type: "image", data: readFileSync(res.image).toString("base64"), mimeType: "image/png" });
+    return out;
+  }
+
+  /** Outil generer_piece : pièce lisse tirée des contours, construite, montrée et proposée comme version. */
+  async generatePiece(cid: number, x: GenererArgs, cwd: string): Promise<ToolOutput> {
+    const a = this.atelierOfConversation(cid);
+    if (!a.contours || !existsSync(join(this.m.root, a.contours))) throw new Error("Pas de contours : appelle d'abord mesurer_references.");
+    const c = JSON.parse(readFileSync(join(this.m.root, a.contours), "utf8")) as Contours;
+    const piece = slugPiece(x.piece);
+    if (!piece) throw new Error("piece : lettres, chiffres, _ ou - (ex. coque, propulseur).");
+    const pair = (v: number[] | undefined, w: string): [number, number] => {
+      if (!Array.isArray(v) || v.length !== 2 || v.some((n) => !Number.isFinite(n))) throw new Error(`zone.${w} : [min, max] en mètres`);
+      return v[0]! <= v[1]! ? [v[0]!, v[1]!] : [v[1]!, v[0]!];
+    };
+    const zone = { x: pair(x.zone?.x, "x"), y: pair(x.zone?.y, "y"), z: pair(x.zone?.z, "z") };
+    const hex = x.couleur && /^#[0-9a-f]{6}$/i.test(x.couleur) ? x.couleur : "#c8c4bc";
+    const couleur = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255) as [number, number, number];
+    const materiau = (x.materiau ?? piece).replace(/[^\w-]+/g, "_");
+    let src: string;
+    if (x.type === "loft") src = loftSculta(c, { nom: piece, materiau, couleur, zone, exposant: x.exposant, symetrique: x.symetrique, lissage: x.lissage, section: x.section });
+    else if (x.type === "revolution") src = revolutionSculta(c, { nom: piece, materiau, couleur, zone, rayon: x.rayon, centre_z: x.centre_z, lissage: x.lissage });
+    else if (x.type === "plaque") src = plaqueSculta(c, { nom: piece, materiau, couleur, zone, vue: x.vue, epaisseur: x.epaisseur ?? 0.2, centre: x.centre });
+    else if (x.type === "bulle" && x.sur) {
+      const sur = slugPiece(x.sur);
+      const v = this.pieceVersion(a, sur);
+      if (!v?.source) throw new Error(`sur : pas de pièce « ${x.sur} » avec un .sculta (pièces : ${[...new Set(a.versions.map(pieceOf))].join(", ")})`);
+      const expr = exprPiece(readFileSync(join(this.m.root, v.source), "utf8"), sur);
+      if (!expr) throw new Error(`sur : le .sculta de « ${sur} » n'a pas de ligne « ${sur} = … » (seules les pièces générées par ebaucher/generer_piece servent de support)`);
+      src = bulleSurSculta(expr, { nom: piece, materiau, couleur, zone });
+    } else if (x.type === "bulle") src = bulleSculta({ nom: piece, materiau, couleur, zone, sommet: x.sommet });
+    else throw new Error("type : loft, revolution, plaque ou bulle");
+    const b = await this.buildPiece(cid, a, piece, x.type, zone, src, cwd);
+    const out: ToolOutput = [{ type: "text", text:
+      `Pièce « ${piece} » : ${b.rel} → ${b.glbRel}.\n${b.log}\n${b.msg.replace("Attends son retour.", "")}\n` +
+      `Place-la à [0,0,0] dans assembler (repère commun des références) ; une pièce d'un seul côté : une seconde fois en échelle [-1,1,1]. ` +
+      `Matériau « ${materiau} » : projection: true pour la peindre avec les images.` }];
+    if (b.png) out.push({ type: "image", data: readFileSync(b.png).toString("base64"), mimeType: "image/png" });
+    return out;
+  }
+
+  /** Écrit le .sculta d'une pièce générée, la construit (sculta + gltfpack) et la propose comme version. */
+  private async buildPiece(cid: number, a: Atelier, piece: string, kind: string, zone: { x: number[]; y: number[]; z: number[] }, src: string, cwd: string) {
+    const slug = slugPiece(a.titre.normalize("NFD").replace(/[\u0300-\u036f]/g, "")) || a.id.toLowerCase();
+    const rel = `game/assets/sculta/${slug}/${piece}.sculta`;
+    const r2 = (v: number[]) => v.map((n) => Math.round(n * 100) / 100).join("..");
+    const head = `# Pièce « ${piece} » générée (${kind}) depuis les vues de référence.\n# zone x ${r2(zone.x)} y ${r2(zone.y)} z ${r2(zone.z)} — tu peux ajouter des détails en dessous.\n`;
+    mkdirSync(join(cwd, dirname(rel)), { recursive: true });
+    writeFileSync(join(cwd, rel), head + src);
+    const name = `${slug}_${piece}`;
+    const glbRel = `game/assets/models/${name}.glb`, rawRel = `.cache/assets/${name}.raw.glb`, pngRel = `.cache/assets/${name}.png`;
+    mkdirSync(join(cwd, ".cache/assets"), { recursive: true });
+    mkdirSync(join(cwd, "game/assets/models"), { recursive: true });
+    const sculta = process.env.USINE_SCULTA ?? join(USINE_ROOT, "factory/node_modules/.bin/sculta");
+    const gltfpack = [join(this.m.root, ".bin/gltfpack"), join(USINE_ROOT, ".bin/gltfpack")].find((p) => existsSync(p)) ?? "gltfpack";
+    const q = (v: string) => `'${v.replace(/'/g, "'\\''")}'`;
+    const r = await run(`${q(sculta)} eval --scene --out ${q(rawRel)} --render ${q(pngRel)} --view quad --size 768 ${q(rel)} && ${q(gltfpack)} -i ${q(rawRel)} -o ${q(glbRel)} -noq -kn >/dev/null`, { cwd, timeoutMs: 180_000 });
+    if (r.code !== 0) throw new Error(`Construction de « ${piece} » impossible (zone mal posée ?) :\n${tail(r.out, 15)}`);
+    const msg = await this.proposeVersion(cid, { fichier: glbRel, piece, source: rel, apercu: pngRel, note: `${kind} généré depuis les références (zone x ${r2(zone.x)}, y ${r2(zone.y)}, z ${r2(zone.z)})`, pieces_separees: true, continuer: true }, cwd);
+    return { rel, glbRel, msg, log: tail(r.out, 6), png: existsSync(join(cwd, pngRel)) ? join(cwd, pngRel) : null };
+  }
+
+  /** Outil ebaucher : toutes les pièces lisses tirées des silhouettes, construites, assemblées, peintes et comparées. */
+  async ebaucher(cid: number, x: EbaucherArgs, cwd: string): Promise<ToolOutput> {
+    const a = this.atelierOfConversation(cid);
+    if (!a.contours || !existsSync(join(this.m.root, a.contours))) throw new Error("Pas de contours : appelle d'abord mesurer_references (dessus, côté et face).");
+    const c = JSON.parse(readFileSync(join(this.m.root, a.contours), "utf8")) as Contours;
+    const e = ebauche(c);
+    const faites: string[] = [], erreurs: string[] = [];
+    for (const p of e.pieces) {
+      try { await this.buildPiece(cid, a, p.piece, p.type, p.zone, p.source, cwd); faites.push(p.piece); }
+      catch (err) { erreurs.push(err instanceof Error ? err.message : String(err)); }
+    }
+    if (!faites.length) throw new Error(`Aucune pièce construite :\n${erreurs.join("\n")}`);
+    const gen = new Set(faites);
+    const gardees = x.remplacer ? [] : (a.assemblage?.placements ?? []).filter((p) => !gen.has(p.piece))
+      .map((p) => ({ piece: p.piece, position: [...p.position], rotation: [...p.rotation], echelle: [...p.echelle] }));
+    const placements: PlacementArgs[] = [...gardees];
+    for (const p of e.pieces) {
+      if (!gen.has(p.piece)) continue;
+      placements.push({ piece: p.piece, position: [0, 0, 0], rotation: [0, 0, 0], echelle: [1, 1, 1] });
+      if (p.miroir) placements.push({ piece: p.piece, position: [0, 0, 0], rotation: [0, 0, 0], echelle: [-1, 1, 1] });
+    }
+    const materiaux: MateriauArgs[] = e.pieces.filter((p) => gen.has(p.piece)).map((p) => ({ piece: p.piece, materiau: p.materiau, ...(a.projection ? { projection: true } : { couleur: "#" + p.couleur.map((v) => Math.round(v * 255).toString(16).padStart(2, "0")).join("") }) }));
+    const versions = e.pieces.filter((p) => gen.has(p.piece)).map((p) => ({ piece: p.piece, version: [...a.versions].reverse().find((v) => pieceOf(v) === p.piece)!.n }));
+    const asm = await this.assembleAtelier(cid, { placements, materiaux, versions }, cwd);
+    const lignes = [
+      `Ébauche : ${faites.length} pièce(s) générée(s) depuis les silhouettes, assemblées (miroir pour les pièces d'un côté)${a.projection ? " et peintes avec les images" : ""}.`,
+      ...e.rapport.map((l) => `- ${l}`),
+      ...(erreurs.length ? ["Échecs :", ...erreurs.map((l) => `- ${l}`)] : []),
+      `Sources : game/assets/sculta/<asset>/<pièce>.sculta. À faire ensuite : ce que le code ne devine pas — verrière (generer_piece type « bulle » posée sur la coque), train d'atterrissage, détails ; ` +
+      `refais une pièce mal découpée avec generer_piece (même nom : nouvelle version) ; une pièce fausse se retire de l'assemblage.`,
+    ];
+    return [{ type: "text", text: lignes.join("\n") }, ...asm];
+  }
+
+  /** Outil comparer_reference : un .glb de l'agent, sinon l'assemblage, sinon la dernière version proposée. */
+  async compareReference(cid: number, x: CompareArgs, cwd: string): Promise<ToolOutput> {
+    const a = this.atelierOfConversation(cid);
+    let glb: string, cible: string;
+    if (x.fichier) {
+      glb = resolve(cwd, x.fichier);
+      if (!glb.startsWith(cwd + "/") || !existsSync(glb) || !/\.glb$/i.test(glb)) throw new Error(`.glb introuvable dans ton dossier : ${x.fichier}`);
+      cible = x.fichier;
+    } else if (a.assemblage?.fichier) {
+      glb = join(this.m.root, a.assemblage.fichier);
+      cible = `l'assemblage r${a.assemblage.rev}`;
+    } else {
+      const v = [...a.versions].reverse().find((y) => /\.glb$/i.test(y.fichier));
+      if (!v) throw new Error("Rien à comparer : donne fichier (un .glb) ou propose une version.");
+      glb = join(this.m.root, v.fichier);
+      cible = `la version ${v.n}`;
+    }
+    return this.compareOutput(a, glb, cible);
+  }
+
+  /** Outil assembler de l'agent : applique, reconstruit, rend sous Godot et lui montre le résultat. */
+  async assembleAtelier(cid: number, x: AssembleArgs, cwd: string): Promise<ToolOutput> {
+    const a = [...this.ateliers.values()].find((y) => y.conversationId === cid);
+    if (!a) throw new Error("Cette conversation n'est pas un atelier.");
+    if (!a.versions.length) throw new Error("Aucune pièce : propose d'abord une version (proposer_version, paramètre piece).");
+    const changed = !!(x.placements || x.materiaux?.length || x.versions?.length);
+    if (changed) {
+      this.applyAssemblage(a, x, cwd);
+      a.assemblage!.parHumain = false;
+      await this.rebuildAssemblage(a);
+      await this.saveAtelier(a);
+      this.event(null, "atelier", "info", `atelier ${a.id} : assemblage r${a.assemblage!.rev} (agent)`);
+    } else if (!a.assemblage) {
+      this.assemblageOf(a).placements = [...new Set(a.versions.map(pieceOf))].map((piece) => ({ id: `${piece}-1`, piece, position: [0, 0, 0], rotation: [0, 0, 0], echelle: [1, 1, 1] }));
+      await this.rebuildAssemblage(a);
+      await this.saveAtelier(a);
+    }
+    const err = await this.renderAssemblage(a);
+    await this.saveAtelier(a);
+    const out: ToolOutput = [{ type: "text", text: `Assemblage r${a.assemblage!.rev} (montré à l'humain dans l'interface).\n${this.describeAssemblage(a)}` }];
+    if (err) out.push({ type: "text", text: `Pas de rendu : ${err}` });
+    else out.push({ type: "text", text: "Rendu Godot (face, côté droit, dessus, 3/4 avant) : vérifie que chaque pièce est à sa place, touche ce qu'elle doit toucher et ne traverse rien." }, { type: "image", data: readFileSync(join(this.m.root, a.assemblage!.apercu!)).toString("base64"), mimeType: "image/png" });
+    // Le code compare chaque assemblage aux références dès qu'il y en a (seulement si la forme a pu changer).
+    if (a.references?.length && a.assemblage!.fichier && (x.placements || x.versions?.length || !a.comparaison)) out.push(...(await this.compareOutput(a, join(this.m.root, a.assemblage!.fichier), `l'assemblage r${a.assemblage!.rev}`)));
+    return out;
+  }
+
+  /** L'humain modifie l'assemblage dans l'interface (état complet : placements, versions, matériaux). */
+  async setAssemblage(id: string, b: { placements: PlacementArgs[]; versions: Record<string, number>; materiaux: Record<string, Omit<MateriauArgs, "piece" | "materiau">> }) {
+    const a = this.getAtelier(id);
+    if (a.statut !== "en_cours") throw new Error(`Atelier ${id} : ${a.statut}`);
+    if (!a.versions.length) throw new Error("Aucune pièce à assembler.");
+    const as = this.assemblageOf(a);
+    as.versions = {};
+    this.applyAssemblage(a, {
+      placements: b.placements,
+      versions: Object.entries(b.versions ?? {}).map(([piece, version]) => ({ piece, version })),
+      materiauxComplets: Object.entries(b.materiaux ?? {}).map(([k, r]) => {
+        const i = k.indexOf("/");
+        if (i <= 0) throw new Error(`clé de matériau invalide : ${k} (attendu piece/materiau)`);
+        return { ...r, piece: k.slice(0, i), materiau: k.slice(i + 1) };
+      }),
+    }, null);
+    as.parHumain = true;
+    await this.rebuildAssemblage(a);
+    await this.saveAtelier(a);
+    return a;
+  }
+
+  /** Rendu Godot à la demande de l'humain. */
+  async apercuAtelier(id: string) {
+    const a = this.getAtelier(id);
+    const err = await this.renderAssemblage(a);
+    if (err) throw new Error(err);
+    await this.saveAtelier(a);
+    return a;
+  }
+
+  /**
+   * L'humain valide une version (ou l'assemblage) : commitée dans assets_utilisateur/atelier/, puis un ticket l'intègre.
+   * `n` null : l'assemblage s'il y en a un, sinon la dernière version.
+   */
   async validerAtelier(id: string, n: number | null, note: string | null) {
     const a = this.getAtelier(id);
     if (a.statut !== "en_cours") throw new Error(`Atelier ${id} : ${a.statut}`);
+    const slug = a.titre.toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40) || "asset";
+    const destDir = join(this.m.root, "assets_utilisateur", "atelier", `${a.id}-${slug}`);
+    const assemble = n === null && !!a.assemblage?.placements.length;
+    if (assemble) return this.validerAssemblage(a, slug, destDir, note);
     const v = n ? a.versions.find((x) => x.n === n) : a.versions.at(-1);
     if (!v) throw new Error("Aucune version à valider.");
-    const slug = a.titre.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40) || "asset";
-    const destDir = join(this.m.root, "assets_utilisateur", "atelier", `${a.id}-${slug}`);
     mkdirSync(destDir, { recursive: true });
     const copies: string[] = [];
     for (const f of [v.fichier, v.source, v.apercu]) {
@@ -1949,10 +2623,63 @@ export class Factory extends EventEmitter {
     await this.mainLock.lock(() => this.git.commitPaths(copies, `atelier ${a.id} : ${a.titre} (version ${v.n} validée)`));
     const fichier = copies[0];
     const source = v.source ? copies[1] : null;
+    const label = a.assemblage ? `la version ${v.n} (pièce « ${pieceOf(v)} »)` : `la version ${v.n}`;
+    return this.closeAtelier(a, v.n, note, copies, {
+      contexte: `L'humain a validé dans l'atelier ${a.id} ${label} de « ${a.titre} » (${a.kind}) : ${fichier}${source ? ` (source : ${source})` : ""}.`,
+      fichier: fichier!, source,
+    });
+  }
+
+  /** Validation de l'assemblage : pièces retenues, textures, .glb fusionné, description et rendu Godot. */
+  private async validerAssemblage(a: Atelier, slug: string, destDir: string, note: string | null) {
+    const as = a.assemblage!;
+    await this.rebuildAssemblage(a);
+    const renderErr = await this.renderAssemblage(a);
+    mkdirSync(join(destDir, "pieces"), { recursive: true });
+    mkdirSync(join(destDir, "textures"), { recursive: true });
+    const copies: string[] = [];
+    const copy = (from: string, to: string) => { copyFileSync(join(this.m.root, from), join(destDir, to)); copies.push(relative(this.m.root, join(destDir, to))); return to; };
+    const glb = copy(as.fichier!, `${slug}.glb`);
+    if (!renderErr && as.apercu) copy(as.apercu, `${slug}.png`);
+    const pieces: Record<string, { version: number; fichier: string; source: string | null }> = {};
+    for (const piece of new Set(as.placements.map((p) => p.piece))) {
+      const v = this.pieceVersion(a, piece)!;
+      pieces[piece] = {
+        version: v.n,
+        fichier: copy(v.fichier, `pieces/${piece}${extname(v.fichier)}`),
+        source: v.source ? copy(v.source, `pieces/${piece}${extname(v.source)}`) : null,
+      };
+    }
+    const materiaux: Record<string, Reglage> = {};
+    for (const [k, r] of Object.entries(as.materiaux)) {
+      if (!as.placements.some((p) => k.startsWith(`${p.piece}/`))) continue;
+      materiaux[k] = r.texture ? { ...r, texture: copy(r.texture, `textures/${basename(r.texture)}`) } : { ...r };
+    }
+    const desc = {
+      titre: a.titre, atelier: a.id, fichier: glb,
+      repere: "Godot : Y en haut, avant en −Z, mètres ; rotations en degrés, ordre XYZ",
+      pieces, placements: as.placements, materiaux,
+    };
+    writeFileSync(join(destDir, "assemblage.json"), JSON.stringify(desc, null, 2) + "\n");
+    copies.push(relative(this.m.root, join(destDir, "assemblage.json")));
+    await this.mainLock.lock(() => this.git.commitPaths(copies, `atelier ${a.id} : ${a.titre} (assemblage r${as.rev} validé)`));
+    const rel = (f: string) => relative(this.m.root, join(destDir, f));
+    return this.closeAtelier(a, null, note, copies, {
+      contexte:
+        `L'humain a validé dans l'atelier ${a.id} l'ASSEMBLAGE de « ${a.titre} » : ${rel(glb)} (toutes les pièces fusionnées, ` +
+        `matières et textures incluses). Pièces séparées dans ${rel("pieces/")} (${Object.keys(pieces).join(", ")}), placements et ` +
+        `réglages dans ${rel("assemblage.json")} — à utiliser seulement si une pièce doit bouger dans le jeu (train rétractable, tourelle…).`,
+      fichier: rel(glb), source: null,
+    });
+  }
+
+  /** Ferme l'atelier validé : ticket d'intégration, fin de la copie de travail. */
+  private async closeAtelier(a: Atelier, n: number | null, note: string | null, copies: string[], x: { contexte: string; fichier: string; source: string | null }) {
+    const { fichier, source } = x;
     const t = this.tickets.create(
       {
         title: `${a.cible ? "Remplacer" : "Intégrer"} l'asset « ${a.titre} » (atelier ${a.id})`,
-        type: this.m.tickets.types.some((x) => x.id === "asset") ? "asset" : "integration",
+        type: this.m.tickets.types.some((y) => y.id === "asset") ? "asset" : "integration",
         status: "brouillon",
         priority: 2,
         milestone: null,
@@ -1960,8 +2687,7 @@ export class Factory extends EventEmitter {
         files: a.cible ? [a.cible, ...(this.sourceOf(a.cible) ? [this.sourceOf(a.cible)!] : [])] : [],
         body: renderBody({
           contexte:
-            `L'humain a validé dans l'atelier ${a.id} la version ${v.n} de « ${a.titre} » (${a.kind}) : ${fichier}${source ? ` (source : ${source})` : ""}.\n` +
-            `Demande d'origine : ${a.description}` + (a.usage ? `\nUsage dans le jeu : ${a.usage}` : "") + (note ? `\nNote de l'humain à la validation : ${note}` : ""),
+            x.contexte + `\nDemande d'origine : ${a.description}` + (a.usage ? `\nUsage dans le jeu : ${a.usage}` : "") + (note ? `\nNote de l'humain à la validation : ${note}` : ""),
           contrats: a.cible ? `Le fichier ${a.cible} garde son chemin et son nom : tout ce qui l'utilise continue de marcher.` : "À préciser par le pilote : chemin final dans game/assets/ et code ou scène qui l'utilise.",
           comportement: a.cible
             ? [
@@ -1985,7 +2711,7 @@ export class Factory extends EventEmitter {
     a.ticketId = t.id;
     await this.saveAtelier(a);
     await this.git.removeWorktree(a.id, true).catch(() => {});
-    this.event(t.id, "atelier", "ok", `atelier ${a.id} validé (version ${v.n}) : ticket ${t.id}`);
+    this.event(t.id, "atelier", "ok", `atelier ${a.id} validé (${n ? `version ${n}` : "assemblage"}) : ticket ${t.id}`);
     return a;
   }
 

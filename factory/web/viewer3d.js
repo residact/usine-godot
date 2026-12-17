@@ -1,5 +1,6 @@
 // Visionneuse d'assets : modèles 3D (.glb, three.js copié en local dans vendor/three), images (zoom, damier), sons,
 // fichiers texte (shaders, matériaux, sources). Chaque visionneuse se libère proprement (destroy) au démontage.
+import { depthMaps, projectVertices } from "./projection.js";
 import { h, fill, clear, modal, toast } from "./ui.js";
 import { icon } from "./icons.js";
 
@@ -11,7 +12,8 @@ function loadThree() {
     import("three/addons/loaders/GLTFLoader.js"),
     import("three/addons/controls/OrbitControls.js"),
     import("three/addons/environments/RoomEnvironment.js"),
-  ]).then(([THREE, g, o, r]) => ({ THREE, GLTFLoader: g.GLTFLoader, OrbitControls: o.OrbitControls, RoomEnvironment: r.RoomEnvironment }))
+    import("three/addons/controls/TransformControls.js"),
+  ]).then(([THREE, g, o, r, t]) => ({ THREE, GLTFLoader: g.GLTFLoader, OrbitControls: o.OrbitControls, RoomEnvironment: r.RoomEnvironment, TransformControls: t.TransformControls }))
     .catch((e) => { threeP = null; throw e; });
   return threeP;
 }
@@ -81,7 +83,7 @@ function frame(lib, camera, object, margin = 1.08) {
  * fil de fer, informations (triangles, sommets, matériaux, dimensions), capture PNG.
  * `onInfo(info)` est appelé après chaque chargement ; `label` s'affiche en haut à gauche (ex. « A · v2 »).
  */
-export function viewer3d({ label = "", onInfo } = {}) {
+export function viewer3d({ label = "", onInfo, onPick, onTransform } = {}) {
   const host = h("div.v3d-canvas");
   const status = h("div.v3d-status", "Chargement de la visionneuse…");
   const infoBox = h("div.v3d-info");
@@ -249,6 +251,7 @@ export function viewer3d({ label = "", onInfo } = {}) {
       if (dead) return null;
       const gltf = await new Promise((res, rej) => new L.GLTFLoader().load(url, res, undefined, rej));
       if (dead || seq !== loadSeq) { disposeObject(gltf.scene); return null; }
+      clearAssembly();
       if (model) { scene.remove(model); disposeObject(model); }
       savedMaps.clear();
       model = gltf.scene;
@@ -293,6 +296,7 @@ export function viewer3d({ label = "", onInfo } = {}) {
       const mesh = new THREE.Mesh(sphere ? new THREE.SphereGeometry(1, 96, 64) : new THREE.PlaneGeometry(3, 3),
         new THREE.MeshStandardMaterial({ map: tex, roughness: 0.85, metalness: 0 }));
       if (!sphere) mesh.rotation.x = -Math.PI / 2;
+      clearAssembly();
       if (model) { scene.remove(model); disposeObject(model); }
       savedMaps.clear();
       model = new THREE.Group();
@@ -312,6 +316,446 @@ export function viewer3d({ label = "", onInfo } = {}) {
     }
   }
 
+  /* ---------- Assemblage : pièces placées, sélection, gizmo, matières en direct ---------- */
+
+  const gltfCache = new Map();   // url → Promise<gltf>
+  const texCache = new Map();    // url → Promise<Texture>
+  let asm = null;                // { sig, wrappers: Map<id, Object3D>, mats: Map<piece, Map<nom, {mat, orig}>>, sel, box, gizmo }
+
+  const loadGltf = (url) => {
+    let p = gltfCache.get(url);
+    if (!p) { p = new Promise((res, rej) => new L.GLTFLoader().load(url, res, undefined, rej)); gltfCache.set(url, p); p.catch(() => gltfCache.delete(url)); }
+    return p;
+  };
+  const loadTex = (url) => {
+    let p = texCache.get(url);
+    if (!p) {
+      p = new L.THREE.TextureLoader().loadAsync(url).then((t) => {
+        t.colorSpace = L.THREE.SRGBColorSpace;
+        t.flipY = false; // convention glTF, comme le .glb fusionné par l'usine
+        t.wrapS = t.wrapT = L.THREE.RepeatWrapping;
+        t.anisotropy = renderer.capabilities.getMaxAnisotropy();
+        return t;
+      });
+      texCache.set(url, p);
+      p.catch(() => texCache.delete(url));
+    }
+    return p;
+  };
+  const hex = (c) => "#" + c.getHexString();
+
+  /**
+   * Affiche un assemblage : `parts` = [{ id, piece, url, position, rotation (degrés), echelle }], `materiaux` =
+   * { "piece/materiau": réglages }, `texUrl(chemin)` → URL d'une texture. Ne recharge que si la liste des pièces change.
+   */
+  async function loadAssembly(parts, materiaux, texUrl, projection = null) {
+    const sig = JSON.stringify(parts.map((p) => [p.id, p.url]));
+    if (asm && asm.sig === sig && model) {
+      for (const p of parts) placeWrapper(asm.wrappers.get(p.id), p);
+      await applyMaterials(materiaux, texUrl, projection);
+      if (asm.sel && !asm.wrappers.has(asm.sel)) select(null);
+      asm.box?.update();
+      requestRender();
+      return info;
+    }
+    const seq = ++loadSeq;
+    status.hidden = false;
+    status.className = "v3d-status";
+    status.textContent = "Chargement de l'assemblage…";
+    try {
+      await init();
+      if (dead) return null;
+      const gltfs = await Promise.all(parts.map((p) => loadGltf(p.url)));
+      if (dead || seq !== loadSeq) return null;
+      const { THREE } = L;
+      const keepSel = asm?.sel, refit = !asm;
+      clearAssembly();
+      if (model) { scene.remove(model); disposeObject(model); }
+      savedMaps.clear();
+      model = new THREE.Group();
+      asm = { sig, wrappers: new Map(), mats: new Map(), sel: null, box: null, gizmo: null };
+      parts.forEach((p, i) => {
+        const w = new THREE.Group();
+        w.name = p.id;
+        w.userData.placement = p.id;
+        w.userData.piece = p.piece;
+        const inner = gltfs[i].scene.clone(true);
+        // Un exemplaire de chaque matériau par pièce, partagé par tous ses placements (réglages communs).
+        let mats = asm.mats.get(p.piece);
+        if (!mats) asm.mats.set(p.piece, (mats = new Map()));
+        inner.traverse((o) => {
+          if (!o.isMesh) return;
+          o.material = (Array.isArray(o.material) ? o.material : [o.material]).map((m) => {
+            const name = m.name || "materiau";
+            if (!mats.has(name)) {
+              const c = m.clone();
+              mats.set(name, { mat: c, orig: { color: c.color.clone(), metalness: c.metalness, roughness: c.roughness, emissive: c.emissive.clone(), map: c.map } });
+            }
+            return mats.get(name).mat;
+          });
+          if (o.material.length === 1) o.material = o.material[0];
+        });
+        w.add(inner);
+        placeWrapper(w, p);
+        asm.wrappers.set(p.id, w);
+        model.add(w);
+      });
+      scene.add(model);
+      await applyMaterials(materiaux, texUrl, projection);
+      if (wire) setWire(true);
+      info = computeInfo(model);
+      renderInfo(info);
+      placeGrid();
+      if (refit) fit(); else requestRender();
+      if (keepSel && asm.wrappers.has(keepSel)) select(keepSel);
+      status.hidden = true;
+      onInfo?.(info);
+      return info;
+    } catch (e) {
+      if (dead || seq !== loadSeq) return null;
+      status.className = "v3d-status err";
+      status.textContent = `Assemblage illisible : ${e?.message || e}`;
+      return null;
+    }
+  }
+
+  function placeWrapper(w, p) {
+    if (!w) return;
+    const d = Math.PI / 180;
+    w.position.set(...p.position);
+    w.rotation.set(p.rotation[0] * d, p.rotation[1] * d, p.rotation[2] * d, "XYZ");
+    w.scale.set(...p.echelle);
+  }
+
+  async function applyMaterials(materiaux, texUrl, projection = asm?.last?.projection ?? null) {
+    if (!asm) return;
+    asm.last = { materiaux, texUrl, projection };
+    const jobs = [];
+    const projected = new Set();
+    for (const [piece, mats] of asm.mats) for (const [name, { mat, orig }] of mats) {
+      const r0 = materiaux?.[`${piece}/${name}`] ?? {};
+      const r = r0.projection && !projection ? { ...r0, projection: false } : r0;
+      mat.color.copy(orig.color);
+      if (r.couleur) mat.color.set(r.couleur);
+      else if (r.texture || r.projection) mat.color.set(0xffffff);
+      mat.metalness = r.metal ?? orig.metalness;
+      mat.roughness = r.rugosite ?? orig.roughness;
+      mat.emissive.copy(orig.emissive);
+      if (r.emission) mat.emissive.set(r.emission);
+      if (r.projection) {
+        // Vues de référence projetées : même calcul que l'usine (src/gltf.ts, projectUv), image non répétée.
+        projected.add(mat);
+        const url = texUrl(projection.texture);
+        if (!(mat.userData.texUrl === url && mat.userData.projection && mat.map)) {
+          jobs.push(loadTex(url).then((base) => {
+            const t = base.clone();
+            t.wrapS = t.wrapT = L.THREE.ClampToEdgeWrapping;
+            t.repeat.set(1, 1); t.offset.set(0, 0); t.rotation = 0;
+            t.needsUpdate = true;
+            if (mat.map && mat.map !== orig.map) mat.map.dispose();
+            mat.map = t;
+            mat.userData.texUrl = url;
+            mat.userData.projection = true;
+            mat.needsUpdate = true;
+            requestRender();
+          }));
+        }
+      } else if (r.texture) {
+        mat.userData.projection = false;
+        const url = texUrl(r.texture);
+        const place = (t) => {
+          // Taille, angle et glissement : même formule que l'usine (src/gltf.ts, transformUv), centre 0.
+          const k = 1 / (r.taille > 0 ? r.taille : 1);
+          t.center.set(0, 0);
+          t.repeat.set(k, k);
+          t.rotation = ((r.angle ?? 0) * Math.PI) / 180;
+          t.offset.set(r.decalage?.[0] ?? 0, r.decalage?.[1] ?? 0);
+        };
+        if (mat.userData.texUrl === url && mat.map) { place(mat.map); continue; }
+        jobs.push(loadTex(url).then((base) => {
+          // Un exemplaire par matériau (même image) : chacun garde son propre placement.
+          if (mat.userData.texUrl === url && mat.map) { place(mat.map); return; }
+          const t = base.clone();
+          t.needsUpdate = true;
+          place(t);
+          if (mat.map && mat.map !== orig.map) mat.map.dispose();
+          mat.map = t;
+          mat.userData.texUrl = url;
+          mat.needsUpdate = true;
+          ensureUv(mat);
+          requestRender();
+        }));
+      } else if (mat.map !== orig.map) { mat.map.dispose(); mat.map = orig.map; mat.userData.texUrl = null; mat.userData.projection = false; mat.needsUpdate = true; }
+    }
+    projectUvs(projected, projection);
+    if (asm.glow) glow(asm.glow);
+    savedMaps.clear();
+    requestRender();
+    await Promise.all(jobs).catch(() => {});
+  }
+
+  /**
+   * UV de projection des vues de référence sur les maillages des matériaux `mats` (géométrie propre à chaque
+   * placement : les UV dépendent de sa position) ; les autres maillages retrouvent leurs UV d'origine.
+   */
+  function projectUvs(mats, projection) {
+    if (!model) return;
+    const { THREE } = L;
+    model.updateMatrixWorld(true);
+    const inv = new THREE.Matrix4().copy(model.matrixWorld).invert();
+    // Boîte de l'assemblage complet donnée par l'usine (vue d'une seule pièce : mêmes UV que dans l'ensemble).
+    const box = new THREE.Box3();
+    if (projection?.box) box.set(new THREE.Vector3(...projection.box.min), new THREE.Vector3(...projection.box.max));
+    else model.traverse((o) => { if (o.isMesh) { o.geometry.computeBoundingBox(); box.union(o.geometry.boundingBox.clone().applyMatrix4(new THREE.Matrix4().multiplyMatrices(inv, o.matrixWorld))); } });
+    const vues = projection?.vues ?? {};
+    const bx = { min: box.min.toArray(), max: box.max.toArray() };
+    // Occultants : tous les triangles du modèle, dans le repère de l'assemblage (même calcul que l'usine).
+    const tris = [];
+    const m = new THREE.Matrix4(), v = new THREE.Vector3();
+    model.traverse((o) => {
+      if (!o.isMesh) return;
+      const g = o.userData.projGeom ?? o.geometry, pos = g.attributes.position, idx = g.index;
+      m.multiplyMatrices(inv, o.matrixWorld);
+      const n = idx ? idx.count : pos.count;
+      for (let i = 0; i < n; i++) { v.fromBufferAttribute(pos, idx ? idx.getX(i) : i).applyMatrix4(m); tris.push(v.x, v.y, v.z); }
+    });
+    const maps = mats.size ? depthMaps(tris, bx) : null;
+    // Étendues du modèle assemblé calculées par l'usine : même calage que le .glb, même sur une pièce seule.
+    if (maps && projection?.modele) for (const [vue, cols] of Object.entries(projection.modele)) if (maps[vue] && cols?.length === maps[vue].w * 2) maps[vue].cols = Float32Array.from(cols);
+    const nm = new THREE.Matrix3(), n3 = new THREE.Vector3();
+    model.traverse((o) => {
+      if (!o.isMesh) return;
+      const uses = (Array.isArray(o.material) ? o.material : [o.material]).some((mt) => mats.has(mt));
+      if (!uses) {
+        if (o.userData.projGeom) { o.geometry = o.userData.projGeom; o.userData.projGeom = null; }
+        return;
+      }
+      if (!o.userData.projGeom) { o.userData.projGeom = o.geometry; o.geometry = o.geometry.clone(); }
+      const geo = o.geometry, pos = geo.attributes.position, nrm = geo.attributes.normal;
+      m.multiplyMatrices(inv, o.matrixWorld);
+      nm.getNormalMatrix(m);
+      const wp = new Float32Array(pos.count * 3), wn = nrm ? new Float32Array(pos.count * 3) : null;
+      for (let i = 0; i < pos.count; i++) {
+        v.fromBufferAttribute(pos, i).applyMatrix4(m);
+        wp[i * 3] = v.x; wp[i * 3 + 1] = v.y; wp[i * 3 + 2] = v.z;
+        if (wn) { n3.fromBufferAttribute(nrm, i).applyMatrix3(nm).normalize(); wn[i * 3] = n3.x; wn[i * 3 + 1] = n3.y; wn[i * 3 + 2] = n3.z; }
+      }
+      geo.setAttribute("uv", new THREE.BufferAttribute(projectVertices(wp, wn, bx, vues, maps, projection?.colonnes ?? null), 2));
+    });
+  }
+
+  /** Surbrillance des matériaux « piece/nom » donnés (une zone de couleur) ; null : aucune. */
+  function highlight(keys) {
+    if (!asm) return;
+    const had = asm.glow;
+    asm.glow = keys?.length ? new Set(keys) : null;
+    if (had && !asm.glow && asm.last) { applyMaterials(asm.last.materiaux, asm.last.texUrl, asm.last.projection); return; }
+    if (asm.glow) {
+      if (had && asm.last) for (const [piece, mats] of asm.mats) for (const [name, { mat, orig }] of mats) {
+        if (had.has(`${piece}/${name}`) && !asm.glow.has(`${piece}/${name}`)) {
+          const r = asm.last.materiaux?.[`${piece}/${name}`] ?? {};
+          mat.emissive.copy(orig.emissive);
+          if (r.emission) mat.emissive.set(r.emission);
+        }
+      }
+      glow(asm.glow);
+    }
+    requestRender();
+  }
+  function glow(set) {
+    for (const [piece, mats] of asm.mats) for (const [name, { mat }] of mats) if (set.has(`${piece}/${name}`)) mat.emissive.set(0x7a2836);
+  }
+
+  /** UV « boîte » en mètres sur les maillages qui n'en ont pas : même projection que l'usine (src/gltf.ts, boxUv). */
+  function ensureUv(mat) {
+    model?.traverse((o) => {
+      if (!o.isMesh || (Array.isArray(o.material) ? !o.material.includes(mat) : o.material !== mat)) return;
+      const g = o.geometry;
+      if (g.attributes.uv) return; // UV d'origine ou déjà calculées
+      const pos = g.attributes.position, nrm = g.attributes.normal;
+      const uv = new Float32Array(pos.count * 2);
+      for (let i = 0; i < pos.count; i++) {
+        const x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
+        const ax = nrm ? Math.abs(nrm.getX(i)) : 0, ay = nrm ? Math.abs(nrm.getY(i)) : 1, az = nrm ? Math.abs(nrm.getZ(i)) : 0;
+        let u, v;
+        if (ax >= ay && ax >= az) { u = z; v = -y; } else if (ay >= az) { u = x; v = z; } else { u = x; v = -y; }
+        uv[2 * i] = u; uv[2 * i + 1] = v;
+      }
+      g.setAttribute("uv", new L.THREE.BufferAttribute(uv, 2));
+    });
+  }
+
+  /** Matériaux d'une pièce chargée : nom et valeurs d'origine (#rrggbb, 0..1). */
+  function materialsOf(piece) {
+    const mats = asm?.mats.get(piece);
+    if (!mats) return [];
+    return [...mats].map(([name, e]) => {
+      const { orig } = e;
+      // Zone : la couleur de base ; un matériau peint par sa propre texture forme sa zone (par son nom).
+      if (orig.map && e.apercu === undefined) e.apercu = thumbOf(orig.map);
+      return {
+        name, couleur: e.apercu?.moyenne ?? hex(orig.color), metal: orig.metalness, rugosite: orig.roughness, emission: hex(orig.emissive),
+        texture: !!orig.map, apercu: e.apercu?.url ?? null, zone: orig.map ? `texture:${name}` : hex(orig.color),
+      };
+    });
+  }
+  /** Vignette (data URL) et couleur moyenne d'une texture. */
+  function thumbOf(tex) {
+    try {
+      const img = tex.image;
+      if (!img?.width) return null;
+      const c = document.createElement("canvas");
+      c.width = c.height = 48;
+      const g = c.getContext("2d");
+      g.drawImage(img, 0, 0, 48, 48);
+      const d = g.getImageData(0, 0, 48, 48).data;
+      let r = 0, gg = 0, b = 0;
+      for (let i = 0; i < d.length; i += 4) { r += d[i]; gg += d[i + 1]; b += d[i + 2]; }
+      const n = d.length / 4, x = (v) => Math.round(v / n).toString(16).padStart(2, "0");
+      return { url: c.toDataURL("image/png"), moyenne: `#${x(r)}${x(gg)}${x(b)}` };
+    } catch { return null; }
+  }
+
+  /** Tous les matériaux de l'assemblage, avec leur pièce et leurs valeurs d'origine (zones de couleur). */
+  function allMaterials() {
+    return asm ? [...asm.mats.keys()].flatMap((piece) => materialsOf(piece).map((m) => ({ ...m, piece, key: `${piece}/${m.name}` }))) : [];
+  }
+
+  /** Sélectionne un placement (cadre + gizmo) ; null : aucun. */
+  function select(id, mode = asm?.gizmo?.mode ?? "translate") {
+    if (!asm || !L) return;
+    const w = id ? asm.wrappers.get(id) : null;
+    asm.sel = w ? id : null;
+    if (asm.box) { scene.remove(asm.box); asm.box.geometry.dispose(); asm.box.material.dispose(); asm.box = null; }
+    if (w) {
+      asm.box = new L.THREE.BoxHelper(w, 0xff8997);
+      scene.add(asm.box);
+    }
+    if (!asm.gizmo && onTransform) {
+      const g = new L.TransformControls(camera, renderer.domElement);
+      g.setTranslationSnap(0.05);
+      g.setRotationSnap(Math.PI / 24);
+      g.setScaleSnap(0.05);
+      g.setSize(0.8);
+      g.addEventListener("dragging-changed", (e) => { controls.enabled = !e.value; });
+      g.addEventListener("change", () => requestRender());
+      g.addEventListener("objectChange", () => {
+        const o = g.object;
+        if (!o) return;
+        asm.box?.update();
+        const d = 180 / Math.PI, r = (v) => Math.round(v * 1000) / 1000;
+        onTransform(o.userData.placement, {
+          position: o.position.toArray().map(r),
+          rotation: [o.rotation.x * d, o.rotation.y * d, o.rotation.z * d].map((v) => Math.round(v * 10) / 10),
+          echelle: o.scale.toArray().map(r),
+        });
+      });
+      scene.add(g.getHelper());
+      asm.gizmo = g;
+    }
+    if (asm.gizmo) {
+      if (w && !texDrag) { asm.gizmo.attach(w); asm.gizmo.setMode(mode); } else asm.gizmo.detach();
+    }
+    requestRender();
+  }
+  function setGizmoMode(mode) { asm?.gizmo?.setMode(mode); requestRender(); }
+
+  function clearAssembly() {
+    if (!asm) return;
+    if (asm.gizmo) { asm.gizmo.detach(); scene.remove(asm.gizmo.getHelper()); asm.gizmo.dispose(); }
+    if (asm.box) { scene.remove(asm.box); asm.box.geometry.dispose(); asm.box.material.dispose(); }
+    asm = null;
+  }
+
+  /** Ce qui est sous le point (coordonnées écran) : { placement, piece, materiau, key, hit } ou null. */
+  function pick(clientX, clientY) {
+    if (!asm || !model || !L) return null;
+    const { THREE } = L;
+    const r = renderer.domElement.getBoundingClientRect();
+    const ray = new THREE.Raycaster();
+    ray.setFromCamera(new THREE.Vector2(((clientX - r.left) / r.width) * 2 - 1, -((clientY - r.top) / r.height) * 2 + 1), camera);
+    const hit = ray.intersectObject(model, true)[0];
+    if (!hit) return null;
+    let o = hit.object;
+    while (o && !o.userData.placement) o = o.parent;
+    if (!o) return null;
+    const m = Array.isArray(hit.object.material) ? hit.object.material[hit.face?.materialIndex ?? 0] : hit.object.material;
+    const materiau = m?.name ?? null;
+    return { placement: o.userData.placement, piece: o.userData.piece, materiau, key: `${o.userData.piece}/${materiau}`, hit };
+  }
+
+  // Mode « glisser la texture » : { keys: Set("piece/materiau"), get() → réglages, onEdit(partiel, fini) }.
+  let texDrag = null, texGrab = null;
+  function setTextureDrag(opts) {
+    texDrag = opts;
+    texGrab = null;
+    if (controls) { controls.enableZoom = !opts; controls.enabled = true; }
+    if (opts && asm?.gizmo) asm.gizmo.detach();
+    else if (!opts && asm?.sel && asm.gizmo) asm.gizmo.attach(asm.wrappers.get(asm.sel));
+    host.style.cursor = opts ? "grab" : "";
+    requestRender();
+  }
+  /** Partie linéaire du placement de texture (taille, angle) : uv' = L·uv + décalage. */
+  const linear = (r) => {
+    const k = 1 / (r.taille > 0 ? r.taille : 1), a = ((r.angle ?? 0) * Math.PI) / 180, c = Math.cos(a), sn = Math.sin(a);
+    return [k * c, k * sn, -k * sn, k * c];
+  };
+
+  let down = null;
+  // Phase de capture : avant l'orbite de la caméra (écoutée sur le canevas), pour qu'elle ne démarre pas.
+  host.addEventListener("pointerdown", (e) => {
+    down = { x: e.clientX, y: e.clientY };
+    if (!texDrag || e.button !== 0) return;
+    const p = pick(e.clientX, e.clientY);
+    if (!p || !texDrag.keys.has(p.key) || !p.hit.uv) return;
+    // On attrape la texture au point touché : ce point la suit sous le pointeur.
+    e.stopPropagation();
+    controls.enabled = false;
+    host.setPointerCapture(e.pointerId);
+    host.style.cursor = "grabbing";
+    const r = texDrag.get();
+    texGrab = { object: p.hit.object, uv0: p.hit.uv.clone(), off0: [...(r.decalage ?? [0, 0])], r };
+  }, true);
+  host.addEventListener("pointermove", (e) => {
+    if (!texGrab || !texDrag) return;
+    const p = pick(e.clientX, e.clientY);
+    if (!p || p.hit.object !== texGrab.object || !p.hit.uv) return; // hors de l'élément attrapé : on attend
+    const [a, b, c, d] = linear(texGrab.r);
+    const du = texGrab.uv0.x - p.hit.uv.x, dv = texGrab.uv0.y - p.hit.uv.y;
+    const off = [texGrab.off0[0] + a * du + b * dv, texGrab.off0[1] + c * du + d * dv].map((x) => Math.round((((x % 1) + 1) % 1) * 10000) / 10000);
+    texDrag.onEdit({ decalage: off }, false);
+  });
+  const endGrab = (e) => {
+    if (!texGrab) return;
+    texGrab = null;
+    controls.enabled = true;
+    host.style.cursor = texDrag ? "grab" : "";
+    try { host.releasePointerCapture(e.pointerId); } catch { /* déjà relâché */ }
+    texDrag?.onEdit({}, true);
+  };
+  host.addEventListener("pointercancel", endGrab);
+  host.addEventListener("wheel", (e) => {
+    if (!texDrag) return;
+    e.preventDefault();
+    const r = texDrag.get();
+    if (e.shiftKey) texDrag.onEdit({ angle: Math.round(((r.angle ?? 0) + (e.deltaY > 0 ? 5 : -5)) * 10) / 10 }, false);
+    else texDrag.onEdit({ taille: Math.max(0.02, Math.round((r.taille ?? 1) * (e.deltaY > 0 ? 1.1 : 1 / 1.1) * 1000) / 1000) }, false);
+    clearTimeout(wheelEnd);
+    wheelEnd = setTimeout(() => texDrag?.onEdit({}, true), 400);
+  }, { passive: false });
+  let wheelEnd = 0;
+
+  // Clic sans glisser : sélection de la pièce et du matériau touchés.
+  host.addEventListener("pointerup", (e) => {
+    if (texGrab) { endGrab(e); down = null; return; }
+    if (!down || !asm || !onPick || asm.gizmo?.dragging) return;
+    const moved = Math.hypot(e.clientX - down.x, e.clientY - down.y);
+    down = null;
+    if (moved > 4) return;
+    const p = pick(e.clientX, e.clientY);
+    onPick(p ? { placement: p.placement, piece: p.piece, materiau: p.materiau } : null);
+  });
+
   /** Image PNG de la vue courante (Blob). */
   function capture() {
     if (!renderer || !model) return Promise.reject(new Error("Aucun modèle affiché"));
@@ -325,6 +769,8 @@ export function viewer3d({ label = "", onInfo } = {}) {
     ro?.disconnect();
     for (const o of linked) o._unlink(api);
     linked.clear();
+    clearAssembly();
+    for (const p of texCache.values()) p.then((t) => t.dispose()).catch(() => {});
     controls?.dispose();
     if (model) disposeObject(model);
     if (grid) { grid.geometry.dispose(); grid.material.dispose(); }
@@ -335,7 +781,7 @@ export function viewer3d({ label = "", onInfo } = {}) {
   }
 
   const api = {
-    el, load, loadTexture, capture, destroy, fit, mode: "3d",
+    el, load, loadTexture, loadAssembly, materialsOf, allMaterials, highlight, pick, setTextureDrag, select, setGizmoMode, capture, destroy, fit, mode: "3d",
     get info() { return info; },
     setLabel(t) { labelEl.textContent = t; labelEl.hidden = !t; },
     /** Lie deux visionneuses : tourner l'une tourne l'autre (comparaison A/B). */

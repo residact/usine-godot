@@ -13,7 +13,8 @@ const arg = (name: string) => process.argv.find((a) => a.startsWith(`--${name}=`
 
 async function main() {
   // Les agents trouvent godot, gltfpack, sculta, uv, gdlint… sous leur nom (le garde-fou impose --headless à godot).
-  process.env.PATH = `${join(USINE_ROOT, ".bin")}:${join(USINE_ROOT, ".venv", "bin")}:${process.env.PATH ?? ""}`;
+  process.env.PATH = `${join(USINE_ROOT, ".bin")}:${join(USINE_ROOT, ".venv", "bin")}:${join(USINE_ROOT, "factory", "node_modules", ".bin")}:${process.env.PATH ?? ""}`;
+  process.env.USINE_SCULTA ??= join(USINE_ROOT, "factory", "node_modules", ".bin", "sculta");
   const port = Number(arg("port") ?? process.env.USINE_PORT ?? 4800);
   const hub = new Hub({ paused: process.argv.includes("--paused") });
 

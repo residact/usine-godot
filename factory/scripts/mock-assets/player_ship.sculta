@@ -1,0 +1,213 @@
+# Coque du vaisseau joueur "S-32 Kite" (d'apres assets/reference/kite/), 2e passe.
+# Sculta Z-up : haut = +Z, nez = -Y. Metres. Centre sur l'origine.
+# Le loft empile le long de z ; rot(-90,0,0) : (x,y,z)->(x,z,-y), donc
+# z_pre -> +y (longueur, nez en -y) et y_pre negatif -> +z (haut).
+
+# --- Cotes principales (m, repere sculta) ---
+y_nose = -4.35            # extremite avant (ogive)
+y_queue = 4.10            # fin du corps de coque
+y_tuyere = 4.35           # bord arriere des tuyeres (+0,25 sur le corps)
+demi_envergure = 6.25     # saumon d'aile en x (envergure 12,5)
+ep_aile = 0.075           # demi-epaisseur d'aile (0,15 au total)
+anhedral = 2.5            # deg : leger creux vers le bas aux bouts
+z_ventre = -0.60          # ventre plat vers les ancrages de train
+z_bulbe = 1.10            # demi-largeur du bulbe du nez (~2,2 m)
+fleche_int = 25           # deg de fleche du bord d'attaque interieur
+derive_incl = 30          # deg d'inclinaison des derives vers l'exterieur
+
+# --- Materiaux : coque plus claire que la 1re passe (revue), applies inlined ---
+
+# --- Section de coque : 10 points (x, y_pre), y_pre = -z ---
+# w = demi-largeur, zb = z du ventre, zt = z du dos. Ventre plat, dos bombe.
+def sec(w, zb, zt) = [
+  ( w,      -(zb + 0.32*(zt - zb)) ),    # flanc droit
+  ( 0.86*w, -(zb + 0.62*(zt - zb)) ),    # épaule droite
+  ( 0.70*w, -zt ),                       # dessus droit
+  ( 0.26*w, -zt ),                       # centre droit
+  (-0.26*w, -zt ),                       # centre gauche
+  (-0.70*w, -zt ),                       # dessus gauche
+  (-0.86*w, -(zb + 0.62*(zt - zb)) ),    # épaule gauche
+  (-w,      -(zb + 0.32*(zt - zb)) ),    # flanc gauche
+  (-0.58*w, -zb ),                       # ventre gauche
+  ( 0.58*w, -zb ),                       # ventre droit
+]
+
+# --- Fuselage : ogive au bulbe large, corps "raie manta" elargi aux
+#     emplantures (~4,5 m), dos descendant vers la queue, ventre plat ---
+hull = loft([
+  (y_nose, sec(0.14, -0.28, -0.04)),  # pointe du nez, butee et ronde
+  (-4.28,  sec(0.42, -0.36, 0.04)),
+  (-4.10,  sec(0.68, -0.42, 0.14)),
+  (-3.90,  sec(0.86, -0.46, 0.29)),
+  (-3.60,  sec(1.02, -0.53, 0.45)),
+  (-3.15,  sec(z_bulbe, -0.56, 0.62)),  # bulbe du nez, ~2,2 m de large
+  (-2.60,  sec(1.34, z_ventre + 0.02, 0.84)),
+  (-1.95,  sec(1.62, z_ventre, 1.02)),
+  (-1.30,  sec(1.86, z_ventre, 1.10)),  # bosse de verriere fondue dans le dos
+  (-0.55,  sec(2.08, z_ventre, 1.08)),
+  ( 0.30,  sec(2.25, -0.59, 1.04)),     # emplanture : corps ~4,5 m de large
+  ( 1.20,  sec(2.20, -0.58, 0.94)),
+  ( 2.10,  sec(1.85, -0.55, 0.78)),
+  ( 2.90,  sec(1.55, -0.47, 0.60)),
+  ( 3.60,  sec(1.28, -0.38, 0.48)),
+  ( 3.90,  sec(1.12, -0.32, 0.38)),
+  (y_queue, sec(0.98, -0.24, 0.28)),
+]) | rot(-90, 0, 0) | subsurf(levels=2)
+
+# --- Rainures de panneaux sur la coque (fines) + logements de train ---
+# Ancrages (sculta) : avant (0,-2.4,-0.55), principaux (+/-1.3, 0.9,-0.55) :
+# poches peu profondes dans le ventre, rien de plein dessous.
+rainures_coque = [
+  box(0.10, 4.60, 0.035, at=( 2.05, 0.10, 0.30)),   # ligne de panneau flanc droit
+  box(0.10, 4.60, 0.035, at=(-2.05, 0.10, 0.30)),   # ligne de panneau flanc gauche
+  box(1.30, 0.035, 0.10, at=(0, -3.30, 0.55)),      # ligne transversale sur le nez
+  box(1.60, 0.035, 0.10, at=(0, 0.90, 0.95)),       # ligne transversale sur le dos
+  box(0.10, 1.50, 0.035, at=( 1.55, 2.20, 0.35)),   # ligne flanc arriere droit
+  box(0.10, 1.50, 0.035, at=(-1.55, 2.20, 0.35)),   # ligne flanc arriere gauche
+]
+logements = [
+  box(0.60, 1.00, 0.14, at=(0, -2.40, -0.615)),         # baie avant
+  box(0.75, 1.15, 0.14, at=( 1.30, 0.90, -0.615)),      # baie principale droite
+  box(0.75, 1.15, 0.14, at=(-1.30, 0.90, -0.615)),      # baie principale gauche
+]
+hull = hull | cut(rainures_coque + logements) | mat("hull", color=(0.46,0.49,0.54), metallic=0.5, roughness=0.45) | smooth(35)
+
+# --- Trappes de train dessinees : cadres fins a fleur du ventre ---
+def cadre(cx, cy, lx, ly) = [
+  box(0.035, ly + 0.07, 0.03, at=(cx + lx/2 + 0.0175, cy, z_ventre + 0.015)),
+  box(0.035, ly + 0.07, 0.03, at=(cx - lx/2 - 0.0175, cy, z_ventre + 0.015)),
+  box(lx, 0.035, 0.03, at=(cx, cy + ly/2 + 0.0175, z_ventre + 0.015)),
+  box(lx, 0.035, 0.03, at=(cx, cy - ly/2 - 0.0175, z_ventre + 0.015)),
+]
+trappes = (cadre(0, -2.40, 0.60, 1.00) + cadre(1.30, 0.90, 0.75, 1.15)
+  + cadre(-1.30, 0.90, 0.75, 1.15)) | mat("hull", color=(0.46,0.49,0.54), metallic=0.5, roughness=0.45)
+
+# --- Verriere : a facettes, premier tiers, bossees sur le dos ---
+verriere = sphere(0.5, segs=8, rings=4) | scale(1.50, 1.95, 0.50)
+  | move(0, -1.55, 0.92)
+  | mat("glass", color=(0.05,0.10,0.15), metallic=0.3, roughness=0.05, emissive=(0.01,0.03,0.05))
+
+# --- Prises d'air sur le dos, juste derriere la verriere ---
+# Ouverture sombre : une coupe dans le dos + un fonds sombre a l'interieur.
+fond = box(0.26, 0.50, 0.10, at=(0.55, -0.35, 1.00)) | mat("dark", color=(0.12,0.13,0.15), metallic=0.7, roughness=0.35)
+hull = hull | cut([box(0.30, 0.55, 0.16, at=(0.55, -0.35, 1.06)),
+                   box(0.30, 0.55, 0.16, at=(-0.55, -0.35, 1.06))])
+prises = [fond, fond | mirror(x)]
+
+# --- Aile droite : plan XY (envergure x, corde y), epaisseur en z ---
+# Fleche cassée : LE fortement fleche pres du fuselage (~25 deg) puis quasi
+# droit ; TE remonte vers l'avant vers le saumon ; saumon coupe en biais.
+ail_plan = [
+  (0.30, -2.15),              # bord d'interieur (noyé dans la coque)
+  (2.05, -2.08),              # LE d'emplanture (25 % de la longueur)
+  (4.35, -0.98),              # rupture de fleche
+  (demi_envergure, -0.80),    # LE du saumon
+  (5.95, 1.05),               # TE du saumon (corde ~2 m, coupe en biais)
+  (2.05, 1.88),               # TE d'emplanture (~75 % de la longueur)
+  (0.30, 1.60),               # bord de fuite interieur (noyé)
+]
+ail = extrude2d(ail_plan, -ep_aile, ep_aile) | bevel(sharp, 0.06, 2)
+
+# --- Encoche de nacelle ouverte au bord de fuite (T-063) ---
+# L'aile est decoupee du bord avant de baie (y -1,04, coins arrondis r 0,15)
+# jusqu'au-dela du bord de fuite : encoche en U traversante, ouverte vers
+# l'arriere. La flamme a 0 deg (axe z jeu, rayon 0,22) ne croise plus d'aile.
+# Pivot (jeu +/-3,4 ; -0,03 ; -0,08) = sculta (+/-3,4 ; 0,08 ; ~-0,03).
+cx_en = (2.8409 + 3.9551)/2   # centre en repère aile local
+hx_en = (3.9551 - 2.8409)/2
+# Encoché local 2,8409 à 3,9551 = 2,85 à 3,95 dans le plan de l'aile après
+# anhedral 2,5 deg (la boîte d'acceptation est en repère jeu).
+cy_en = 0.08
+# Bord de fuite : segment (2,05 ; 1,88) -> (5,95 ; 1,05), pente -0,2128.
+def te_y(x) = 1.88 - 0.212821*(x - 2.05)
+y_coupe = te_y(2.85) + 0.05   # ~1,76 : +0,05 au-dela du DE, coupe nette
+
+# Fenetre fermee (J11 V3) : l'aile est videe au milieu, rectangle a coins arrondis
+# r autour du pivot (y 0,08) ; la nacelle (rayon de balayage 1,08) y tourne sur 360 deg.
+# Une traverse arriere ferme la fenetre avant le bord de fuite.
+y_av = -1.04
+y_ar = 1.24
+def fenetre(hx, r, y0, y1, h) = [
+  box(2*(hx - r), y1 - y0, h, at=(cx_en, (y0 + y1)/2, 0)),
+  box(2*hx, y1 - y0 - 2*r, h, at=(cx_en, (y0 + y1)/2, 0)),
+  cyl(r, h, 16, at=(cx_en - (hx - r), y0 + r, 0)),
+  cyl(r, h, 16, at=(cx_en + (hx - r), y0 + r, 0)),
+  cyl(r, h, 16, at=(cx_en - (hx - r), y1 - r, 0)),
+  cyl(r, h, 16, at=(cx_en + (hx - r), y1 - r, 0)),
+]
+ail = ail | cut(fenetre(hx_en, 0.15, y_av, y_ar, 0.60))
+
+# Longeron : la bande avant (0,39 m au pivot) est epaissee en faisceau porteur,
+# epaisseur totale 0,30, bord arriere suivant le bord d'attaque (intersection
+# avec le plan d'aile), chanfreins 0,04. S'arrete a x 3,85 (largeur 0,13).
+longeron = box(1.05, 0.66, 0.30, at=(3.325, -1.42, 0))
+  | intersect(extrude2d(ail_plan, -0.20, 0.20))
+  | bevel(sharp, 0.04, 1)
+  | mat("hull", color=(0.46,0.49,0.54), metallic=0.5, roughness=0.45)
+
+# Cadre sombre en U sur les trois cotes restants (avant + deux flancs) :
+# bordure 0,12 (exterieur ~1,35 de large, coins r 0,27), epaisseur totale 0,30.
+# Les flancs s'arretent au bord de fuite, embout arrondi r 0,06.
+# Paliers au droit du pivot : bourrelet r 0,17 + alésage r 0,15 sur les flancs.
+te_coupe = box(6, 2, 1.2) | rot(0, 0, -12.01) | move(3.608, 2.571, 0)
+def palier(edge, d) = [cyl(0.17, 0.24, 20, axis=x, at=(edge + d*0.12, cy_en, 0)), cyl(0.15, 0.16, 16, axis=x, at=(edge, cy_en, 0))]
+cadre = (fenetre(hx_en + 0.12, 0.27, y_av - 0.12, y_ar + 0.12, 0.30)
+  | cut(fenetre(hx_en, 0.15, y_av, y_ar, 0.60))
+  | cut(palier(2.8409, -1) + palier(3.9551, 1))
+  | mat("dark", color=(0.12,0.13,0.15), metallic=0.7, roughness=0.35))
+
+# Rainures d'aile : la ligne a x 3,40 et la ligne longitudinale y 0,55 tombaient
+# dans la baie/encoche -> supprimees (T-062/T-063). Les autres sont conservées.
+rainures_aile = [
+  box(0.035, 3.40, 0.06, at=(2.60, -0.10, ep_aile + 0.01)),
+  box(0.035, 1.80, 0.06, at=(5.50, 0.15, ep_aile + 0.01)),
+]
+ail = ail | cut(rainures_aile)
+bandes = [box(0.28, 1.50, 2*ep_aile + 0.03, at=(bx, 0.10, 0))
+  | mat("stripe", color=(0.85,0.86,0.88)) for bx in [4.75, 5.15, 5.55]]
+# Plaques de panneau en levee (detail) : deplacees entre le cadre (x 4,07) et
+# les bandes (x 4,61), la position d'origine tombait dans la baie/encoche.
+plaque = box(0.50, 0.75, 0.02, at=(4.345, -0.45, ep_aile)) | mat("hull", color=(0.46,0.49,0.54), metallic=0.5, roughness=0.45)
+plaques = [plaque, plaque | move(0, 1.20, 0)]
+aile_droite = union([ail | mat("hull", color=(0.46,0.49,0.54), metallic=0.5, roughness=0.45), longeron] + bandes + plaques + [cadre]) | move(0, 0, 0.12) | rot(0, anhedral, 0)
+ailes = [aile_droite, aile_droite | mirror(x)]
+
+# --- Derives : verticales, inclinees de 30 deg vers l'exterieur, dos arriere ---
+# Polygone dans le plan (corde=x, hauteur=y), epaisseur en z ;
+# rot(90,0,0) puis rot(0,0,90) : (corde, hauteur, ep) -> (ep, corde, hauteur).
+derive_plan = [(2.00, 0.0), (2.80, 2.05), (3.55, 2.23), (3.70, 0.0)]
+derive = extrude2d(derive_plan, -0.045, 0.045) | bevel(sharp, 0.02, 1)
+  | rot(90, 0, 0) | rot(0, 0, 90) | rot(0, derive_incl, 0) | move(1.15, 0, 0.30)
+  | mat("hull", color=(0.46,0.49,0.54), metallic=0.5, roughness=0.45) | smooth(35)
+derives = [derive, derive | mirror(x)]
+
+# --- Reacteurs : nacelles integrees a l'arriere, tuyeres creuses sombres ---
+nacelle = cyl(0.44, 1.70, 16, axis=y, at=(0.48, 3.35, 0.0)) | mat("hull", color=(0.46,0.49,0.54), metallic=0.5, roughness=0.45) | smooth(35)
+tuyere = pipe(0.45, 0.33, 0.30) | rot(-90, 0, 0) | move(0.48, 4.20, 0.0) | mat("dark", color=(0.12,0.13,0.15), metallic=0.7, roughness=0.35)
+disque = cyl(0.32, 0.05, 16, axis=y, at=(0.48, 4.30, 0.0))
+  | mat("thruster", color=(0.30,0.70,1.0), emissive=(0.5,1.0,2.0))
+reacteurs = [nacelle, tuyere, disque,
+             nacelle | mirror(x), tuyere | mirror(x), disque | mirror(x)]
+
+# --- Quilles ventrales arriere, inclinées vers le bas et l'exterieur ---
+quille = box(0.04, 0.80, 0.32, at=(1.10, 3.55, -0.32)) | rot(0, -20, 0) | mat("hull", color=(0.46,0.49,0.54), metallic=0.5, roughness=0.45)
+quilles = [quille, quille | mirror(x)]
+
+# --- Canons aux emplantures d'aile ---
+canon_boitier = box(0.22, 0.70, 0.22, at=(1.50, -1.75, 0.05)) | mat("hull", color=(0.46,0.49,0.54), metallic=0.5, roughness=0.45)
+canon_tuyau = cyl(0.065, 0.90, 10, axis=y, at=(1.50, -2.35, 0.02)) | mat("dark", color=(0.12,0.13,0.15), metallic=0.7, roughness=0.35)
+canons = [canon_boitier, canon_tuyau, canon_boitier | mirror(x), canon_tuyau | mirror(x)]
+
+# --- Antennes fines sur le dessus des ailes ---
+antenne = cyl(0.016, 0.50, 6, axis=z, at=(2.40, -1.60, 0.30)) | mat("dark", color=(0.12,0.13,0.15), metallic=0.7, roughness=0.35)
+antennes = [antenne, antenne | mirror(x)]
+
+# --- Assemblage : une seule piece (derniere affectation = export) ---
+# Nom de la piece = "player_ship" : contrat T-0009 (racine du glb nommee ainsi).
+# rot(0,0,180) : adaptation au repere Godot (nez -Z), autorisee par T-0009.
+# La source a le nez en -Y sculta ; l'export glTF donne (x, z, -y), donc sans
+# rotation le nez finirait en +Z cote Godot. rot(0,0,180) : (x,y,z)->(-x,-y,z),
+# le nez passe en +Y sculta -> -Z Godot. Le modele est symetrique en x
+# (mirror), l'inversion de x est sans effet. Pas de changement de forme ni
+# d'echelle (1 sculta = 1 m ; cotes 8,70 x 2,84 x 12,48 m conservees).
+player_ship = union([hull, verriere] + prises + [trappes] + ailes + derives + reacteurs + quilles + canons + antennes) | rot(0, 0, 180)

@@ -9,8 +9,8 @@ project:
   references: [docs/api.md]
 models:
   endpoint: http://127.0.0.1:8003/v1
-  context_window: 131072
-  max_tokens: 16384
+  context_window: 1048576
+  max_tokens: 81920
   vision: true
   roles:
     pilote:    { model: Qwen4-35B-A3B, thinking: high }

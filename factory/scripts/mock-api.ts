@@ -1377,8 +1377,40 @@ const proposeCall = (id: string, fichier: string, note: string) => ({ id, name: 
   };
   addVersion(s, a3, "rock.png", "rock.png", "Basalte assombri, fissures plus marquées.", t3 + 50 * MIN);
   atelierConversation(9003, a3, [msg(t3, "user", atelierHead(a3)), msg(t3 + 50 * MIN, "assistant", "Version 1 : basalte assombri.")]);
-  s.items.push(a1, a2, a3);
-  s.next = 4;
+  // A-4 : asset en plusieurs pièces assemblées (coque, propulseurs en miroir, trains), matières réglées.
+  const t4 = NOW - 90 * MIN;
+  const a4: Any = {
+    id: "A-4", titre: "Chasseur spatial (pièces assemblées)", kind: "modele", cible: null,
+    description: "Chasseur d'après les 4 vues jointes : coque crème et orange, propulseurs au milieu des ailes, train d'atterrissage à patins.",
+    usage: "Vaisseau du joueur.", statut: "en_cours", conversationId: 9004, worktree: "/home/usine/worktrees/atelier-A-4", versions: [], ticketId: null, createdAt: t4, updatedAt: t4,
+  };
+  const piece = (src: string, p: string, note: string, at: number) => { const n = addVersion(s, a4, src, `${p}.glb`, note, at); a4.versions.at(-1).piece = p; return n; };
+  piece("player_ship.glb", "coque", "Coque, ailes et dérives d'après les vues : ventre plat, verrière fondue dans le dos.", t4 + 20 * MIN);
+  piece("player_wing_pod.glb", "propulseur", "Propulseur cylindrique avec tuyère émissive, modélisé une fois (posé en miroir).", t4 + 35 * MIN);
+  piece("player_gear_main.glb", "train_principal", "Train principal à double jambe et patin.", t4 + 50 * MIN);
+  piece("player_gear_nose.glb", "train_avant", "Train avant à jambe unique.", t4 + 58 * MIN);
+  s.files.set(".usine/atelier/A-4/textures/metal.png", () => fromMock("metal.png"));
+  a4.assemblage = {
+    rev: 3, parHumain: false, fichier: null, apercu: null, apercuRev: 0, versions: {},
+    placements: [
+      { id: "coque-1", piece: "coque", position: [0, 0, 0], rotation: [0, 0, 0], echelle: [1, 1, 1] },
+      { id: "propulseur-1", piece: "propulseur", position: [3.6, 0.15, 0.2], rotation: [0, 0, 0], echelle: [1, 1, 1] },
+      { id: "propulseur-2", piece: "propulseur", position: [-3.6, 0.15, 0.2], rotation: [0, 0, 0], echelle: [-1, 1, 1] },
+      { id: "train_principal-1", piece: "train_principal", position: [1.3, -0.6, 0.9], rotation: [0, 0, 0], echelle: [1, 1, 1] },
+      { id: "train_principal-2", piece: "train_principal", position: [-1.3, -0.6, 0.9], rotation: [0, 0, 0], echelle: [-1, 1, 1] },
+    ],
+    materiaux: {
+      "coque/hull": { couleur: "#e9e2d4", texture: ".usine/atelier/A-4/textures/metal.png", taille: 2 },
+      "propulseur/hull": { couleur: "#e8632b", metal: 0.2, rugosite: 0.55 },
+    },
+  };
+  atelierConversation(9004, a4, [
+    msg(t4, "user", atelierHead(a4)),
+    msg(t4 + 60 * MIN, "assistant", "Quatre pièces modélisées et assemblées ; le train avant reste à placer sous le nez.", { toolCalls: [{ id: "c1", name: "assembler", args: JSON.stringify({ placements: a4.assemblage.placements.map((p: Any) => ({ piece: p.piece, position: p.position, echelle: p.echelle })) }) }] }),
+    msg(t4 + 60 * MIN, "tool", "Assemblage r3 (montré à l'humain dans l'interface).", { tool: { callId: "c1", name: "assembler", isError: false } }),
+  ]);
+  s.items.push(a1, a2, a3, a4);
+  s.next = 5;
   tp.tickets.push(T(22, "Intégrer l'asset d'atelier A-2 : nacelle de réacteur latérale", "brouillon", "asset", "J2", ["atelier"],
     { created: iso(t2 + 6 * 60 * MIN), updated: iso(t2 + 6 * 60 * MIN), files: ["assets_utilisateur/atelier/A-2-nacelle/nacelle.glb"] }));
   seq = Math.max(seq, 23);
@@ -1535,6 +1567,18 @@ app.post("/api/ateliers/:id/valider", (req, res) => {
   if (!a) return fail(res, 404, `Atelier introuvable : ${req.params.id}`);
   if (a.statut !== "en_cours") return fail(res, 400, `Atelier ${a.id} : ${a.statut === "valide" ? "déjà validé" : "fermé"}`);
   if (!a.versions.length) return fail(res, 400, "Aucune version à valider");
+  if (typeof req.body?.version !== "number" && a.assemblage?.placements.length) {
+    const slug = a.titre.toLowerCase().normalize("NFD").replace(/[^\w]+/g, "-").replace(/^-|-$/g, "").slice(0, 30);
+    const dest = `assets_utilisateur/atelier/${a.id}-${slug}/${slug}.glb`;
+    b.uploads.set(dest, fromMock("player_ship.glb"));
+    const t = T(++seq, `Intégrer l'asset « ${a.titre} » (atelier ${a.id})`, "brouillon", "asset", null, ["atelier"],
+      { created: iso(Date.now()), updated: iso(Date.now()), files: [dest], body: `## Contexte\n\nAssemblage validé dans l'atelier ${a.id} : \`${dest}\` (pièces fusionnées, matières incluses).\n` });
+    b.tickets.push(t);
+    a.statut = "valide"; a.ticketId = t.id; a.updatedAt = Date.now();
+    addEvent(t.id, "atelier", "ok", `atelier ${a.id} validé (assemblage) : ticket ${t.id}`, b);
+    computeTickets(b); changed();
+    return void res.json(a);
+  }
   const n = typeof req.body?.version === "number" ? req.body.version : a.versions.length;
   const v = a.versions.find((x: Any) => x.n === n);
   if (!v) return fail(res, 400, `Version ${n} introuvable`);
@@ -1565,6 +1609,51 @@ app.post("/api/ateliers/:id/abandonner", (req, res) => {
   addEvent(null, "atelier", "warn", `atelier ${a.id} abandonné`, b);
   changed();
   res.json(a);
+});
+
+app.put("/api/ateliers/:id/assemblage", (req, res) => {
+  const b = B();
+  const a = atelierById(b, req.params.id);
+  if (!a) return fail(res, 404, `Atelier introuvable : ${req.params.id}`);
+  if (a.statut !== "en_cours") return fail(res, 400, `Atelier ${a.id} : ${a.statut}`);
+  const bd = req.body ?? {};
+  if (!Array.isArray(bd.placements)) return fail(res, 400, "placements : liste attendue");
+  const pieces = new Set(a.versions.map((v: Any) => v.piece ?? "principal"));
+  const count = new Map<string, number>();
+  const vec = (v: unknown, d: number[]) => (Array.isArray(v) && v.length === 3 && v.every((c) => typeof c === "number" && Number.isFinite(c)) ? v : d);
+  const placements = [];
+  for (const p of bd.placements as Any[]) {
+    if (!pieces.has(p?.piece)) return fail(res, 400, `Pièce inconnue : « ${p?.piece} »`);
+    const k = (count.get(p.piece) ?? 0) + 1;
+    count.set(p.piece, k);
+    placements.push({ id: `${p.piece}-${k}`, piece: p.piece, position: vec(p.position, [0, 0, 0]), rotation: vec(p.rotation, [0, 0, 0]), echelle: vec(p.echelle, [1, 1, 1]) });
+  }
+  const materiaux: Record<string, Any> = {};
+  for (const [k, r] of Object.entries((bd.materiaux ?? {}) as Record<string, Any>)) {
+    const x = { ...r };
+    // Comme le serveur : une texture envoyée (pièce jointe) est figée dans le dossier de l'atelier.
+    if (typeof x.texture === "string" && !x.texture.startsWith(`.usine/atelier/${a.id}/`)) {
+      const up = b.uploads.get(x.texture);
+      if (!up) return fail(res, 400, `Texture introuvable : ${x.texture}`);
+      const dest = `.usine/atelier/${a.id}/textures/${x.texture.split("/").pop()}`;
+      atelierStore(b).files.set(dest, () => up);
+      x.texture = dest;
+    }
+    materiaux[k] = x;
+  }
+  const prev = a.assemblage ?? { rev: 0, apercu: null, apercuRev: 0 };
+  a.assemblage = { ...prev, rev: prev.rev + 1, placements, versions: bd.versions ?? {}, materiaux, fichier: null, parHumain: true };
+  a.updatedAt = Date.now();
+  changed();
+  res.json(a);
+});
+app.post("/api/ateliers/:id/apercu", (req, res) => {
+  const a = atelierById(B(), req.params.id);
+  if (!a?.assemblage) return fail(res, 404, "Pas d'assemblage");
+  // La maquette n'a pas Godot : une planche factice tient lieu de rendu.
+  a.assemblage.apercu = `.usine/atelier/${a.id}/assemblage/apercu-r${a.assemblage.rev}.png`;
+  a.assemblage.apercuRev = a.assemblage.rev;
+  setTimeout(() => res.json(a), 1200);
 });
 
 /** Fichiers servis par /api/files en plus des documents : assets du jeu et versions d'atelier. */
