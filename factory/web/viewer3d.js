@@ -83,7 +83,7 @@ function frame(lib, camera, object, margin = 1.08) {
  * fil de fer, informations (triangles, sommets, matériaux, dimensions), capture PNG.
  * `onInfo(info)` est appelé après chaque chargement ; `label` s'affiche en haut à gauche (ex. « A · v2 »).
  */
-export function viewer3d({ label = "", onInfo, onPick, onTransform } = {}) {
+export function viewer3d({ label = "", onInfo, onPick, onTransform, onTransformMany, onTransformEnd } = {}) {
   const host = h("div.v3d-canvas");
   const status = h("div.v3d-status", "Chargement de la visionneuse…");
   const infoBox = h("div.v3d-info");
@@ -353,8 +353,12 @@ export function viewer3d({ label = "", onInfo, onPick, onTransform } = {}) {
     if (asm && asm.sig === sig && model) {
       for (const p of parts) placeWrapper(asm.wrappers.get(p.id), p);
       await applyMaterials(materiaux, texUrl, projection);
-      if (asm.sel && !asm.wrappers.has(asm.sel)) select(null);
-      asm.box?.update();
+      const valid = asm.sels.filter((id) => asm.wrappers.has(id));
+      if (valid.length !== asm.sels.length) select(valid);
+      else {
+        for (const b of asm.boxes) b.update();
+        if (asm.pivot && !asm.dragSnap) centerPivot();
+      }
       requestRender();
       return info;
     }
@@ -368,12 +372,12 @@ export function viewer3d({ label = "", onInfo, onPick, onTransform } = {}) {
       const gltfs = await Promise.all(parts.map((p) => loadGltf(p.url)));
       if (dead || seq !== loadSeq) return null;
       const { THREE } = L;
-      const keepSel = asm?.sel, refit = !asm;
+      const keepSels = asm?.sels?.length ? [...asm.sels] : [], refit = !asm;
       clearAssembly();
       if (model) { scene.remove(model); disposeObject(model); }
       savedMaps.clear();
       model = new THREE.Group();
-      asm = { sig, wrappers: new Map(), mats: new Map(), sel: null, box: null, gizmo: null };
+      asm = { sig, wrappers: new Map(), mats: new Map(), sels: [], boxes: [], pivot: null, dragSnap: null, gizmo: null, ghost: null, onGhostChange: null };
       parts.forEach((p, i) => {
         const w = new THREE.Group();
         w.name = p.id;
@@ -407,7 +411,10 @@ export function viewer3d({ label = "", onInfo, onPick, onTransform } = {}) {
       renderInfo(info);
       placeGrid();
       if (refit) fit(); else requestRender();
-      if (keepSel && asm.wrappers.has(keepSel)) select(keepSel);
+      if (keepSels.length) {
+        const aliveSels = keepSels.filter((id) => asm.wrappers.has(id));
+        if (aliveSels.length) select(aliveSels);
+      }
       status.hidden = true;
       onInfo?.(info);
       return info;
@@ -621,49 +628,226 @@ export function viewer3d({ label = "", onInfo, onPick, onTransform } = {}) {
     return asm ? [...asm.mats.keys()].flatMap((piece) => materialsOf(piece).map((m) => ({ ...m, piece, key: `${piece}/${m.name}` }))) : [];
   }
 
-  /** Sélectionne un placement (cadre + gizmo) ; null : aucun. */
-  function select(id, mode = asm?.gizmo?.mode ?? "translate") {
-    if (!asm || !L) return;
-    const w = id ? asm.wrappers.get(id) : null;
-    asm.sel = w ? id : null;
-    if (asm.box) { scene.remove(asm.box); asm.box.geometry.dispose(); asm.box.material.dispose(); asm.box = null; }
-    if (w) {
-      asm.box = new L.THREE.BoxHelper(w, 0xff8997);
-      scene.add(asm.box);
+  function centerPivot() {
+    if (!asm?.pivot || !L) return;
+    const { THREE } = L;
+    const c = new THREE.Vector3();
+    let n = 0;
+    for (const id of asm.sels) {
+      const w = asm.wrappers.get(id);
+      if (w) { c.add(w.position); n++; }
     }
-    if (!asm.gizmo && onTransform) {
-      const g = new L.TransformControls(camera, renderer.domElement);
-      g.setTranslationSnap(0.05);
-      g.setRotationSnap(Math.PI / 24);
-      g.setScaleSnap(0.05);
-      g.setSize(0.8);
-      g.addEventListener("dragging-changed", (e) => { controls.enabled = !e.value; });
-      g.addEventListener("change", () => requestRender());
-      g.addEventListener("objectChange", () => {
-        const o = g.object;
-        if (!o) return;
-        asm.box?.update();
-        const d = 180 / Math.PI, r = (v) => Math.round(v * 1000) / 1000;
-        onTransform(o.userData.placement, {
-          position: o.position.toArray().map(r),
-          rotation: [o.rotation.x * d, o.rotation.y * d, o.rotation.z * d].map((v) => Math.round(v * 10) / 10),
-          echelle: o.scale.toArray().map(r),
-        });
+    if (n) c.divideScalar(n);
+    asm.pivot.position.copy(c);
+    asm.pivot.rotation.set(0, 0, 0, "XYZ");
+    asm.pivot.scale.set(1, 1, 1);
+    asm.pivot.updateMatrixWorld(true);
+  }
+
+  function ensureGizmo() {
+    if (!asm || !L) return null;
+    if (asm.gizmo) return asm.gizmo;
+    const { THREE } = L;
+    const g = new L.TransformControls(camera, renderer.domElement);
+    g.setTranslationSnap(0.05);
+    g.setRotationSnap(Math.PI / 24);
+    g.setScaleSnap(0.05);
+    g.setSize(0.8);
+    g.addEventListener("dragging-changed", (e) => {
+      controls.enabled = !e.value;
+      if (e.value && asm?.pivot && g.object === asm.pivot && asm.sels.length > 1) {
+        asm.pivot.updateMatrixWorld(true);
+        asm.dragSnap = {
+          pivotInv: asm.pivot.matrixWorld.clone().invert(),
+          items: asm.sels.map((id) => {
+            const w = asm.wrappers.get(id);
+            w.updateMatrixWorld(true);
+            return { id, w, m0: w.matrixWorld.clone() };
+          }),
+        };
+      } else if (!e.value && asm?.dragSnap) {
+        asm.dragSnap = null;
+        centerPivot();
+      }
+      if (!e.value && (!asm?.ghost || g.object !== asm.ghost)) onTransformEnd?.();
+    });
+    g.addEventListener("change", () => requestRender());
+    g.addEventListener("objectChange", () => {
+      const o = g.object;
+      if (!o || !asm) return;
+      const d = 180 / Math.PI, r = (v) => Math.round(v * 1000) / 1000;
+      const readTf = (obj) => ({
+        position: obj.position.toArray().map(r),
+        rotation: [obj.rotation.x * d, obj.rotation.y * d, obj.rotation.z * d].map((v) => Math.round(v * 10) / 10),
+        echelle: obj.scale.toArray().map(r),
       });
-      scene.add(g.getHelper());
-      asm.gizmo = g;
+      if (asm.ghost && o === asm.ghost) {
+        asm.onGhostChange?.(readTf(o));
+        return;
+      }
+      if (asm.pivot && o === asm.pivot && asm.dragSnap) {
+        asm.pivot.updateMatrixWorld(true);
+        const delta = new THREE.Matrix4().multiplyMatrices(asm.pivot.matrixWorld, asm.dragSnap.pivotInv);
+        const mNew = new THREE.Matrix4();
+        const pos = new THREE.Vector3(), quat = new THREE.Quaternion(), scl = new THREE.Vector3(), euler = new THREE.Euler(0, 0, 0, "XYZ");
+        const updates = {};
+        for (const it of asm.dragSnap.items) {
+          mNew.multiplyMatrices(delta, it.m0);
+          mNew.decompose(pos, quat, scl);
+          euler.setFromQuaternion(quat, "XYZ");
+          it.w.position.copy(pos);
+          it.w.rotation.copy(euler);
+          it.w.scale.copy(scl);
+          updates[it.id] = readTf(it.w);
+        }
+        for (const b of asm.boxes) b.update();
+        if (onTransformMany) onTransformMany(updates);
+        else for (const [pid, tf] of Object.entries(updates)) onTransform?.(pid, tf);
+        return;
+      }
+      for (const b of asm.boxes) b.update();
+      if (o.userData.placement) onTransform?.(o.userData.placement, readTf(o));
+    });
+    scene.add(g.getHelper());
+    asm.gizmo = g;
+    return g;
+  }
+
+  /** Sélectionne un ou plusieurs placements (cadres + gizmo individuel ou pivot commun) ; null/[] : aucun. */
+  function select(ids, mode = asm?.gizmo?.mode ?? "translate") {
+    if (!asm || !L) return;
+    const { THREE } = L;
+    const list = (Array.isArray(ids) ? ids : ids ? [ids] : []).filter((id, i, arr) => id && arr.indexOf(id) === i && asm.wrappers.has(id));
+    asm.sels = list;
+    for (const b of asm.boxes) { scene.remove(b); b.geometry.dispose(); b.material.dispose(); }
+    asm.boxes = [];
+    if (asm.pivot) { scene.remove(asm.pivot); asm.pivot = null; }
+    asm.dragSnap = null;
+    list.forEach((id, i) => {
+      const w = asm.wrappers.get(id);
+      const b = new THREE.BoxHelper(w, i === 0 ? 0xff8997 : 0x7fd4ff);
+      scene.add(b);
+      asm.boxes.push(b);
+    });
+    if (list.length > 1) {
+      asm.pivot = new THREE.Group();
+      scene.add(asm.pivot);
+      centerPivot();
     }
-    if (asm.gizmo) {
-      if (w && !texDrag) { asm.gizmo.attach(w); asm.gizmo.setMode(mode); } else asm.gizmo.detach();
+    const g = (onTransform || onTransformMany || asm.gizmo) ? ensureGizmo() : null;
+    if (g && !asm.ghost) {
+      if (list.length === 1 && !texDrag) { g.attach(asm.wrappers.get(list[0])); g.setMode(mode); }
+      else if (list.length > 1 && !texDrag) { g.attach(asm.pivot); g.setMode(mode); }
+      else g.detach();
     }
     requestRender();
   }
   function setGizmoMode(mode) { asm?.gizmo?.setMode(mode); requestRender(); }
 
+  function buildGhostGeometry(spec) {
+    const { THREE } = L;
+    const p = spec.params || {};
+    const num = (v, d) => (Number.isFinite(Number(v)) && Number(v) > 0 ? Number(v) : d);
+    const nneg = (v, d) => (Number.isFinite(Number(v)) && Number(v) >= 0 ? Number(v) : d);
+    const segs = Math.max(6, Math.min(96, Math.round(Number(p.segs) || 24)));
+    switch (spec.forme) {
+      case "box": return new THREE.BoxGeometry(num(p.lx, 1), num(p.ly, 1), num(p.lz, 1));
+      case "cyl": return new THREE.CylinderGeometry(num(p.r, 0.5), num(p.r, 0.5), num(p.h, 1), segs);
+      case "sphere": return new THREE.SphereGeometry(num(p.r, 0.5), segs, Math.max(6, Math.round(segs / 2)));
+      case "cone": return new THREE.CylinderGeometry(nneg(p.r1, 0.1), nneg(p.r0, 0.6), num(p.h, 1), segs);
+      case "torus": {
+        const R = num(p.R, 0.8), r = Math.min(R * 0.95, num(p.r, 0.25));
+        const g = new THREE.TorusGeometry(R, r, Math.max(8, Math.round(segs * 0.67)), segs);
+        g.rotateX(-Math.PI / 2);
+        return g;
+      }
+      case "pipe": {
+        const ro = num(p.ro, 0.6), ri = Math.min(ro * 0.95, num(p.ri, 0.35)), hh = num(p.h, 1) / 2;
+        const pts = [new THREE.Vector2(ri, -hh), new THREE.Vector2(ro, -hh), new THREE.Vector2(ro, hh), new THREE.Vector2(ri, hh), new THREE.Vector2(ri, -hh)];
+        return new THREE.LatheGeometry(pts, segs);
+      }
+      default: return new THREE.BoxGeometry(1, 1, 1);
+    }
+  }
+
+  function applyGhostStyle(spec) {
+    if (!asm?.ghost || !L) return;
+    const { THREE } = L;
+    const hexCol = spec.mode === "ajouter" ? 0x22c55e : spec.mode === "supprimer" ? 0xef4444 : new THREE.Color(spec.couleur || "#7fd4ff").getHex();
+    const mesh = asm.ghost.userData.mesh;
+    const edges = asm.ghost.userData.edges;
+    mesh.material.color.setHex(hexCol);
+    edges.material.color.setHex(hexCol);
+    const sig = JSON.stringify([spec.forme, spec.params]);
+    if (asm.ghost.userData.geomSig !== sig) {
+      const geo = buildGhostGeometry(spec);
+      mesh.geometry.dispose();
+      mesh.geometry = geo;
+      edges.geometry.dispose();
+      edges.geometry = new THREE.EdgesGeometry(geo, 22);
+      asm.ghost.userData.geomSig = sig;
+    }
+  }
+
+  /** Affiche une forme simple translucide manipulable au gizmo (ajout, soustraction ou nouvelle pièce). */
+  function setShapeGhost(spec, mode = "translate", onChange = null) {
+    if (!asm || !L) return;
+    const { THREE } = L;
+    if (!asm.ghost) {
+      const geo = buildGhostGeometry(spec);
+      const mat = new THREE.MeshStandardMaterial({ color: 0x7fd4ff, transparent: true, opacity: 0.42, roughness: 0.45, metalness: 0.1, depthWrite: false, side: THREE.DoubleSide });
+      const mesh = new THREE.Mesh(geo, mat);
+      const edges = new THREE.LineSegments(new THREE.EdgesGeometry(geo, 22), new THREE.LineBasicMaterial({ color: 0x7fd4ff }));
+      const group = new THREE.Group();
+      group.add(mesh, edges);
+      group.userData = { mesh, edges, geomSig: JSON.stringify([spec.forme, spec.params]) };
+      scene.add(group);
+      asm.ghost = group;
+    }
+    asm.onGhostChange = onChange;
+    applyGhostStyle(spec);
+    placeWrapper(asm.ghost, { position: spec.position || [0, 0, 0], rotation: spec.rotation || [0, 0, 0], echelle: spec.echelle || [1, 1, 1] });
+    const g = ensureGizmo();
+    if (g && !texDrag) { g.attach(asm.ghost); g.setMode(mode); }
+    requestRender();
+  }
+
+  function updateShapeGhost(spec, mode) {
+    if (!asm?.ghost || !L) return;
+    applyGhostStyle(spec);
+    if (!asm.gizmo?.dragging) placeWrapper(asm.ghost, { position: spec.position || [0, 0, 0], rotation: spec.rotation || [0, 0, 0], echelle: spec.echelle || [1, 1, 1] });
+    if (mode && asm.gizmo) asm.gizmo.setMode(mode);
+    requestRender();
+  }
+
+  function clearShapeGhost() {
+    if (!asm?.ghost) return;
+    if (asm.gizmo && asm.gizmo.object === asm.ghost) asm.gizmo.detach();
+    scene.remove(asm.ghost);
+    disposeObject(asm.ghost);
+    asm.ghost = null;
+    asm.onGhostChange = null;
+    if (asm.sels.length) select(asm.sels, asm.gizmo?.mode ?? "translate");
+    requestRender();
+  }
+
+  function selectionCenter(ids) {
+    if (!asm || !L) return [0, 0, 0];
+    const { THREE } = L;
+    const box = new THREE.Box3();
+    const list = (ids?.length ? ids : [...asm.wrappers.keys()]).map((id) => asm.wrappers.get(id)).filter(Boolean);
+    for (const w of list) box.expandByObject(w);
+    if (box.isEmpty()) return [0, 0, 0];
+    const c = box.getCenter(new THREE.Vector3());
+    return [c.x, c.y, c.z].map((v) => Math.round(v * 100) / 100);
+  }
+
   function clearAssembly() {
     if (!asm) return;
     if (asm.gizmo) { asm.gizmo.detach(); scene.remove(asm.gizmo.getHelper()); asm.gizmo.dispose(); }
-    if (asm.box) { scene.remove(asm.box); asm.box.geometry.dispose(); asm.box.material.dispose(); }
+    for (const b of asm.boxes) { scene.remove(b); b.geometry.dispose(); b.material.dispose(); }
+    if (asm.pivot) scene.remove(asm.pivot);
+    if (asm.ghost) { scene.remove(asm.ghost); disposeObject(asm.ghost); }
     asm = null;
   }
 
@@ -691,7 +875,8 @@ export function viewer3d({ label = "", onInfo, onPick, onTransform } = {}) {
     texGrab = null;
     if (controls) { controls.enableZoom = !opts; controls.enabled = true; }
     if (opts && asm?.gizmo) asm.gizmo.detach();
-    else if (!opts && asm?.sel && asm.gizmo) asm.gizmo.attach(asm.wrappers.get(asm.sel));
+    else if (!opts && asm?.ghost && asm.gizmo) asm.gizmo.attach(asm.ghost);
+    else if (!opts && asm?.sels?.length) select(asm.sels, asm.gizmo?.mode ?? "translate");
     host.style.cursor = opts ? "grab" : "";
     requestRender();
   }
@@ -753,7 +938,7 @@ export function viewer3d({ label = "", onInfo, onPick, onTransform } = {}) {
     down = null;
     if (moved > 4) return;
     const p = pick(e.clientX, e.clientY);
-    onPick(p ? { placement: p.placement, piece: p.piece, materiau: p.materiau } : null);
+    onPick(p ? { placement: p.placement, piece: p.piece, materiau: p.materiau } : null, { shift: e.shiftKey, ctrl: e.ctrlKey || e.metaKey });
   });
 
   /** Image PNG de la vue courante (Blob). */
@@ -781,7 +966,8 @@ export function viewer3d({ label = "", onInfo, onPick, onTransform } = {}) {
   }
 
   const api = {
-    el, load, loadTexture, loadAssembly, materialsOf, allMaterials, highlight, pick, setTextureDrag, select, setGizmoMode, capture, destroy, fit, mode: "3d",
+    el, load, loadTexture, loadAssembly, materialsOf, allMaterials, highlight, pick, setTextureDrag, select, setGizmoMode,
+    setShapeGhost, updateShapeGhost, clearShapeGhost, selectionCenter, capture, destroy, fit, mode: "3d",
     get info() { return info; },
     setLabel(t) { labelEl.textContent = t; labelEl.hidden = !t; },
     /** Lie deux visionneuses : tourner l'une tourne l'autre (comparaison A/B). */

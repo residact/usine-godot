@@ -2,12 +2,13 @@
 // font le travail ouvert (écrire le code, relire, planifier). Chaque run avance par phases enregistrées dans la base
 // durable : un redémarrage reprend chaque run à sa phase, et retrouve ses conversations par requestId.
 import { EventEmitter } from "node:events";
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { type AssembleArgs, type Assemblage, type Atelier, AtelierDoc, type AtelierVersion, type MateriauArgs, type PlacementArgs, PRINCIPAL, pieceOf, type ProposeArgs, type ReferencesArgs, type CompareArgs, type EbaucherArgs, type GenererArgs, type ToolOutput } from "./atelier.ts";
 import { type Comparaison, compareGlb, renderGlb, VUES } from "./apercu.ts";
 import { bulleSculta, bulleSurSculta, type Contours, exprPiece, loftSculta, plaqueSculta, revolutionSculta, tableau } from "./silhouettes.ts";
 import { ebauche } from "./ebauche.ts";
-import { assembleGlb, assemblyBox, glbMaterials, hexToLinear, type Reglage, type Vec3 } from "./gltf.ts";
+import { assembleGlb, assemblyBox, bakeGlbTransform, glbMaterials, hexToLinear, invMat4, mul, quatXYZ, trs, type Reglage, type Vec3 } from "./gltf.ts";
+import { buildPrimitiveGlb, csgGlb, simplifyGlbFile, type FormeKind, type FormeParams } from "./sculpt.ts";
 import { createHash } from "node:crypto";
 import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
@@ -18,7 +19,7 @@ import { type AgentKit, type AgentSpec, createAgentKit } from "./agents.ts";
 import {
   answersMessage, type AssetRequest, assetsMessage, type ConceptionHost, conceptionProblems, initialProject, type Phase, ProjectDoc, type ProjectState, sectionStatus,
 } from "./conception.ts";
-import { Git } from "./git.ts";
+import { Git, type SnapshotInfo } from "./git.ts";
 import { applyLocalModels, createLocalModels, type ModelStatus, PROVIDER, probeModels } from "./llm.ts";
 import type { MutableModels } from "@earendil-works/pi-ai/models";
 import YAML from "yaml";
@@ -83,6 +84,8 @@ function silhouettesSculta(res: Comparaison): string | null {
 function slugPiece(s: string): string {
   return s.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9_-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 40);
 }
+
+const MAX_ENGINE_RETRIES = 6;
 
 export class Factory extends EventEmitter {
   harness!: Harness;
@@ -1479,16 +1482,35 @@ export class Factory extends EventEmitter {
         : "") +
       `\n${this.ticketForAgent(t)}\n${this.skillsBrief(t)}\nTu as terminé quand run_check passe. Termine par l'outil rapport.`;
     const n = r.resumes ?? 0;
-    this.event(t.id, "ouvrier", "info", n ? `ouvrier : reprise après pause (conversation ${r.worker.conversationId})` : `ouvrier au travail (conversation ${r.worker.conversationId})`);
+    this.event(t.id, "ouvrier", "info", n ? `ouvrier : reprise (conversation ${r.worker.conversationId})` : `ouvrier au travail (conversation ${r.worker.conversationId})`);
     r.workerOutcome = n
       ? await this.ask(
           r.worker.conversationId!,
-          "L'usine était en pause : ton tour a été interrompu. Tes fichiers sont intacts. Reprends exactement où tu en étais, puis termine comme prévu (run_check, puis rapport).",
+          "Ton tour précédent a été interrompu. Tes fichiers sont intacts. Reprends exactement où tu en étais, puis termine comme prévu (run_check, puis rapport).",
           `run:${r.id}:travail:reprise${n}`,
           this.m.factory.workerTimeoutMin * 60_000,
         )
       : await this.ask(r.worker.conversationId!, brief, `run:${r.id}:travail`, this.m.factory.workerTimeoutMin * 60_000);
+    // Panne du moteur du modèle (RAM critique, GPU perdu, crash) : l'ouvrier n'a rien pu faire, ce n'est pas sa faute.
+    // On attend que le moteur revienne puis on redemande dans la même conversation, sans consommer de tentative.
+    while (!r.stopRequested && !this.settings.paused && r.workerOutcome?.startsWith("unanswered") && (r.engineRetries ?? 0) < MAX_ENGINE_RETRIES) {
+      const k = (r.engineRetries ?? 0) + 1;
+      r.engineRetries = k;
+      await this.saveRun(r);
+      const waitS = Math.min(60 * k, 300);
+      this.event(t.id, "ouvrier", "warn", `moteur du modèle en panne (${r.workerOutcome}) : nouvel essai ${k}/${MAX_ENGINE_RETRIES} dans ${waitS} s, sans compter de tentative`);
+      for (let i = 0; i < waitS && !r.stopRequested && !this.settings.paused; i++) await new Promise((res) => setTimeout(res, 1000));
+      if (r.stopRequested || this.settings.paused) break;
+      r.workerOutcome = await this.ask(
+        r.worker.conversationId!,
+        "Le moteur du modèle était tombé : ton tour a été interrompu avant d'aboutir. Tes fichiers sont intacts. Reprends le travail du ticket, puis termine (run_check, puis rapport).",
+        `run:${r.id}:travail:moteur${k}`,
+        this.m.factory.workerTimeoutMin * 60_000,
+      );
+    }
     if (r.stopRequested) return;
+    if (r.workerOutcome?.startsWith("unanswered") && !this.settings.paused)
+      return this.factoryError(r, `Le moteur du modèle n'a pas répondu après ${MAX_ENGINE_RETRIES} relances (${r.workerOutcome}) — vérifie la RAM/le GPU, puis « Relancer ».`);
     if (this.settings.paused && r.workerOutcome?.startsWith("unanswered")) {
       // Interrompu par la pause : on reste en phase « travail », la reprise continuera la même conversation.
       r.resumes = Math.max(r.resumes ?? 0, n + 1);
@@ -1687,7 +1709,9 @@ export class Factory extends EventEmitter {
    * passe « bloque » pour l'humain (le relancer après correction), sans boucler ni déranger le pilote.
    */
   private async factoryError(r: Run, error: string) {
+    const failedPhase = r.phase;
     r.feedback = null;
+    r.resumePhase = failedPhase !== "fini" && failedPhase !== "echec" ? failedPhase : null;
     await this.finish(r, "ko", error);
     const t = this.tickets.get(r.ticketId);
     if (!t) return;
@@ -1696,6 +1720,7 @@ export class Factory extends EventEmitter {
 
   private async fail(r: Run, error: string, feedback: string | null, noCharge = false, keepWorktree = true) {
     r.feedback = feedback;
+    r.resumePhase = null;
     await this.finish(r, "ko", error);
     const t = this.tickets.get(r.ticketId);
     if (!t) return;
@@ -1767,6 +1792,149 @@ export class Factory extends EventEmitter {
     }
   }
 
+  private canResumeRun(t: Ticket, r: Run): boolean {
+    if (t.status !== "bloque" || r.status !== "ko") return false;
+    if (!r.resumePhase || r.resumePhase === "preparation" || r.resumePhase === "fini" || r.resumePhase === "echec") return false;
+    const wtRoot = resolve(this.m.factory.worktrees) + "/";
+    return !!r.worktree && resolve(r.worktree).startsWith(wtRoot) && existsSync(r.worktree);
+  }
+
+  /** Reprend un run interrompu par une erreur de l'usine à la phase exacte où il a échoué, sans refaire le travail déjà validé. */
+  private async resumeRun(t: Ticket, r: Run, note: string | null) {
+    const phase = r.resumePhase!;
+    r.resumePhase = null;
+    r.status = "running";
+    r.phase = phase;
+    r.endedAt = null;
+    r.error = null;
+    r.stopRequested = false;
+    r.paused = false;
+    r.phaseTimes[phase] = Date.now();
+    if (phase === "travail") {
+      r.engineRetries = 0;
+      r.workerOutcome = null;
+      if (r.worker.conversationId) r.resumes = (r.resumes ?? 0) + 1;
+    } else if (phase === "relecture") {
+      r.reviews = r.reviews.filter((x) => x.status === "done");
+    }
+    const status = phase === "travail" ? "en_cours" : phase === "controles" ? "verification" : "revue";
+    this.tickets.update(
+      t.id,
+      { status, assignee: "ouvrier", attempts: Math.max(t.attempts, r.attempt) },
+      "humain",
+      note ?? `repris à l'étape « ${phase} »`,
+    );
+    await this.saveRun(r);
+    this.event(t.id, "run", "info", `${r.id} repris à l'étape « ${phase} »`);
+    void this.drive(r.id);
+  }
+
+  // ================================================================ snapshots & rollback
+
+  async listSnapshots(): Promise<{ head: string; branch: string; dirty: string[]; snapshots: SnapshotInfo[] }> {
+    const [head, branch, dirty, snapshots] = await Promise.all([
+      this.git.head(),
+      this.git.branch(),
+      this.git.dirtyOutsideTickets(),
+      this.git.listSnapshots(),
+    ]);
+    return { head, branch, dirty, snapshots };
+  }
+
+  /** Crée un snapshot (tag git annoté snap/*) de l'état courant du jeu et des tickets. */
+  async createSnapshot(name: string, note = ""): Promise<SnapshotInfo> {
+    const label = name.trim();
+    if (!label) throw new Error("Nom du snapshot obligatoire.");
+    return this.mainLock.lock(async () => {
+      let dirty = await this.git.dirtyOutsideTickets();
+      const assets = dirty.filter((f) => f.startsWith("assets_utilisateur/"));
+      if (assets.length) {
+        await this.git.commitPaths(assets, `assets : ${assets.length} fichier(s) fourni(s) par l'humain`);
+        dirty = await this.git.dirtyOutsideTickets();
+      }
+      if (dirty.length)
+        throw new Error(`La branche principale a des changements non commités (${dirty.slice(0, 5).join(", ")}) : commite-les ou annule-les avant de créer un snapshot.`);
+      await this.git.commitTickets(`tickets : snapshot « ${label} »`);
+      const snap = await this.git.createSnapshot(label, note);
+      this.event(null, "snapshot", "ok", `snapshot créé : ${snap.name} (${snap.tag})`);
+      this.emitChanged();
+      return snap;
+    });
+  }
+
+  /**
+   * Revient sur un snapshot (tag git snap/*) : code du jeu, docs et tickets/.
+   * Met l'usine en pause, arrête les runs en cours, crée une sauvegarde automatique avant de reculer,
+   * réinitialise la branche principale, recharge les tickets et réimporte Godot.
+   */
+  async rollbackSnapshot(tag: string): Promise<{ rolledBackTo: SnapshotInfo; backup: SnapshotInfo | null; tickets: number }> {
+    return this.mainLock.lock(async () => {
+      const existing = await this.git.listSnapshots();
+      const target = existing.find((s) => s.tag === tag);
+      if (!target) throw new Error(`Snapshot introuvable : ${tag}`);
+      let dirty = await this.git.dirtyOutsideTickets();
+      const assets = dirty.filter((f) => f.startsWith("assets_utilisateur/"));
+      if (assets.length) {
+        await this.git.commitPaths(assets, `assets : ${assets.length} fichier(s) fourni(s) par l'humain`);
+        dirty = await this.git.dirtyOutsideTickets();
+      }
+      if (dirty.length)
+        throw new Error(`Changements non commités hors tickets (${dirty.slice(0, 5).join(", ")}) : commite-les ou annule-les avant le rollback.`);
+
+      if (!this.settings.paused) {
+        this.settings.paused = true;
+        await this.saveSettings();
+      }
+      const active = this.allRuns().filter((r) => r.status === "running");
+      for (const r of active) {
+        await this.stop(r.ticketId);
+        if (!this.driving.has(r.id)) await this.finish(r, "aborted", `arrêté par rollback vers ${tag}`);
+      }
+      // Laisse brièvement les boucles drive() en cours enregistrer leur arrêt.
+      for (let i = 0; i < 20 && active.some((r) => this.driving.has(r.id)); i++) await sleep(100);
+
+      await this.git.commitTickets(`tickets : avant rollback vers ${tag}`);
+      let backup: SnapshotInfo | null = null;
+      const before = await this.git.listSnapshots();
+      if (!before.some((s) => s.isCurrent))
+        backup = await this.git.createSnapshot(`Avant rollback vers ${target.name}`, `Sauvegarde automatique avant retour sur ${tag}`, true);
+
+      await this.git.clearTicketWorktrees();
+      await this.git.rollbackToSnapshot(tag);
+      this.tickets.reload();
+
+      // Aucun run n'est actif après un rollback : les tickets figés « dans l'usine » au moment du snapshot repassent « pret ».
+      for (const t of this.tickets.list())
+        if (FACTORY_STATUSES.includes(t.status)) this.tickets.update(t.id, { status: "pret", assignee: null }, "usine", `rollback vers ${tag}`);
+
+      // Resynchronise les jalons durables avec les tickets revenus du snapshot.
+      for (const ms of this.m.tickets.milestones) {
+        const gate = this.milestones.get(ms.id);
+        if (!gate) continue;
+        const work = this.tickets.list().filter((t) => t.milestone === ms.id && !NOT_WORK.includes(t.type));
+        const hasActive = work.some((t) => t.status !== "brouillon");
+        const t = gate.ticketId ? this.tickets.get(gate.ticketId) : undefined;
+        if (!t) await this.saveMilestone({ id: ms.id, status: hasActive ? "en_cours" : "a_venir", ticketId: null });
+        else if (t.status === "termine") { if (gate.status !== "valide") await this.saveMilestone({ ...gate, status: "valide" }); }
+        else if (t.status === "test_humain") { if (gate.status !== "test_humain") await this.saveMilestone({ ...gate, status: "test_humain" }); }
+        else await this.saveMilestone({ id: ms.id, status: hasActive ? "en_cours" : "a_venir", ticketId: null });
+      }
+
+      await this.refreshMainImport();
+      this.event(null, "snapshot", "warn", `rollback vers « ${target.name} » (${tag}) — usine mise en pause`);
+      this.emitChanged();
+      return { rolledBackTo: target, backup, tickets: this.tickets.list().length };
+    });
+  }
+
+  async deleteSnapshot(tag: string) {
+    await this.mainLock.lock(async () => {
+      await this.git.deleteSnapshot(tag);
+      this.event(null, "snapshot", "info", `snapshot supprimé : ${tag}`);
+      this.emitChanged();
+    });
+  }
+
   // ================================================================ actions humaines
 
   async action(ticketId: string, action: string, note: string | null) {
@@ -1776,10 +1944,16 @@ export class Factory extends EventEmitter {
         if (!this.activeRunOf(t.id)) throw new Error("Ce ticket n'est pas dans l'usine.");
         await this.stop(t.id);
         return;
-      case "relancer":
+      case "relancer": {
         if (this.activeRunOf(t.id)) throw new Error("Ce ticket est déjà dans l'usine.");
+        const last = this.runsOf(t.id)[0];
+        if (last && this.canResumeRun(t, last)) {
+          await this.resumeRun(t, last, note);
+          return;
+        }
         this.tickets.update(t.id, { status: "pret", attempts: 0 }, "humain", note ?? "relancé");
         return;
+      }
       case "abandonner":
         if (this.activeRunOf(t.id)) await this.stop(t.id);
         this.tickets.update(t.id, { status: "abandonne" }, "humain", note ?? undefined);
@@ -2599,17 +2773,227 @@ export class Factory extends EventEmitter {
     return a;
   }
 
+  private addAtelierGlbVersion(a: Atelier, piece: string, glb: Buffer, note: string): AtelierVersion {
+    const n = a.versions.length + 1;
+    const dir = join(this.m.factory.data, "atelier", a.id, `v${n}`);
+    mkdirSync(dir, { recursive: true });
+    const dest = join(dir, `${piece}.glb`);
+    writeFileSync(dest, glb);
+    const before = new Set(a.versions.map(pieceOf));
+    const v: AtelierVersion = {
+      n,
+      ...(piece !== PRINCIPAL ? { piece } : {}),
+      fichier: relative(this.m.root, dest),
+      source: null,
+      apercu: null,
+      note,
+      at: Date.now(),
+    };
+    a.versions.push(v);
+    if (!a.assemblage && before.size && !before.has(piece)) {
+      const as = this.assemblageOf(a);
+      for (const x of before) as.placements.push({ id: `${x}-1`, piece: x, position: [0, 0, 0], rotation: [0, 0, 0], echelle: [1, 1, 1] });
+    }
+    if (a.assemblage?.versions) delete a.assemblage.versions[piece];
+    return v;
+  }
+
+  private renumberPlacements(a: Atelier) {
+    const as = this.assemblageOf(a);
+    const count = new Map<string, number>();
+    as.placements = as.placements.map((p) => {
+      const k = (count.get(p.piece) ?? 0) + 1;
+      count.set(p.piece, k);
+      return { ...p, id: `${p.piece}-${k}` };
+    });
+  }
+
+  /**
+   * Crée une forme simple (nouvelle sous-partie) ou l'ajoute / la soustrait (CSG) à une ou plusieurs sous-parties.
+   */
+  async atelierForme(
+    id: string,
+    req: {
+      mode: "nouvelle" | "ajouter" | "supprimer";
+      nom?: string;
+      forme: FormeKind;
+      params: FormeParams;
+      position?: Vec3;
+      rotation?: Vec3;
+      echelle?: Vec3;
+      couleur?: string;
+      materiau?: string;
+      cibles?: string[];
+      piece?: string;
+    },
+  ) {
+    const a = this.getAtelier(id);
+    if (a.statut !== "en_cours") throw new Error(`Atelier ${id} : ${a.statut}`);
+    const vec = (v: number[] | undefined, def: Vec3, what: string): Vec3 => {
+      if (v === undefined) return def;
+      if (!Array.isArray(v) || v.length !== 3 || v.some((c) => typeof c !== "number" || !Number.isFinite(c)))
+        throw new Error(`${what} : trois nombres attendus [x, y, z]`);
+      return [v[0]!, v[1]!, v[2]!];
+    };
+    const position = vec(req.position, [0, 0, 0], "position");
+    const rotation = vec(req.rotation, [0, 0, 0], "rotation");
+    const echelle = vec(req.echelle, [1, 1, 1], "échelle");
+    if (echelle.some((c) => Math.abs(c) < 1e-4)) throw new Error("échelle : aucune composante nulle");
+
+    const shapeGlb = await buildPrimitiveGlb({ forme: req.forme, params: req.params, couleur: req.couleur, materiau: req.materiau });
+
+    if (req.mode === "nouvelle") {
+      const baseSlug = (req.nom ?? req.forme).toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^a-z0-9_-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 32) || req.forme;
+      const usedPieces = new Set(a.versions.map(pieceOf));
+      let piece = baseSlug;
+      for (let i = 2; usedPieces.has(piece); i++) piece = `${baseSlug}_${i}`;
+      const hadAsm = !!a.assemblage;
+      this.addAtelierGlbVersion(a, piece, shapeGlb, `Forme simple ajoutée par l'humain (${req.forme})`);
+      const as = this.assemblageOf(a);
+      if (!hadAsm && as.placements.length === 0) {
+        for (const p of usedPieces) as.placements.push({ id: `${p}-1`, piece: p, position: [0, 0, 0], rotation: [0, 0, 0], echelle: [1, 1, 1] });
+      }
+      as.placements.push({ id: `${piece}-1`, piece, position, rotation, echelle });
+      this.renumberPlacements(a);
+      as.parHumain = true;
+      await this.rebuildAssemblage(a);
+      await this.saveAtelier(a);
+      this.event(null, "atelier", "info", `atelier ${a.id} : nouvelle sous-partie « ${piece} » (${req.forme})`);
+      return a;
+    }
+
+    if (req.mode !== "ajouter" && req.mode !== "supprimer") throw new Error(`Mode de forme inconnu : ${String(req.mode)}`);
+    const op = req.mode === "ajouter" ? "add" : "cut";
+    const as = this.assemblageOf(a);
+    const targets = new Map<string, Vec3[]>();
+    if (req.cibles?.length) {
+      for (const pid of req.cibles) {
+        const pl = as.placements.find((x) => x.id === pid);
+        if (!pl) throw new Error(`Sous-partie introuvable : ${pid}`);
+        if (!targets.has(pl.piece)) targets.set(pl.piece, [pl.position, pl.rotation, pl.echelle]);
+      }
+    } else if (req.piece) {
+      const pl = as.placements.find((x) => x.piece === req.piece);
+      targets.set(req.piece, pl ? [pl.position, pl.rotation, pl.echelle] : [[0, 0, 0], [0, 0, 0], [1, 1, 1]]);
+    }
+    if (!targets.size) throw new Error("Choisis au moins une sous-partie cible.");
+
+    const mShape = trs(position, quatXYZ(rotation), echelle);
+    for (const [piece, [pos, rot, scl]] of targets) {
+      const v = this.pieceVersion(a, piece);
+      if (!v || !/\.glb$/i.test(v.fichier)) throw new Error(`La pièce « ${piece} » n'est pas un modèle .glb.`);
+      const baseGlb = readFileSync(join(this.m.root, v.fichier));
+      const mTarget = trs(pos, quatXYZ(rot), scl);
+      const mLocal = mul(invMat4(mTarget), mShape);
+      const localTool = bakeGlbTransform(shapeGlb, mLocal);
+      const resGlb = await csgGlb(baseGlb, localTool, op);
+      this.addAtelierGlbVersion(
+        a,
+        piece,
+        resGlb,
+        `${req.mode === "ajouter" ? "Ajout" : "Soustraction"} de forme (${req.forme}) par l'humain`,
+      );
+    }
+    if (!as.placements.length) {
+      for (const piece of targets.keys()) as.placements.push({ id: `${piece}-1`, piece, position: [0, 0, 0], rotation: [0, 0, 0], echelle: [1, 1, 1] });
+      this.renumberPlacements(a);
+    }
+    as.parHumain = true;
+    await this.rebuildAssemblage(a);
+    await this.saveAtelier(a);
+    this.event(null, "atelier", "info", `atelier ${a.id} : forme ${req.forme} (${req.mode}) appliquée sur ${[...targets.keys()].join(", ")}`);
+    return a;
+  }
+
+  /** Fusionne (add) ou découpe (cut) une sous-partie cible avec une autre sous-partie de l'assemblage. */
+  async atelierBooleen(id: string, req: { op: "add" | "cut"; cibleId: string; outilId: string; retirerOutil?: boolean }) {
+    const a = this.getAtelier(id);
+    if (a.statut !== "en_cours") throw new Error(`Atelier ${id} : ${a.statut}`);
+    if (req.op !== "add" && req.op !== "cut") throw new Error(`Opération booléenne inconnue : ${String(req.op)}`);
+    if (!req.cibleId || !req.outilId || req.cibleId === req.outilId)
+      throw new Error("Sélectionne deux sous-parties distinctes (cible et outil).");
+    const as = this.assemblageOf(a);
+    const pA = as.placements.find((x) => x.id === req.cibleId);
+    const pB = as.placements.find((x) => x.id === req.outilId);
+    if (!pA || !pB) throw new Error("Sous-parties introuvables dans l'assemblage.");
+    const vA = this.pieceVersion(a, pA.piece);
+    const vB = this.pieceVersion(a, pB.piece);
+    if (!vA || !/\.glb$/i.test(vA.fichier) || !vB || !/\.glb$/i.test(vB.fichier))
+      throw new Error("Les deux sous-parties doivent être des modèles .glb.");
+    const glbA = readFileSync(join(this.m.root, vA.fichier));
+    const glbB = readFileSync(join(this.m.root, vB.fichier));
+    const mA = trs(pA.position, quatXYZ(pA.rotation), pA.echelle);
+    const mB = trs(pB.position, quatXYZ(pB.rotation), pB.echelle);
+    const mRel = mul(invMat4(mA), mB);
+    const bakedB = bakeGlbTransform(glbB, mRel);
+    const resGlb = await csgGlb(glbA, bakedB, req.op);
+    this.addAtelierGlbVersion(a, pA.piece, resGlb, `${req.op === "add" ? "Fusion" : "Découpe"} booléenne avec ${pB.id}`);
+    if (req.retirerOutil !== false) {
+      as.placements = as.placements.filter((x) => x.id !== pB.id);
+      this.renumberPlacements(a);
+    }
+    as.parHumain = true;
+    await this.rebuildAssemblage(a);
+    await this.saveAtelier(a);
+    this.event(null, "atelier", "info", `atelier ${a.id} : ${req.op === "add" ? "fusion" : "découpe"} ${pA.id} ← ${pB.id}`);
+    return a;
+  }
+
+  /** Prévisualise la simplification de maillage (gltfpack) avant validation de l'atelier. */
+  async previewSimplifyAtelier(id: string, req: { version: number | null; ratio: number; agressif?: boolean }) {
+    const a = this.getAtelier(id);
+    let srcRel: string | null = null;
+    if (req.version === null && a.assemblage?.placements.length) {
+      if (!a.assemblage.fichier || !existsSync(join(this.m.root, a.assemblage.fichier))) await this.rebuildAssemblage(a);
+      srcRel = a.assemblage.fichier;
+    } else {
+      const v = req.version ? a.versions.find((x) => x.n === req.version) : a.versions.at(-1);
+      srcRel = v?.fichier ?? null;
+    }
+    if (!srcRel || !/\.glb$/i.test(srcRel)) throw new Error("Aucun modèle .glb à simplifier.");
+    const inAbs = join(this.m.root, srcRel);
+    const outAbs = join(this.m.factory.data, "atelier", a.id, "assemblage", "simplifie-apercu.glb");
+    const stats = await simplifyGlbFile(inAbs, outAbs, { ratio: req.ratio, agressif: req.agressif, projectRoot: this.m.root });
+    return { ...stats, fichier: relative(this.m.root, outAbs), source: srcRel };
+  }
+
+  /** Simplifie un .glb déjà dans le dépôt du jeu (prévisualisation ou application + commit). */
+  async simplifyAsset(relPath: string, opts: { ratio: number; agressif?: boolean; preview?: boolean }) {
+    if (!relPath || relPath.includes("..") || relPath.startsWith("/")) throw new Error(`Chemin invalide : ${relPath}`);
+    if (!/^(game|assets_utilisateur)\//.test(relPath) || !/\.glb$/i.test(relPath))
+      throw new Error("Seuls les fichiers .glb sous game/ ou assets_utilisateur/ peuvent être simplifiés.");
+    const inAbs = join(this.m.root, relPath);
+    if (!existsSync(inAbs)) throw new Error(`Asset introuvable : ${relPath}`);
+    if (opts.preview) {
+      const outAbs = join(this.m.factory.data, "cache", "simplifier-apercu.glb");
+      const stats = await simplifyGlbFile(inAbs, outAbs, { ratio: opts.ratio, agressif: opts.agressif, projectRoot: this.m.root });
+      return { ...stats, fichier: relative(this.m.root, outAbs) };
+    }
+    return this.mainLock.lock(async () => {
+      const tmpAbs = `${inAbs}.tmp-simp.glb`;
+      const stats = await simplifyGlbFile(inAbs, tmpAbs, { ratio: opts.ratio, agressif: opts.agressif, projectRoot: this.m.root });
+      renameSync(tmpAbs, inAbs);
+      await this.git.commitPaths(
+        [relPath],
+        `assets : simplification maillage ${basename(relPath)} (${stats.before.triangles} → ${stats.after.triangles} triangles)`,
+      );
+      this.event(null, "assets", "ok", `${basename(relPath)} simplifié : ${stats.before.triangles} → ${stats.after.triangles} triangles`);
+      this.emitChanged();
+      return { ...stats, path: relPath };
+    });
+  }
+
   /**
    * L'humain valide une version (ou l'assemblage) : commitée dans assets_utilisateur/atelier/, puis un ticket l'intègre.
    * `n` null : l'assemblage s'il y en a un, sinon la dernière version.
    */
-  async validerAtelier(id: string, n: number | null, note: string | null) {
+  async validerAtelier(id: string, n: number | null, note: string | null, simplifier?: { ratio: number; agressif?: boolean } | null) {
     const a = this.getAtelier(id);
     if (a.statut !== "en_cours") throw new Error(`Atelier ${id} : ${a.statut}`);
     const slug = a.titre.toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40) || "asset";
     const destDir = join(this.m.root, "assets_utilisateur", "atelier", `${a.id}-${slug}`);
     const assemble = n === null && !!a.assemblage?.placements.length;
-    if (assemble) return this.validerAssemblage(a, slug, destDir, note);
+    if (assemble) return this.validerAssemblage(a, slug, destDir, note, simplifier);
     const v = n ? a.versions.find((x) => x.n === n) : a.versions.at(-1);
     if (!v) throw new Error("Aucune version à valider.");
     mkdirSync(destDir, { recursive: true });
@@ -2620,18 +3004,26 @@ export class Factory extends EventEmitter {
       copyFileSync(join(this.m.root, f), dest);
       copies.push(relative(this.m.root, dest));
     }
+    let simpNote = "";
+    const firstAbs = join(this.m.root, copies[0]!);
+    if (simplifier && simplifier.ratio < 1 && /\.glb$/i.test(firstAbs)) {
+      const tmp = `${firstAbs}.tmp-simp.glb`;
+      const { before, after } = await simplifyGlbFile(firstAbs, tmp, { ratio: simplifier.ratio, agressif: simplifier.agressif, projectRoot: this.m.root });
+      renameSync(tmp, firstAbs);
+      simpNote = ` Maillage simplifié à ${Math.round(simplifier.ratio * 100)} % (${before.triangles} → ${after.triangles} triangles, ${Math.round(before.bytes / 1024)} → ${Math.round(after.bytes / 1024)} Ko).`;
+    }
     await this.mainLock.lock(() => this.git.commitPaths(copies, `atelier ${a.id} : ${a.titre} (version ${v.n} validée)`));
     const fichier = copies[0];
     const source = v.source ? copies[1] : null;
     const label = a.assemblage ? `la version ${v.n} (pièce « ${pieceOf(v)} »)` : `la version ${v.n}`;
     return this.closeAtelier(a, v.n, note, copies, {
-      contexte: `L'humain a validé dans l'atelier ${a.id} ${label} de « ${a.titre} » (${a.kind}) : ${fichier}${source ? ` (source : ${source})` : ""}.`,
+      contexte: `L'humain a validé dans l'atelier ${a.id} ${label} de « ${a.titre} » (${a.kind}) : ${fichier}${source ? ` (source : ${source})` : ""}.${simpNote}`,
       fichier: fichier!, source,
     });
   }
 
   /** Validation de l'assemblage : pièces retenues, textures, .glb fusionné, description et rendu Godot. */
-  private async validerAssemblage(a: Atelier, slug: string, destDir: string, note: string | null) {
+  private async validerAssemblage(a: Atelier, slug: string, destDir: string, note: string | null, simplifier?: { ratio: number; agressif?: boolean } | null) {
     const as = a.assemblage!;
     await this.rebuildAssemblage(a);
     const renderErr = await this.renderAssemblage(a);
@@ -2640,6 +3032,14 @@ export class Factory extends EventEmitter {
     const copies: string[] = [];
     const copy = (from: string, to: string) => { copyFileSync(join(this.m.root, from), join(destDir, to)); copies.push(relative(this.m.root, join(destDir, to))); return to; };
     const glb = copy(as.fichier!, `${slug}.glb`);
+    let simpNote = "";
+    if (simplifier && simplifier.ratio < 1) {
+      const glbAbs = join(destDir, glb);
+      const tmp = `${glbAbs}.tmp-simp.glb`;
+      const { before, after } = await simplifyGlbFile(glbAbs, tmp, { ratio: simplifier.ratio, agressif: simplifier.agressif, projectRoot: this.m.root });
+      renameSync(tmp, glbAbs);
+      simpNote = ` Maillage simplifié à ${Math.round(simplifier.ratio * 100)} % (${before.triangles} → ${after.triangles} triangles, ${Math.round(before.bytes / 1024)} → ${Math.round(after.bytes / 1024)} Ko).`;
+    }
     if (!renderErr && as.apercu) copy(as.apercu, `${slug}.png`);
     const pieces: Record<string, { version: number; fichier: string; source: string | null }> = {};
     for (const piece of new Set(as.placements.map((p) => p.piece))) {
@@ -2667,7 +3067,7 @@ export class Factory extends EventEmitter {
     return this.closeAtelier(a, null, note, copies, {
       contexte:
         `L'humain a validé dans l'atelier ${a.id} l'ASSEMBLAGE de « ${a.titre} » : ${rel(glb)} (toutes les pièces fusionnées, ` +
-        `matières et textures incluses). Pièces séparées dans ${rel("pieces/")} (${Object.keys(pieces).join(", ")}), placements et ` +
+        `matières et textures incluses).${simpNote} Pièces séparées dans ${rel("pieces/")} (${Object.keys(pieces).join(", ")}), placements et ` +
         `réglages dans ${rel("assemblage.json")} — à utiliser seulement si une pièce doit bouger dans le jeu (train rétractable, tourelle…).`,
       fichier: rel(glb), source: null,
     });

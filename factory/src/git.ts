@@ -6,6 +6,30 @@ import type { Manifest } from "./manifest.ts";
 import { covered, run } from "./util.ts";
 import { expandVars } from "./manifest.ts";
 
+export interface SnapshotInfo {
+  tag: string;
+  name: string;
+  note: string;
+  commit: string;
+  shortCommit: string;
+  commitSubject: string;
+  createdAt: number;
+  isCurrent: boolean;
+  commitsAhead: number;
+  commitsBehind: number;
+  auto: boolean;
+}
+
+const SNAP_PREFIX = "snap/";
+const shQuote = (s: string) => `'${s.replace(/'/g, "'\\''")}'`;
+const slugify = (s: string) =>
+  s.toLowerCase().normalize("NFD").replace(/\p{Diacritic}/gu, "").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 36);
+const stampNow = () => {
+  const d = new Date();
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+};
+
 export class Git {
   constructor(private readonly m: Manifest) {}
 
@@ -177,5 +201,107 @@ export class Git {
     await this.git(`worktree remove --force ${JSON.stringify(this.worktreeDir(ticketId))}`);
     await this.git("worktree prune");
     if (deleteBranch) await this.git(`branch -D t/${ticketId}`);
+  }
+
+  /** Supprime tous les worktrees de tickets (et leurs branches t/*) avant un rollback. */
+  async clearTicketWorktrees() {
+    const wtRoot = resolve(this.m.factory.worktrees) + "/";
+    const list = (await this.git("worktree list --porcelain")).out;
+    for (const line of list.split("\n")) {
+      if (!line.startsWith("worktree ")) continue;
+      const dir = resolve(line.slice(9).trim());
+      if (dir.startsWith(wtRoot)) await this.git(`worktree remove --force ${JSON.stringify(dir)}`);
+    }
+    await this.git("worktree prune");
+    const branches = (await this.git("for-each-ref --format=%(refname:short) refs/heads/t/")).out
+      .split("\n")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const b of branches) await this.git(`branch -D ${JSON.stringify(b)}`);
+  }
+
+  private assertSnapTag(tag: string) {
+    if (!tag.startsWith(SNAP_PREFIX) || !/^snap\/[a-zA-Z0-9._/-]+$/.test(tag))
+      throw new Error(`Tag de snapshot invalide : ${tag}`);
+  }
+
+  /** Liste les snapshots (tags annotés snap/*) du plus récent au plus ancien. */
+  async listSnapshots(): Promise<SnapshotInfo[]> {
+    const head = (await this.git("rev-parse HEAD")).out.trim();
+    const raw = (
+      await this.git(
+        `for-each-ref --sort=-creatordate --format="%(refname:short)%00%(*objectname)%00%(objectname)%00%(creatordate:unix)%00%(contents)%01" refs/tags/${SNAP_PREFIX}`,
+      )
+    ).out;
+    if (!raw.trim()) return [];
+    const items: SnapshotInfo[] = [];
+    for (const rec of raw.split("\x01")) {
+      const cleaned = rec.replace(/^\n+/, "");
+      if (!cleaned) continue;
+      const parts = cleaned.split("\x00");
+      if (parts.length < 5) continue;
+      const [tag, deref, obj, unixStr, ...rest] = parts;
+      const commit = (deref || obj).trim();
+      if (!tag || !commit) continue;
+      const content = rest.join("\x00").trim();
+      const lines = content.split("\n");
+      const name = (lines[0] || tag.slice(SNAP_PREFIX.length)).trim();
+      const note = lines.slice(1).join("\n").trim();
+      const commitSubject = (await this.git(`log -1 --format=%s ${commit}`)).out.trim();
+      let commitsBehind = 0;
+      let commitsAhead = 0;
+      if (head && commit !== head) {
+        const lr = (await this.git(`rev-list --left-right --count ${commit}...${head}`)).out.trim().split(/\s+/);
+        commitsBehind = Number(lr[0]) || 0;
+        commitsAhead = Number(lr[1]) || 0;
+      }
+      items.push({
+        tag,
+        name,
+        note,
+        commit,
+        shortCommit: commit.slice(0, 7),
+        commitSubject,
+        createdAt: (Number(unixStr) || 0) * 1000,
+        isCurrent: !!head && commit === head,
+        commitsAhead,
+        commitsBehind,
+        auto: tag.startsWith(`${SNAP_PREFIX}auto-`),
+      });
+    }
+    return items;
+  }
+
+  /** Crée un tag git annoté snap/* sur le HEAD courant. */
+  async createSnapshot(name: string, note = "", auto = false): Promise<SnapshotInfo> {
+    const label = name.trim() || `Snapshot ${stampNow()}`;
+    const sl = slugify(label);
+    const base = `${SNAP_PREFIX}${auto ? "auto-" : ""}${stampNow()}${sl ? `-${sl}` : ""}`;
+    let tag = base;
+    for (let i = 2; (await this.git(`rev-parse --verify --quiet refs/tags/${tag}`)).code === 0; i++) tag = `${base}-${i}`;
+    const msg = note.trim() ? `${label}\n\n${note.trim()}` : label;
+    await this.ok(`tag -a ${shQuote(tag)} -m ${shQuote(msg)}`);
+    const all = await this.listSnapshots();
+    const found = all.find((s) => s.tag === tag);
+    if (!found) throw new Error(`Snapshot créé mais introuvable : ${tag}`);
+    return found;
+  }
+
+  /** Réinitialise la branche principale (code + tickets + docs) sur un tag snap/*. */
+  async rollbackToSnapshot(tag: string) {
+    this.assertSnapTag(tag);
+    if ((await this.git(`rev-parse --verify --quiet refs/tags/${tag}`)).code !== 0)
+      throw new Error(`Snapshot introuvable : ${tag}`);
+    await this.ok(`reset --hard ${JSON.stringify(tag)}`);
+    // Nettoie les fichiers non suivis (ex. nouveaux tickets créés après le snapshot) sans toucher aux dossiers locaux de l'usine.
+    await this.ok("clean -fd -e .usine -e .bin -e .cache -e game/.godot");
+  }
+
+  /** Supprime un tag snap/* (ne touche pas aux commits). */
+  async deleteSnapshot(tag: string) {
+    this.assertSnapTag(tag);
+    if ((await this.git(`rev-parse --verify --quiet refs/tags/${tag}`)).code !== 0)
+      throw new Error(`Snapshot introuvable : ${tag}`);
+    await this.ok(`tag -d ${JSON.stringify(tag)}`);
   }
 }

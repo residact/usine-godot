@@ -37,6 +37,7 @@ function runSummary(r: Run) {
     endedAt: r.endedAt,
     phaseTimes: r.phaseTimes,
     failedPhase: r.status === "running" || r.status === "ok" ? null : lastPhase(r),
+    resumePhase: r.status === "ko" ? (r.resumePhase ?? null) : null,
     branch: r.branch,
     worktree: r.worktree,
     worker: r.worker,
@@ -258,6 +259,18 @@ export function createServer(hub: Hub) {
     }),
   );
 
+  app.post(
+    "/api/assets/simplifier",
+    wrap(async (req) => {
+      const b = body(req);
+      const path = typeof b.path === "string" ? b.path.trim() : "";
+      const ratio = Number(b.ratio);
+      if (!path) throw new HttpError(400, "path manquant");
+      if (!Number.isFinite(ratio) || ratio < 0.05 || ratio > 1) throw new HttpError(400, "ratio entre 0.05 et 1 attendu");
+      return F().simplifyAsset(path, { ratio, agressif: !!b.agressif, preview: !!b.preview });
+    }),
+  );
+
   // --------------------------------------------------------------- atelier d'assets
   app.get("/api/ateliers", wrap(() => ({ ateliers: F().listAteliers() })));
   app.get("/api/ateliers/:id", wrap((req) => F().atelierView(String(req.params.id))));
@@ -290,7 +303,16 @@ export function createServer(hub: Hub) {
     "/api/ateliers/:id/valider",
     wrap(async (req) => {
       const b = body(req);
-      return F().validerAtelier(String(req.params.id), typeof b.version === "number" ? b.version : null, typeof b.note === "string" && b.note.trim() ? b.note.trim() : null);
+      const simpObj = b.simplifier && typeof b.simplifier === "object" ? (b.simplifier as Record<string, unknown>) : null;
+      const simplifier = simpObj && Number.isFinite(Number(simpObj.ratio))
+        ? { ratio: Number(simpObj.ratio), agressif: !!simpObj.agressif }
+        : null;
+      return F().validerAtelier(
+        String(req.params.id),
+        typeof b.version === "number" ? b.version : null,
+        typeof b.note === "string" && b.note.trim() ? b.note.trim() : null,
+        simplifier,
+      );
     }),
   );
   app.post("/api/ateliers/:id/abandonner", wrap(async (req) => F().abandonnerAtelier(String(req.params.id))));
@@ -315,6 +337,54 @@ export function createServer(hub: Hub) {
     }),
   );
   app.post("/api/ateliers/:id/apercu", wrap(async (req) => { await F().apercuAtelier(String(req.params.id)); return F().atelierView(String(req.params.id)); }));
+  app.post(
+    "/api/ateliers/:id/forme",
+    wrap(async (req) => {
+      const b = body(req);
+      const str = (v: unknown) => (typeof v === "string" ? v.trim() : "");
+      await F().atelierForme(String(req.params.id), {
+        mode: str(b.mode) as "nouvelle" | "ajouter" | "supprimer",
+        nom: str(b.nom) || undefined,
+        forme: str(b.forme) as "box" | "cyl" | "sphere" | "cone" | "torus" | "pipe",
+        params: (b.params && typeof b.params === "object" ? b.params : {}) as Record<string, number>,
+        position: b.position as [number, number, number] | undefined,
+        rotation: b.rotation as [number, number, number] | undefined,
+        echelle: b.echelle as [number, number, number] | undefined,
+        couleur: str(b.couleur) || undefined,
+        materiau: str(b.materiau) || undefined,
+        cibles: Array.isArray(b.cibles) ? b.cibles.filter((x): x is string => typeof x === "string") : undefined,
+        piece: str(b.piece) || undefined,
+      });
+      return F().atelierView(String(req.params.id));
+    }),
+  );
+  app.post(
+    "/api/ateliers/:id/booleen",
+    wrap(async (req) => {
+      const b = body(req);
+      const str = (v: unknown) => (typeof v === "string" ? v.trim() : "");
+      await F().atelierBooleen(String(req.params.id), {
+        op: str(b.op) as "add" | "cut",
+        cibleId: str(b.cibleId),
+        outilId: str(b.outilId),
+        retirerOutil: b.retirerOutil !== false,
+      });
+      return F().atelierView(String(req.params.id));
+    }),
+  );
+  app.post(
+    "/api/ateliers/:id/simplifier",
+    wrap(async (req) => {
+      const b = body(req);
+      const ratio = Number(b.ratio);
+      if (!Number.isFinite(ratio) || ratio < 0.05 || ratio > 1) throw new HttpError(400, "ratio entre 0.05 et 1 attendu");
+      return F().previewSimplifyAtelier(String(req.params.id), {
+        version: typeof b.version === "number" ? b.version : null,
+        ratio,
+        agressif: !!b.agressif,
+      });
+    }),
+  );
 
   // --------------------------------------------------------------- personnel (modèles, réflexion, limites)
   app.get("/api/staff", wrap(() => F().staffView()));
@@ -603,6 +673,43 @@ export function createServer(hub: Hub) {
       if (!Number.isInteger(n) || n < 1 || n > 8) throw new HttpError(400, "parallel : entier de 1 à 8");
       await F().setParallel(n);
       return factoryState();
+    }),
+  );
+
+  // --------------------------------------------------------------- snapshots & rollback
+  app.get(
+    "/api/snapshots",
+    wrap(() => F().listSnapshots()),
+  );
+
+  app.post(
+    "/api/snapshots",
+    wrap(async (req, res) => {
+      const b = body(req);
+      const name = typeof b.name === "string" ? b.name.trim() : "";
+      const note = typeof b.note === "string" ? b.note.trim() : "";
+      if (!name) throw new HttpError(400, "Nom du snapshot obligatoire");
+      res.status(201).json(await F().createSnapshot(name, note));
+    }),
+  );
+
+  app.post(
+    "/api/snapshots/rollback",
+    wrap(async (req) => {
+      const b = body(req);
+      const tag = typeof b.tag === "string" ? b.tag.trim() : "";
+      if (!tag) throw new HttpError(400, "Tag du snapshot obligatoire");
+      return F().rollbackSnapshot(tag);
+    }),
+  );
+
+  app.delete(
+    "/api/snapshots",
+    wrap(async (req) => {
+      const tag = String(req.query.tag ?? "").trim();
+      if (!tag) throw new HttpError(400, "Paramètre tag obligatoire");
+      await F().deleteSnapshot(tag);
+      return { ok: true };
     }),
   );
 

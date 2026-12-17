@@ -15,6 +15,7 @@ import { openContinueModal } from "./continue.js";
 import { mountAssets } from "./assets.js";
 import { mountAtelier } from "./atelier.js";
 import { mountMetrics } from "./metrics.js";
+import { mountSnapshots } from "./snapshots.js";
 
 const main = document.getElementById("main");
 const drawer = document.getElementById("drawer");
@@ -25,7 +26,7 @@ let panel = null;         // { id, view }
 let lastBaseHash = "#/tickets";
 let projectSwitch = null;
 let cyclePicker = null;
-const TABS = ["conception", "arbre", "tickets", "assets", "atelier", "usine", "pilote", "personnel", "conversation", "ticket"];
+const TABS = ["conception", "arbre", "tickets", "assets", "atelier", "snapshots", "usine", "pilote", "personnel", "conversation", "ticket"];
 /** Onglet allumé pour une vue qui n'a pas le sien. */
 const TAB_OF = { atelier: "assets", conversation: null };
 /** Onglets de la barre du haut : [clé, libellé, icône, infobulle]. */
@@ -34,6 +35,7 @@ const NAV = [
   ["arbre", "Arbre", "tree", "Vue en arbre du projet : jalons, epics, tickets"],
   ["tickets", "Tickets", "kanban", "Kanban des tickets"],
   ["assets", "Assets", "box", "Modèles, textures, sons du jeu ; ateliers de création avec un agent"],
+  ["snapshots", "Snapshots", "history", "Points de sauvegarde git du jeu et des tickets, rollback"],
   ["pilote", "Pilote", "chat", "Conversation avec le pilote"],
   ["usine", "Usine", "activity", "Tableau de bord de l'usine"],
   ["personnel", "Personnel", "users", "Modèles, réflexion et limites des agents"],
@@ -52,6 +54,7 @@ function mountBase(name, arg, query) {
     case "usine": return arg === "mesures" ? mountMetrics(main) : mountDashboard(main);
     case "assets": return mountAssets(main, { query });
     case "atelier": return mountAtelier(main, arg);
+    case "snapshots": return mountSnapshots(main);
     case "pilote": return mountPilot(main);
     case "arbre": return mountTree(main);
     case "personnel": return mountStaff(main);

@@ -1655,6 +1655,56 @@ app.post("/api/ateliers/:id/apercu", (req, res) => {
   a.assemblage.apercuRev = a.assemblage.rev;
   setTimeout(() => res.json(a), 1200);
 });
+app.post("/api/ateliers/:id/forme", (req, res) => {
+  const b = B();
+  const a = atelierById(b, req.params.id);
+  if (!a) return fail(res, 404, `Atelier introuvable : ${req.params.id}`);
+  const { mode = "nouvelle", nom, forme = "box", position = [0, 0, 0], rotation = [0, 0, 0], echelle = [1, 1, 1] } = req.body ?? {};
+  if (mode === "nouvelle") {
+    const piece = String(nom || forme).toLowerCase().replace(/[^a-z0-9_-]+/g, "_") || "forme";
+    const n = a.versions.length + 1;
+    const fichier = `.usine/atelier/${a.id}/v${n}/${piece}.glb`;
+    const sample = assetDefs(b).find((x) => extOf(x.path) === ".glb");
+    if (sample) atelierStore(b).files.set(fichier, () => sample.history[0].file());
+    a.versions.push({ n, piece, fichier, source: null, apercu: null, note: `Forme simple (${forme})`, at: Date.now() });
+    a.assemblage ??= { rev: 0, placements: [], versions: {}, materiaux: {}, fichier: null, apercu: null, apercuRev: 0, parHumain: true };
+    a.assemblage.placements.push({ id: `${piece}-1`, piece, position, rotation, echelle });
+    a.assemblage.rev++;
+  }
+  a.updatedAt = Date.now();
+  changed();
+  res.json(a);
+});
+app.post("/api/ateliers/:id/booleen", (req, res) => {
+  const a = atelierById(B(), req.params.id);
+  if (!a?.assemblage) return fail(res, 404, "Pas d'assemblage");
+  const { cibleId, outilId, retirerOutil = true } = req.body ?? {};
+  if (retirerOutil && outilId) a.assemblage.placements = a.assemblage.placements.filter((p: Any) => p.id !== outilId);
+  a.assemblage.rev++;
+  a.updatedAt = Date.now();
+  changed();
+  res.json(a);
+});
+app.post("/api/ateliers/:id/simplifier", (req, res) => {
+  const a = atelierById(B(), req.params.id);
+  if (!a) return fail(res, 404, `Atelier introuvable : ${req.params.id}`);
+  const ratio = Math.max(0.05, Math.min(1, Number(req.body?.ratio) || 0.5));
+  const v = a.versions.at(-1);
+  const before = { triangles: 10784, vertices: 9040, bytes: 285104, materials: 5 };
+  const after = { triangles: Math.round(before.triangles * ratio), vertices: Math.round(before.vertices * ratio), bytes: Math.round(before.bytes * ratio), materials: 5 };
+  res.json({ before, after, fichier: v?.fichier ?? "", source: v?.fichier ?? "" });
+});
+app.post("/api/assets/simplifier", (req, res) => {
+  const b = B();
+  const path = String(req.body?.path ?? "");
+  const ratio = Math.max(0.05, Math.min(1, Number(req.body?.ratio) || 0.5));
+  const before = { triangles: 10784, vertices: 9040, bytes: 285104, materials: 5 };
+  const after = { triangles: Math.round(before.triangles * ratio), vertices: Math.round(before.vertices * ratio), bytes: Math.round(before.bytes * ratio), materials: 5 };
+  if (req.body?.preview) return res.json({ before, after, fichier: path });
+  addEvent(null, "assets", "ok", `${path.split("/").pop()} simplifié : ${before.triangles} → ${after.triangles} triangles`, b);
+  changed();
+  res.json({ before, after, path });
+});
 
 /** Fichiers servis par /api/files en plus des documents : assets du jeu et versions d'atelier. */
 function assetFile(b: Bundle, p: string): Blob_ | null {
@@ -1663,6 +1713,75 @@ function assetFile(b: Bundle, p: string): Blob_ | null {
   const d = assetDef(b, p);
   return d && FILE_TYPES[extOf(p)] ? d.history[0].file() : null;
 }
+
+/* ----- Snapshots (maquette) ----- */
+const mockSnapshots = [
+  {
+    tag: "snap/20261217-101500-fin-m1-stable",
+    name: "Fin M1 stable",
+    note: "Vol atmosphérique + terrain validés sans régression.",
+    commit: "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+    shortCommit: "a1b2c3d",
+    commitSubject: "T-0042 : Validation jalon M1",
+    createdAt: Date.now() - 4 * 3600_000,
+    isCurrent: false,
+    commitsAhead: 6,
+    commitsBehind: 0,
+    auto: false,
+  },
+];
+let mockHead = "9f8e7d6c5b4a3210fedcba9876543210abcdef12";
+
+app.get("/api/snapshots", (_req, res) => {
+  res.json({ head: mockHead, branch: "main", dirty: [], snapshots: mockSnapshots });
+});
+app.post("/api/snapshots", (req, res) => {
+  const name = String(req.body?.name ?? "").trim();
+  const note = String(req.body?.note ?? "").trim();
+  if (!name) return fail(res, 400, "Nom du snapshot obligatoire");
+  const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 32) || "snap";
+  const item = {
+    tag: `snap/${Date.now()}-${slug}`,
+    name,
+    note,
+    commit: mockHead,
+    shortCommit: mockHead.slice(0, 7),
+    commitSubject: "État courant (maquette)",
+    createdAt: Date.now(),
+    isCurrent: true,
+    commitsAhead: 0,
+    commitsBehind: 0,
+    auto: false,
+  };
+  for (const s of mockSnapshots) s.isCurrent = s.commit === mockHead;
+  mockSnapshots.unshift(item);
+  addEvent(null, "snapshot", "ok", `snapshot créé : ${item.name} (${item.tag})`, B());
+  changed();
+  res.status(201).json(item);
+});
+app.post("/api/snapshots/rollback", (req, res) => {
+  const tag = String(req.body?.tag ?? "").trim();
+  const target = mockSnapshots.find((s) => s.tag === tag);
+  if (!target) return fail(res, 404, `Snapshot introuvable : ${tag}`);
+  mockHead = target.commit;
+  for (const s of mockSnapshots) {
+    s.isCurrent = s.commit === mockHead;
+    if (s.isCurrent) { s.commitsAhead = 0; s.commitsBehind = 0; }
+  }
+  const b = B();
+  b.factory.paused = true;
+  addEvent(null, "snapshot", "warn", `rollback vers « ${target.name} » (${tag}) — usine mise en pause`, b);
+  changed();
+  res.json({ rolledBackTo: target, backup: null, tickets: b.tickets.length });
+});
+app.delete("/api/snapshots", (req, res) => {
+  const tag = String(req.query.tag ?? "").trim();
+  const i = mockSnapshots.findIndex((s) => s.tag === tag);
+  if (i < 0) return fail(res, 404, `Snapshot introuvable : ${tag}`);
+  mockSnapshots.splice(i, 1);
+  changed();
+  res.json({ ok: true });
+});
 
 /* ----- Fichiers ----- */
 

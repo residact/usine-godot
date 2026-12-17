@@ -108,17 +108,17 @@ export function boxUv(pos: Float32Array, nrm: Float32Array | null, taille: numbe
 const COMPS: Record<string, number> = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4 };
 
 /** Lit un accesseur flottant (VEC3 attendu) d'un glTF fusionné. */
-type Mat4 = number[]; // colonne par colonne, comme glTF
+export type Mat4 = number[]; // colonne par colonne, comme glTF
 
 const IDENT: Mat4 = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
 
-function mul(a: Mat4, b: Mat4): Mat4 {
+export function mul(a: Mat4, b: Mat4): Mat4 {
   const o = new Array<number>(16).fill(0);
   for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) for (let k = 0; k < 4; k++) o[c * 4 + r] += a[k * 4 + r] * b[c * 4 + k];
   return o;
 }
 
-function trs(t: number[] = [0, 0, 0], q: number[] = [0, 0, 0, 1], sc: number[] = [1, 1, 1]): Mat4 {
+export function trs(t: number[] = [0, 0, 0], q: number[] = [0, 0, 0, 1], sc: number[] = [1, 1, 1]): Mat4 {
   const [x, y, z, w] = q;
   const r = [
     1 - 2 * (y * y + z * z), 2 * (x * y + z * w), 2 * (x * z - y * w),
@@ -131,7 +131,7 @@ function trs(t: number[] = [0, 0, 0], q: number[] = [0, 0, 0, 1], sc: number[] =
 const nodeMatrix = (n: Json): Mat4 => (Array.isArray(n.matrix) && n.matrix.length === 16 ? n.matrix : trs(n.translation, n.rotation, n.scale));
 
 /** Matrice monde de chaque maillage d'une pièce (premier nœud qui l'utilise), sous la matrice `root`. */
-function meshMatrices(g: Json, root: Mat4): Map<number, Mat4> {
+export function meshMatrices(g: Json, root: Mat4): Map<number, Mat4> {
   const out = new Map<number, Mat4>();
   const visit = (i: number, parent: Mat4, depth: number) => {
     const n = g.nodes?.[i];
@@ -145,12 +145,149 @@ function meshMatrices(g: Json, root: Mat4): Map<number, Mat4> {
 }
 
 /** Inverse transposée de la partie 3 × 3 (pour les normales, miroirs compris). */
-function normalMatrix(m: Mat4): number[] {
+export function normalMatrix(m: Mat4): number[] {
   const [a, b, c, d, e, f, g, h, i] = [m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10]];
   const A = e * i - f * h, B = -(d * i - f * g), C = d * h - e * g;
   const det = a * A + b * B + c * C || 1;
   // cofacteurs / det = inverse transposée, colonne par colonne
   return [A / det, B / det, C / det, -(b * i - c * h) / det, (a * i - c * g) / det, -(a * h - b * g) / det, (b * f - c * e) / det, -(a * f - c * d) / det, (a * e - b * d) / det];
+}
+
+export type GlbStats = { triangles: number; vertices: number; bytes: number; materials: number };
+
+/** Compte les triangles, sommets, matériaux et octets d'un .glb. */
+export function glbStats(buf: Buffer): GlbStats {
+  const { json } = readGlb(buf);
+  let triangles = 0, vertices = 0;
+  for (const mesh of json.meshes ?? []) {
+    for (const pr of mesh.primitives ?? []) {
+      const pos = pr.attributes?.POSITION !== undefined ? json.accessors?.[pr.attributes.POSITION] : null;
+      const vCount = pos?.count ?? 0;
+      vertices += vCount;
+      const mode = pr.mode ?? 4;
+      if (mode === 4) {
+        const idx = pr.indices !== undefined ? json.accessors?.[pr.indices] : null;
+        triangles += Math.floor((idx?.count ?? vCount) / 3);
+      }
+    }
+  }
+  return { triangles, vertices, bytes: buf.length, materials: (json.materials ?? []).length };
+}
+
+/** Inverse d'une matrice 4×4 (colonne par colonne). Lève une erreur si la matrice est singulière. */
+export function invMat4(m: Mat4): Mat4 {
+  const [m00, m10, m20, m30, m01, m11, m21, m31, m02, m12, m22, m32, m03, m13, m23, m33] = m;
+  const b00 = m00 * m11 - m10 * m01, b01 = m00 * m21 - m20 * m01, b02 = m00 * m31 - m30 * m01;
+  const b03 = m10 * m21 - m20 * m11, b04 = m10 * m31 - m30 * m11, b05 = m20 * m31 - m30 * m21;
+  const b06 = m02 * m13 - m12 * m03, b07 = m02 * m23 - m22 * m03, b08 = m02 * m33 - m32 * m03;
+  const b09 = m12 * m23 - m22 * m13, b10 = m12 * m33 - m32 * m13, b11 = m22 * m33 - m32 * m23;
+  const det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06;
+  if (!Number.isFinite(det) || Math.abs(det) < 1e-12) throw new Error("Transformation non inversible (échelle nulle).");
+  const inv = 1 / det;
+  return [
+    (m11 * b11 - m21 * b10 + m31 * b09) * inv, (-m10 * b11 + m20 * b10 - m30 * b09) * inv,
+    (m13 * b05 - m23 * b04 + m33 * b03) * inv, (-m12 * b05 + m22 * b04 - m32 * b03) * inv,
+    (-m01 * b11 + m21 * b08 - m31 * b07) * inv, (m00 * b11 - m20 * b08 + m30 * b07) * inv,
+    (-m03 * b05 + m23 * b02 - m33 * b01) * inv, (m02 * b05 - m22 * b02 + m32 * b01) * inv,
+    (m01 * b10 - m11 * b08 + m31 * b06) * inv, (-m00 * b10 + m10 * b08 - m30 * b06) * inv,
+    (m03 * b04 - m13 * b02 + m33 * b00) * inv, (-m02 * b04 + m12 * b02 - m32 * b00) * inv,
+    (-m01 * b09 + m11 * b07 - m21 * b06) * inv, (m00 * b09 - m10 * b07 + m20 * b06) * inv,
+    (-m03 * b03 + m13 * b01 - m23 * b00) * inv, (m02 * b03 - m12 * b01 + m22 * b00) * inv,
+  ];
+}
+
+const det3 = (m: Mat4) =>
+  m[0]! * (m[5]! * m[10]! - m[6]! * m[9]!) -
+  m[4]! * (m[1]! * m[10]! - m[2]! * m[9]!) +
+  m[8]! * (m[1]! * m[6]! - m[2]! * m[5]!);
+
+/**
+ * Fige une transformation 4×4 dans les sommets et normales d'un .glb (nœuds remis à l'identité).
+ * Si le déterminant 3×3 est négatif (miroir), inverse aussi le sens d'enroulement des triangles.
+ */
+export function bakeGlbTransform(buf: Buffer, mat: Mat4): Buffer {
+  const { json, bin } = readGlb(buf);
+  const g: Json = JSON.parse(JSON.stringify(json));
+  const chunks: Buffer[] = [Buffer.from(bin)];
+  let binLen = bin.length;
+  const pushBin = (b: Buffer, target?: number): number => {
+    const pad = (4 - (binLen % 4)) % 4;
+    if (pad) { chunks.push(Buffer.alloc(pad)); binLen += pad; }
+    const at = binLen;
+    chunks.push(b); binLen += b.length;
+    g.bufferViews ??= [];
+    g.bufferViews.push(target ? { buffer: 0, byteOffset: at, byteLength: b.length, target } : { buffer: 0, byteOffset: at, byteLength: b.length });
+    return g.bufferViews.length - 1;
+  };
+  const mats = meshMatrices(g, mat);
+  for (const [mi, mesh] of (g.meshes ?? []).entries()) {
+    const m = mats.get(mi) ?? mat;
+    const n3 = normalMatrix(m);
+    const flip = det3(m) < 0;
+    for (const pr of mesh.primitives ?? []) {
+      const posIdx = pr.attributes?.POSITION;
+      if (posIdx === undefined) continue;
+      const curBin = Buffer.concat(chunks);
+      const pos = readFloats(g, curBin, posIdx);
+      if (!pos) throw new Error("Attribut POSITION non flottant (non pris en charge pour la fusion).");
+      const count = pos.length / 3;
+      const outPos = new Float32Array(pos.length);
+      const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
+      for (let i = 0; i < count; i++) {
+        const x = pos[3 * i]!, y = pos[3 * i + 1]!, z = pos[3 * i + 2]!;
+        const wx = m[0]! * x + m[4]! * y + m[8]! * z + m[12]!;
+        const wy = m[1]! * x + m[5]! * y + m[9]! * z + m[13]!;
+        const wz = m[2]! * x + m[6]! * y + m[10]! * z + m[14]!;
+        outPos[3 * i] = wx; outPos[3 * i + 1] = wy; outPos[3 * i + 2] = wz;
+        if (wx < min[0]!) min[0] = wx; if (wy < min[1]!) min[1] = wy; if (wz < min[2]!) min[2] = wz;
+        if (wx > max[0]!) max[0] = wx; if (wy > max[1]!) max[1] = wy; if (wz > max[2]!) max[2] = wz;
+      }
+      let outNrm: Float32Array | null = null;
+      const nrmIdx = pr.attributes?.NORMAL;
+      if (nrmIdx !== undefined) {
+        const nrm = readFloats(g, curBin, nrmIdx);
+        if (nrm) {
+          outNrm = new Float32Array(nrm.length);
+          for (let i = 0; i < nrm.length / 3; i++) {
+            const a = nrm[3 * i]!, b = nrm[3 * i + 1]!, c = nrm[3 * i + 2]!;
+            const nx = n3[0]! * a + n3[3]! * b + n3[6]! * c;
+            const ny = n3[1]! * a + n3[4]! * b + n3[7]! * c;
+            const nz = n3[2]! * a + n3[5]! * b + n3[8]! * c;
+            const l = Math.hypot(nx, ny, nz) || 1;
+            outNrm[3 * i] = nx / l; outNrm[3 * i + 1] = ny / l; outNrm[3 * i + 2] = nz / l;
+          }
+        }
+      }
+      if (flip && (pr.mode ?? 4) === 4) {
+        if (pr.indices !== undefined) {
+          const idx = readIndices(g, curBin, pr.indices, count);
+          for (let i = 0; i + 2 < idx.length; i += 3) { const tmp = idx[i + 1]!; idx[i + 1] = idx[i + 2]!; idx[i + 2] = tmp; }
+          const idxBuf = Buffer.from(idx.buffer, idx.byteOffset, idx.byteLength);
+          const bv = pushBin(idxBuf, 34963);
+          g.accessors.push({ bufferView: bv, componentType: 5125, count: idx.length, type: "SCALAR" });
+          pr.indices = g.accessors.length - 1;
+        } else {
+          const idx = new Uint32Array(count);
+          for (let i = 0; i < count; i++) idx[i] = i;
+          for (let i = 0; i + 2 < count; i += 3) { const tmp = idx[i + 1]!; idx[i + 1] = idx[i + 2]!; idx[i + 2] = tmp; }
+          const idxBuf = Buffer.from(idx.buffer, idx.byteOffset, idx.byteLength);
+          const bv = pushBin(idxBuf, 34963);
+          g.accessors.push({ bufferView: bv, componentType: 5125, count: idx.length, type: "SCALAR" });
+          pr.indices = g.accessors.length - 1;
+        }
+      }
+      const posBv = pushBin(Buffer.from(outPos.buffer, outPos.byteOffset, outPos.byteLength), 34962);
+      g.accessors.push({ bufferView: posBv, componentType: 5126, count, type: "VEC3", min, max });
+      pr.attributes.POSITION = g.accessors.length - 1;
+      if (outNrm) {
+        const nrmBv = pushBin(Buffer.from(outNrm.buffer, outNrm.byteOffset, outNrm.byteLength), 34962);
+        g.accessors.push({ bufferView: nrmBv, componentType: 5126, count: outNrm.length / 3, type: "VEC3" });
+        pr.attributes.NORMAL = g.accessors.length - 1;
+      }
+    }
+  }
+  for (const n of g.nodes ?? []) { delete n.translation; delete n.rotation; delete n.scale; delete n.matrix; }
+  return writeGlb(g, Buffer.concat(chunks));
 }
 
 /** Boîte englobante (repère de l'assemblage) des pièces placées : coins des bornes de chaque maillage transformés. */

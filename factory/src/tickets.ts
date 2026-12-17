@@ -145,6 +145,15 @@ export class TicketStore extends EventEmitter {
     clearInterval(this.timer);
   }
 
+  /** Recharge intégralement tickets/ depuis le disque sans émettre d'événements « created » (après un rollback git). */
+  reload() {
+    this.tickets.clear();
+    this.mtimes.clear();
+    mkdirSync(this.m.tickets.dir, { recursive: true });
+    this.scan(true);
+    this.emit("changed");
+  }
+
   private scan(initial: boolean) {
     const seen = new Set<string>();
     for (const name of readdirSync(this.m.tickets.dir)) {

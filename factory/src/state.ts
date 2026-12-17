@@ -48,6 +48,10 @@ export type Run = {
   paused?: boolean;
   /** Nombre de tours de l'ouvrier interrompus par une pause : la reprise envoie « reprends où tu en étais ». */
   resumes?: number;
+  /** Relances après une panne du moteur du modèle (RAM, GPU, crash) : ne comptent pas comme tentative. */
+  engineRetries?: number;
+  /** Phase à reprendre sur « Relancer » après une erreur de l'usine (évite de refaire le travail déjà validé). */
+  resumePhase?: RunPhase | null;
 };
 
 export const Runs = defineDoc<{ items: Record<string, Run> }>({

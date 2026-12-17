@@ -22,6 +22,131 @@ const norm = (s) => String(s ?? "").normalize("NFD").replace(/[̀-ͯ]/g, "").toL
 const isImage = (ext) => IMAGE_EXT.has(ext);
 const nf = (n) => Number(n).toLocaleString("fr-FR");
 
+/**
+ * Widget réutilisable de simplification de maillage (.glb via gltfpack) : presets, curseur 10-100 %,
+ * mode agressif, aperçu 3D A/B et compteur avant/après (triangles, sommets, taille).
+ */
+export function createSimplifyWidget({ optional = false, defaultEnabled = !optional, initialRatio = 0.5, previewFn, sourceUrlFn } = {}) {
+  let enabled = defaultEnabled;
+  let ratio = initialRatio;
+  let agressif = false;
+  let cmp = null;
+
+  const pctOut = h("span.mono.at-val", `${Math.round(ratio * 100)} %`);
+  const slider = h("input", {
+    type: "range", min: "10", max: "100", step: "5", value: String(Math.round(ratio * 100)),
+    oninput: (e) => { ratio = Number(e.target.value) / 100; pctOut.textContent = `${Math.round(ratio * 100)} %`; syncPresets(); },
+  });
+  const aggCheck = h("input", { type: "checkbox", onchange: (e) => { agressif = e.target.checked; } });
+  const statsBox = h("div.simp-stats", { hidden: true });
+  const previewBox = h("div.simp-preview", { hidden: true });
+  const prevBtn = h("button.btn.small.ghost", { type: "button", onclick: runPreview }, icon("compare", 13), "Prévisualiser & mesurer");
+
+  const presets = [["0.25", "25 % Léger"], ["0.5", "50 % Moyen"], ["0.75", "75 % Fin"], ...(optional ? [] : [["0.9", "90 % Très fin"]])].map(([v, lbl]) => {
+    const b = h("button.btn.small.ghost", {
+      type: "button",
+      onclick: () => { ratio = Number(v); slider.value = String(Math.round(ratio * 100)); pctOut.textContent = `${Math.round(ratio * 100)} %`; syncPresets(); },
+    }, lbl);
+    b.dataset.v = v;
+    return b;
+  });
+  function syncPresets() {
+    for (const b of presets) b.classList.toggle("on", Math.abs(Number(b.dataset.v) - ratio) < 0.01);
+  }
+  syncPresets();
+
+  const body = h("div.simp-controls", { hidden: !enabled },
+    h("div.simp-presets", presets),
+    h("label.at-mat-row", h("span.field-label", "Triangles"), slider, pctOut),
+    h("div.simp-opts",
+      h("label.small.simp-check", aggCheck, " Mode agressif (force exactement le ratio)"),
+      h("span.spacer"),
+      prevBtn),
+    statsBox,
+    previewBox);
+
+  const enCheck = optional ? h("input", {
+    type: "checkbox", checked: enabled,
+    onchange: (e) => { enabled = e.target.checked; body.hidden = !enabled; },
+  }) : null;
+
+  const el = h("div.simp-box",
+    optional
+      ? h("label.simp-head", enCheck, h("strong", "Simplifier le maillage pour les performances du jeu"), h("span.muted.small", "(gltfpack)"))
+      : h("div.simp-head", h("strong", "Simplification du maillage"), h("span.muted.small", "réduit les triangles pour les performances du jeu")),
+    body);
+
+  async function runPreview() {
+    if (!previewFn) return;
+    prevBtn.disabled = true;
+    const oldTxt = prevBtn.textContent;
+    prevBtn.textContent = "Calcul…";
+    try {
+      const res = await previewFn(ratio, agressif);
+      const gain = res.before.triangles > 0 ? Math.round((1 - res.after.triangles / res.before.triangles) * 100) : 0;
+      statsBox.hidden = false;
+      fill(statsBox,
+        h("span", h("strong", `${nf(res.before.triangles)} → ${nf(res.after.triangles)}`), ` triangles (${gain >= 0 ? `−${gain}` : `+${-gain}`} %)`),
+        h("span.muted", " · "),
+        h("span", `${fmtBytes(res.before.bytes)} → ${fmtBytes(res.after.bytes)}`),
+        h("span.muted", ` · ${nf(res.after.vertices)} sommets`));
+      cmp?.destroy();
+      cmp = null;
+      const srcUrl = sourceUrlFn ? sourceUrlFn(res) : (res.source ? fileUrl(res.source) : null);
+      if (srcUrl && res.fichier) {
+        previewBox.hidden = false;
+        const dstUrl = `${fileUrl(res.fichier)}&t=${Date.now()}`;
+        cmp = sliderCompare(".glb", { url: srcUrl, label: `Original (${nf(res.before.triangles)} tri)` }, { url: dstUrl, label: `Simplifié (${nf(res.after.triangles)} tri)` });
+        fill(previewBox, cmp.el);
+      }
+    } catch (e) {
+      toast(isMissingRoute(e) ? `Simplification ${RESTART_HINT}.` : e.message, "error");
+    } finally {
+      prevBtn.disabled = false;
+      prevBtn.textContent = oldTxt;
+    }
+  }
+
+  return {
+    el,
+    value() { return enabled && ratio < 1 ? { ratio, agressif } : null; },
+    destroy() { cmp?.destroy(); cmp = null; },
+  };
+}
+
+/** Modale de simplification directe d'un .glb déjà dans le dépôt (assets_utilisateur/ ou game/). */
+export function openSimplifyAssetModal(path, onApplied) {
+  const widget = createSimplifyWidget({
+    optional: false,
+    initialRatio: 0.5,
+    previewFn: (ratio, agressif) => api.simplifyAsset(path, ratio, agressif, true),
+    sourceUrlFn: () => fileUrl(path),
+  });
+  modal({
+    title: `Simplifier le maillage · ${baseName(path)}`,
+    wide: true,
+    onClose: () => widget.destroy(),
+    body: h("div.ticket-form",
+      h("p.muted.small", `Réduit le nombre de triangles de `, h("span.mono", path), ` via gltfpack puis commite le fichier simplifié (tu peux revenir en arrière dans l'historique des versions).`),
+      widget.el),
+    actions: [
+      { label: "Annuler", onClick: (c) => c() },
+      { label: "Appliquer et commiter", kind: "primary", onClick: async (c) => {
+        const val = widget.value();
+        if (!val) { toast("Choisis un ratio inférieur à 100 %.", "error"); return; }
+        try {
+          const res = await api.simplifyAsset(path, val.ratio, val.agressif, false);
+          toast(`Simplifié : ${nf(res.before.triangles)} → ${nf(res.after.triangles)} triangles (${fmtBytes(res.before.bytes)} → ${fmtBytes(res.after.bytes)})`, "ok");
+          c();
+          onApplied?.(res);
+        } catch (e) {
+          toast(isMissingRoute(e) ? `Simplification ${RESTART_HINT}.` : e.message, "error");
+        }
+      } },
+    ],
+  });
+}
+
 /** Intentions rapides proposées pour modifier un asset (préremplissent la demande à l'agent). */
 const INTENTS = {
   modele: [
@@ -462,6 +587,7 @@ export function mountAssets(root, { query = new URLSearchParams() } = {}) {
           h("h2", baseName(path)),
           h("span.mono.muted.small", path)),
         h("span.spacer"),
+        a.ext === ".glb" ? h("button.btn.small.ghost", { type: "button", title: "Simplifier le maillage (.glb) pour les performances du jeu", onclick: () => openSimplifyAssetModal(path, () => { load(); loadHistory(); renderStage(); }) }, icon("gauge", 14), "Simplifier") : null,
         a.ext === ".glb" ? h("button.btn.small.ghost", { type: "button", title: "Enregistrer la vue en PNG", onclick: () => captureView() }, icon("camera", 14), "Capture") : null,
         h("a.btn.small.ghost", { href: fileUrl(path), download: baseName(path) }, icon("download", 14), "Télécharger")),
       h("div.adet-body",

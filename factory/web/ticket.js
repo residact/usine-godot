@@ -1,6 +1,6 @@
 // Panneau de détail d'un ticket : en-tête éditable, corps Markdown, actions, commentaire, onglets.
 import { api, store } from "./api.js";
-import { h, clear, fill, md, toast, modal, confirmBox, statusPill, fmtAgo, fmtDateTime, splitList, splitLines, splitComma, IN_FACTORY } from "./ui.js";
+import { h, clear, fill, md, toast, modal, confirmBox, statusPill, fmtAgo, fmtDateTime, splitList, splitLines, splitComma, IN_FACTORY, PHASE_LABELS } from "./ui.js";
 import { renderRuns, renderDiff, renderAgents, renderHistory } from "./runs.js";
 import { mountTestSheet } from "./testsheet.js";
 import { icon } from "./icons.js";
@@ -159,8 +159,10 @@ export function mountTicket(root, id, onClose) {
     if (t.status === "test_humain") btns.push(h("button.btn.primary", {
       onclick: () => sheetBox.scrollIntoView({ behavior: "smooth", block: "start" }),
     }, "Feuille de test ↓"));
-    if (["bloque", "abandonne", "termine", "test_humain"].includes(t.status) || (t.run && t.run.status !== "running" && t.status === "pret"))
-      btns.push(act("Relancer", "relancer"));
+    if (["bloque", "abandonne", "termine", "test_humain"].includes(t.status) || (t.run && t.run.status !== "running" && t.status === "pret")) {
+      const rp = t.status === "bloque" && t.run?.resumePhase && t.run.resumePhase !== "preparation" ? t.run.resumePhase : null;
+      btns.push(act(rp ? `Reprendre (${PHASE_LABELS[rp] || rp})` : "Relancer", "relancer", rp ? "primary" : ""));
+    }
     if (!["termine", "abandonne"].includes(t.status)) btns.push(act("Abandonner", "abandonner", "ghost"));
     fill(actions, ...btns);
   }

@@ -42,6 +42,11 @@ export const api = {
   pilotMessage: (text, images = []) => req("POST", "/api/pilot/message", images.length ? { text, images } : { text }),
   factory: (action) => req("POST", `/api/factory/${enc(action)}`),
   setParallel: (parallel) => req("PUT", "/api/factory/parallel", { parallel }),
+  /** Snapshots git (tags snap/*) et rollback du jeu + tickets. */
+  snapshots: () => req("GET", "/api/snapshots"),
+  createSnapshot: (name, note) => req("POST", "/api/snapshots", note ? { name, note } : { name }),
+  rollbackSnapshot: (tag) => req("POST", "/api/snapshots/rollback", { tag }),
+  deleteSnapshot: (tag) => req("DELETE", `/api/snapshots?tag=${enc(tag)}`),
   /** Lance le jeu (tools/jouer.sh). Repli sur le relais :4801 si l'usine en cours n'a pas encore la route. */
   playGame: async () => {
     try {
@@ -82,16 +87,28 @@ export const api = {
   /** Inventaire des assets du jeu et ateliers. */
   assets: () => req("GET", "/api/assets"),
   assetHistory: (path) => req("GET", `/api/assets/history?path=${enc(path)}`),
+  simplifyAsset: (path, ratio, agressif = false, preview = false) =>
+    req("POST", "/api/assets/simplifier", { path, ratio, agressif, preview }),
   ateliers: () => req("GET", "/api/ateliers"),
   atelier: (id) => req("GET", `/api/ateliers/${enc(id)}`),
   createAtelier: (body) => req("POST", "/api/ateliers", body),
   atelierMessage: (id, text, images = []) => req("POST", `/api/ateliers/${enc(id)}/message`, images.length ? { text, images } : { text }),
-  validerAtelier: (id, version, note) => req("POST", `/api/ateliers/${enc(id)}/valider`, { ...(version ? { version } : {}), ...(note ? { note } : {}) }),
+  validerAtelier: (id, version, note, simplifier = null) => req("POST", `/api/ateliers/${enc(id)}/valider`, {
+    ...(version ? { version } : {}),
+    ...(note ? { note } : {}),
+    ...(simplifier ? { simplifier } : {}),
+  }),
   abandonnerAtelier: (id) => req("POST", `/api/ateliers/${enc(id)}/abandonner`),
   /** Assemblage complet : { placements, versions, materiaux } (voir API.md). */
   atelierAssemblage: (id, body) => req("PUT", `/api/ateliers/${enc(id)}/assemblage`, body),
   /** Rendu Godot de l'assemblage (quelques secondes). */
   atelierApercu: (id) => req("POST", `/api/ateliers/${enc(id)}/apercu`),
+  /** Forme simple (nouvelle sous-partie, ajout ou soustraction CSG). */
+  atelierForme: (id, body) => req("POST", `/api/ateliers/${enc(id)}/forme`, body),
+  /** Opération booléenne entre deux sous-parties de l'assemblage. */
+  atelierBooleen: (id, body) => req("POST", `/api/ateliers/${enc(id)}/booleen`, body),
+  /** Prévisualisation de simplification du maillage avant validation. */
+  atelierSimplifier: (id, body) => req("POST", `/api/ateliers/${enc(id)}/simplifier`, body),
   /** Envoie un fichier brut (corps = le fichier) ; renvoie { path } relatif au dépôt du jeu. */
   /** kind : « asset » (fichier du jeu, commité) ou « piece » (pièce jointe de retour, hors git). */
   upload: async (file, kind = "asset") => {
