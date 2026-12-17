@@ -31,6 +31,7 @@ function runSummary(r: Run) {
     attempt: r.attempt,
     phase: r.phase,
     status: r.status,
+    paused: !!r.paused,
     startedAt: r.startedAt,
     endedAt: r.endedAt,
     phaseTimes: r.phaseTimes,

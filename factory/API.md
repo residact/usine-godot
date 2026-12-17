@@ -54,6 +54,7 @@ interface RunSummary {
   attempt: number;
   phase: RunPhase;
   status: "running" | "ok" | "ko" | "aborted";
+  paused: boolean;            // suspendu par la pause de l'usine (reprendra à sa phase)
   startedAt: number;          // ms epoch
   endedAt: number | null;
   phaseTimes: Partial<Record<RunPhase, number>>;  // heure d'entrée dans chaque phase (ms epoch)
@@ -130,7 +131,10 @@ interface ConceptionView {
   rejections: string[];                     // notes des refus précédents
   architectureTicket: string | null;
   cycle: number;                            // 1 = création du jeu ; 2, 3… = suites (POST /api/conception/continue)
-  cycles: { n: number; intent: string; startedAt: number; approvedAt: number | null }[];
+  cycles: { n: number; intent: string; startedAt: number | null; approvedAt: number | null; architectureTicket: string | null;
+            courant: boolean; etat: "conception" | "validation_conception" | "architecture" | "production" | "termine";
+            milestones: string[]; tickets: string[]; progress: { done: number; total: number } }[];  // toujours au moins le cycle 1
+  milestoneCycles: Record<string, number>;  // cycle d'origine de chaque jalon
   lockedMilestones: string[];               // jalons figés pendant un cycle de suite (commencés ou validés)
   references: string[];                     // fichiers de docs/reference/
   fichiers: string[];                       // fichiers de assets_utilisateur/
@@ -200,6 +204,6 @@ interface ConversationMessage {
 | GET | `/api/conversations/:cid` | — | `ConversationView` |
 | GET | `/api/conversations/:cid/stream` | — | SSE `event: view` → `ConversationView` (à chaque commit qui la touche, au plus toutes les 300 ms) |
 | POST | `/api/pilot/message` | `{ text, images?: string[] }` (chemins rendus par l'upload ; le serveur joint les images au message du modèle) | `{ ok: true }` — message de l'humain au pilote |
-| POST | `/api/factory/:action` | — (`pause` \| `resume`) | `FactoryState` |
+| POST | `/api/factory/:action` | — (`pause` \| `resume`) | `FactoryState`. Pause : aucun ticket ne démarre et les runs en cours sont suspendus sans rien perdre (tour de l'ouvrier interrompu puis repris dans la même conversation, relecture en cours refaite, contrôles et intégration finissent leur étape) ; chaque run garde sa phase, même après un redémarrage (`RunSummary.paused`). Reprise : les runs repartent de leur phase |
 | PUT | `/api/factory/parallel` | `{ parallel: 1..8 }` | `FactoryState` |
 | GET | `/api/files?path=<chemin>` | — | le fichier (image, journal, Markdown, glb, son) s'il est sous un dossier autorisé du projet : `docs/`, `assets_utilisateur/`, `.cache/shots`, `.cache/assets`, `.usine/`, worktrees. Chemin relatif au dépôt du jeu ou absolu |

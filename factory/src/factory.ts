@@ -145,6 +145,8 @@ export class Factory extends EventEmitter {
     // Tickets restés « dans l'usine » sans run actif (arrêt brutal pendant une transition) : retour à « prêt ».
     for (const t of this.tickets.list())
       if (FACTORY_STATUSES.includes(t.status) && !this.activeRunOf(t.id)) this.tickets.update(t.id, { status: "pret" }, "usine", "reprise après arrêt");
+    // En pause au démarrage : pi-durable reprendrait de lui-même les générations interrompues ; on les suspend.
+    if (this.settings.paused) await this.suspendRuns(this.allRuns().filter((r) => r.status === "running" && !r.paused));
     for (const r of this.runs.values()) if (r.status === "running") void this.drive(r.id);
 
     this.tickets.on("created", (t: Ticket, _before: unknown, by?: string) => this.onTicketCreated(t, by));
@@ -180,10 +182,43 @@ export class Factory extends EventEmitter {
     this.emitChanged();
   }
 
+  /** Suspend des runs : leurs agents s'arrêtent (conversation gardée), la reprise continuera à la même phase. */
+  private async suspendRuns(runs: Run[]) {
+    for (const r of runs) {
+      r.paused = true;
+      if (r.phase === "travail" && r.worker.conversationId) r.resumes = (r.resumes ?? 0) + 1;
+      await this.saveRun(r);
+      const cids = r.phase === "travail" ? [r.worker.conversationId] : r.phase === "relecture" ? r.reviews.filter((x) => x.status === "running").map((x) => x.conversationId) : [];
+      for (const cid of cids) if (cid) await (await this.conversation(cid)).abort(ctx).catch(() => {});
+      if (r.phase === "relecture") {
+        r.reviews = r.reviews.filter((x) => x.status !== "running"); // refaites à neuf à la reprise
+        await this.saveRun(r);
+      }
+    }
+  }
+
+  /**
+   * Pause : plus aucun ticket ne démarre, et les runs en cours s'arrêtent SANS rien perdre. Le tour de l'ouvrier est
+   * interrompu (sa conversation et ses fichiers restent) et reprendra par « reprends où tu en étais » ; une relecture en
+   * cours est refaite à la reprise ; contrôles et intégration finissent leur étape. Chaque run garde sa phase, même après
+   * un redémarrage. Reprise : les runs repartent de leur phase.
+   */
   async setPaused(paused: boolean) {
+    if (this.settings.paused === paused) return;
     this.settings.paused = paused;
     await this.saveSettings();
-    this.event(null, "usine", paused ? "warn" : "ok", paused ? "usine en pause (les runs en cours finissent)" : "usine relancée");
+    const running = this.allRuns().filter((r) => r.status === "running");
+    if (paused) {
+      await this.suspendRuns(running);
+      this.event(null, "usine", "warn", `usine en pause : ${running.length} run(s) suspendu(s), ils reprendront à leur étape`);
+    } else {
+      for (const r of running) {
+        r.paused = false;
+        await this.saveRun(r);
+        void this.drive(r.id);
+      }
+      this.event(null, "usine", "ok", `usine relancée${running.length ? ` : ${running.length} run(s) reprennent` : ""}`);
+    }
   }
 
   async setParallel(n: number) {
@@ -669,7 +704,8 @@ export class Factory extends EventEmitter {
       rejections: s.rejections,
       architectureTicket: s.architectureTicket,
       cycle: s.cycle ?? 1,
-      cycles: s.cycles ?? [],
+      cycles: this.cyclesView(),
+      milestoneCycles: Object.fromEntries(this.m.tickets.milestones.map((x) => [x.id, s.milestoneCycles?.[x.id] ?? 1])),
       lockedMilestones: s.lockedMilestones ?? [],
       references: this.listDir("docs/reference"),
       fichiers: this.listDir("assets_utilisateur"),
@@ -782,7 +818,12 @@ export class Factory extends EventEmitter {
       s.submittedAt = null;
       s.approvedAt = null;
       s.rounds = 0;
-      s.cycles = [...(s.cycles ?? []), { n, intent: intent.trim(), startedAt: now, approvedAt: null }];
+      // Le cycle 1 (création du jeu) est noté la première fois, avec ce qu'on sait de lui.
+      const prev = s.cycles?.length ? s.cycles : [{ n: 1, intent: "Création du jeu", startedAt: 0, approvedAt: s.approvedAt, architectureTicket: s.architectureTicket }];
+      const map = { ...(s.milestoneCycles ?? {}) };
+      for (const x of this.m.tickets.milestones) map[x.id] ??= n - 1;
+      s.milestoneCycles = map;
+      s.cycles = [...prev, { n, intent: intent.trim(), startedAt: now, approvedAt: null, architectureTicket: null }];
     });
     await this.ensureConcepteur();
     const gates = this.m.tickets.milestones.map((x) => `- ${x.id} ${x.title} : ${this.milestones.get(x.id)?.status ?? "a_venir"}${locked.includes(x.id) ? " (figé)" : ""}`).join("\n");
@@ -799,6 +840,43 @@ export class Factory extends EventEmitter {
         `4. definir_jalons : donne seulement les jalons à venir ; les jalons figés sont gardés tels quels en tête de liste. Nouveaux identifiants à la suite (ex. après M8 : M9, M10).\n` +
         `5. soumettre_conception avec un résumé du jeu complet et de ce que ce cycle change.`,
     );
+  }
+
+  /**
+   * Les cycles du jeu, pour l'interface : intention, dates, état, jalons, tickets. Le cycle 1 existe toujours (création).
+   * Un ticket appartient au cycle de son jalon ; sans jalon, au cycle de son ticket d'architecture, sinon au cycle où il a
+   * été créé (dates de début des cycles).
+   */
+  cyclesView() {
+    const s = this.project;
+    const cur = s.cycle ?? 1;
+    const list = s.cycles?.length
+      ? s.cycles
+      : [{ n: 1, intent: "Création du jeu", startedAt: 0, approvedAt: s.approvedAt, architectureTicket: s.architectureTicket }];
+    const msCycle = (id: string) => s.milestoneCycles?.[id] ?? 1;
+    const starts = list.map((c) => ({ n: c.n, at: c.startedAt }));
+    const cycleOfTicket = (t: Ticket) => {
+      if (t.milestone) return msCycle(t.milestone);
+      const arch = list.find((c) => c.architectureTicket === t.id);
+      if (arch) return arch.n;
+      const created = Date.parse(t.created);
+      return [...starts].reverse().find((c) => created >= c.at)?.n ?? 1;
+    };
+    const all = this.tickets.list();
+    return list.map((c) => {
+      const milestones = this.m.tickets.milestones.filter((x) => msCycle(x.id) === c.n).map((x) => x.id);
+      const tickets = all.filter((t) => cycleOfTicket(t) === c.n);
+      const work = tickets.filter((t) => !NOT_WORK.includes(t.type));
+      const allValid = milestones.length > 0 && milestones.every((id) => this.milestones.get(id)?.status === "valide");
+      // conception | validation_conception | architecture (cycle en cours) ; sinon production, ou termine si tous ses jalons sont validés.
+      const etat = c.n === cur && s.phase !== "production" ? s.phase : allValid ? "termine" : "production";
+      return {
+        n: c.n, intent: c.intent, startedAt: c.startedAt || null, approvedAt: c.approvedAt, architectureTicket: c.architectureTicket ?? null,
+        courant: c.n === cur, etat, milestones,
+        tickets: tickets.map((t) => t.id),
+        progress: { done: work.filter((t) => t.status === "termine").length, total: work.filter((t) => t.status !== "abandonne").length },
+      };
+    });
   }
 
   /** Approbation humaine : la conception est commitée, puis le ticket d'architecture est créé (il passe en premier). */
@@ -854,7 +932,10 @@ export class Factory extends EventEmitter {
       s.approvedAt = Date.now();
       s.architectureTicket = t.id;
       const c = s.cycles?.find((x) => x.n === (s.cycle ?? 1));
-      if (c) c.approvedAt = s.approvedAt;
+      if (c) {
+        c.approvedAt = s.approvedAt;
+        c.architectureTicket = t.id;
+      }
     });
     await this.git.commitTickets(`tickets : ${t.id} architecture`);
     this.event(t.id, "conception", "ok", `conception approuvée : ${t.id} (architecture) lancé en premier`);
@@ -1117,6 +1198,11 @@ export class Factory extends EventEmitter {
       for (;;) {
         const r = this.runs.get(runId)!;
         if (r.status !== "running" || this.closing) return;
+        if (this.settings.paused) {
+          // Suspendu à sa phase : repris par setPaused(false), ou au démarrage si l'usine n'est plus en pause.
+          if (!r.paused) { r.paused = true; await this.saveRun(r); }
+          return;
+        }
         if (r.stopRequested) return await this.finish(r, "aborted", "arrêté par l'humain");
         const t = this.tickets.get(r.ticketId);
         if (!t) return await this.finish(r, "aborted", "ticket supprimé");
@@ -1182,9 +1268,23 @@ export class Factory extends EventEmitter {
         ? `\n## Retour de la tentative précédente — corrige SEULEMENT ceci\nLa branche contient déjà le travail précédent : ne repars pas de zéro.\n${r.feedback}\n`
         : "") +
       `\n${this.ticketForAgent(t)}\n${this.skillsBrief(t)}\nTu as terminé quand run_check passe. Termine par l'outil rapport.`;
-    this.event(t.id, "ouvrier", "info", `ouvrier au travail (conversation ${r.worker.conversationId})`);
-    r.workerOutcome = await this.ask(r.worker.conversationId!, brief, `run:${r.id}:travail`, this.m.factory.workerTimeoutMin * 60_000);
+    const n = r.resumes ?? 0;
+    this.event(t.id, "ouvrier", "info", n ? `ouvrier : reprise après pause (conversation ${r.worker.conversationId})` : `ouvrier au travail (conversation ${r.worker.conversationId})`);
+    r.workerOutcome = n
+      ? await this.ask(
+          r.worker.conversationId!,
+          "L'usine était en pause : ton tour a été interrompu. Tes fichiers sont intacts. Reprends exactement où tu en étais, puis termine comme prévu (run_check, puis rapport).",
+          `run:${r.id}:travail:reprise${n}`,
+          this.m.factory.workerTimeoutMin * 60_000,
+        )
+      : await this.ask(r.worker.conversationId!, brief, `run:${r.id}:travail`, this.m.factory.workerTimeoutMin * 60_000);
     if (r.stopRequested) return;
+    if (this.settings.paused && r.workerOutcome?.startsWith("unanswered")) {
+      // Interrompu par la pause : on reste en phase « travail », la reprise continuera la même conversation.
+      r.resumes = Math.max(r.resumes ?? 0, n + 1);
+      await this.saveRun(r);
+      return;
+    }
     await this.git.commitWork(r.worktree, `${t.id} : travail de l'ouvrier, tentative ${r.attempt} (non relu)`);
     const report = this.reports.get(r.worker.conversationId!);
     if (r.workerOutcome === "timeout") {
@@ -1270,6 +1370,12 @@ export class Factory extends EventEmitter {
         await this.saveRun(r);
         const timeout = this.m.factory.reviewerTimeoutMin * 60_000;
         await this.ask(res.conversationId!, material, `run:${r.id}:relecture:${rv.id}`, timeout);
+        if (res.status === "running" && this.settings.paused) {
+          // Interrompue par la pause : cette relecture sera refaite à neuf à la reprise.
+          r.reviews = r.reviews.filter((x) => x !== res);
+          await this.saveRun(r);
+          return;
+        }
         if (res.status === "running" && !r.stopRequested)
           await this.ask(res.conversationId!, "Tu n'as pas appelé l'outil verdict. Appelle-le maintenant.", `run:${r.id}:relecture:${rv.id}:relance`, timeout);
         if (res.status === "running") {
@@ -1280,7 +1386,7 @@ export class Factory extends EventEmitter {
         this.event(t.id, "relecture", res.verdict === "correction" ? "warn" : res.status === "failed" ? "warn" : "ok", `${rv.label} : ${res.verdict ?? res.status}${res.summary ? ` — ${res.summary}` : ""}`);
       }),
     );
-    if (r.stopRequested) return;
+    if (r.stopRequested || this.settings.paused) return;
     const blocking = r.reviews.flatMap((x) =>
       x.points.filter((p) => !p.ok && (p.bloquant || this.m.agents.reviewPolicy === "unanime")).map((p) => ({ ...p, by: x.label })),
     );

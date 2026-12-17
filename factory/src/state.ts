@@ -44,6 +44,10 @@ export type Run = {
   feedback: string | null;        // retour de revue transmis à la tentative suivante
   tokens: { input: number; output: number };
   stopRequested: boolean;
+  /** En pause : le run garde sa phase et reprendra exactement là (voir Factory.setPaused). */
+  paused?: boolean;
+  /** Nombre de tours de l'ouvrier interrompus par une pause : la reprise envoie « reprends où tu en étais ». */
+  resumes?: number;
 };
 
 export const Runs = defineDoc<{ items: Record<string, Run> }>({

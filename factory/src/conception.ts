@@ -50,7 +50,9 @@ export type ProjectState = {
   /** Jalons existants au début du cycle (un cycle de suite doit en ajouter ou en reprendre au moins un). */
   cycleMilestones?: string[];
   /** Historique des cycles de suite : l'intention donnée par l'humain. */
-  cycles?: { n: number; intent: string; startedAt: number; approvedAt: number | null }[];
+  cycles?: { n: number; intent: string; startedAt: number; approvedAt: number | null; architectureTicket?: string | null }[];
+  /** Cycle d'origine de chaque jalon (absent = cycle 1). */
+  milestoneCycles?: Record<string, number>;
 };
 
 const checkpointWhen = (_v: unknown, _o: readonly unknown[], info: { deltasSinceBase?: number }) => (info.deltasSinceBase ?? 0) >= 20;
@@ -249,6 +251,14 @@ export function conceptionTools(host: ConceptionHost) {
       const ignored = a.jalons.filter((j) => locked.has(j.id)).map((j) => j.id);
       const ms: MilestoneDef[] = [...kept, ...given.map((j) => ({ id: j.id, title: j.titre, objectif: j.objectif, sortie: j.sortie }))];
       if (new Set(ms.map((x) => x.id)).size !== ms.length) return fail("Identifiants de jalons en double.");
+      // Chaque jalon garde son cycle d'origine ; un nouveau jalon appartient au cycle en cours.
+      const cycle = host.state().cycle ?? 1;
+      await host.save((s) => {
+        const map = { ...(s.milestoneCycles ?? {}) };
+        for (const x of ms) map[x.id] ??= cycle;
+        for (const id of Object.keys(map)) if (!ms.some((x) => x.id === id)) delete map[id];
+        s.milestoneCycles = map;
+      });
       writeFileSync(m.file, withMilestones(m.file, ms));
       m.tickets.milestones = ms;
       mkdirSync(conceptionDir(m), { recursive: true });
