@@ -129,6 +129,9 @@ interface ConceptionView {
   submittedAt: number | null; approvedAt: number | null;
   rejections: string[];                     // notes des refus précédents
   architectureTicket: string | null;
+  cycle: number;                            // 1 = création du jeu ; 2, 3… = suites (POST /api/conception/continue)
+  cycles: { n: number; intent: string; startedAt: number; approvedAt: number | null }[];
+  lockedMilestones: string[];               // jalons figés pendant un cycle de suite (commencés ou validés)
   references: string[];                     // fichiers de docs/reference/
   fichiers: string[];                       // fichiers de assets_utilisateur/
 }
@@ -167,12 +170,15 @@ interface ConversationMessage {
 | POST | `/api/projects/:slug/open` | — | `Projects`. Ferme le projet ouvert (ses runs reprendront plus tard) et ouvre celui-ci |
 | GET | `/api/conception` | — | `ConceptionView` |
 | POST | `/api/conception/answers` | `{ answers: { [questionId]: string \| number \| boolean \| string[] }, }` (clé spéciale `_remarque` : texte libre) | `ConceptionView`. Réponses au formulaire en attente, transmises au concepteur |
-| POST | `/api/conception/upload?name=<nom>` | corps brut (le fichier, n'importe quel Content-Type, 200 Mo max) | `{ path }` : enregistré sous `assets_utilisateur/` |
+| POST | `/api/conception/upload?name=<nom>&kind=asset\|piece` | corps brut (le fichier, n'importe quel Content-Type, 200 Mo max) | `{ path }` (relatif au dépôt). `kind=asset` (défaut) : fichier du jeu, `assets_utilisateur/`, commité aussitôt. `kind=piece` : pièce jointe de retour (capture de bug, photo pour le pilote), `.usine/pieces/`, hors git, supprimée après 30 jours |
+| POST | `/api/conception/continue` | `{ intent }` (obligatoire : ce que l'humain veut pour la suite) | `ConceptionView`. Seulement en `production` : ouvre un nouveau cycle de conception (`cycle` + 1, phase `conception`). La production continue pendant ce cycle ; les jalons commencés ou validés sont figés (`lockedMilestones`). À l'approbation : ticket d'architecture de mise à jour, puis le pilote planifie le premier jalon à venir |
 | POST | `/api/conception/assets` | `{ decisions: { id, decision, fichiers?, note? }[] }` | `ConceptionView`. `decision: "fichier"` exige un fichier envoyé (upload d'abord, puis son `path` dans `fichiers`) |
 | POST | `/api/conception/message` | `{ text }` | `ConceptionView`. Message libre au concepteur (pendant la validation : repasse en conception) |
 | POST | `/api/conception/approve` | `{ note? }` | `ConceptionView`. Conception commitée, ticket d'architecture créé, phase `architecture` |
 | POST | `/api/conception/reject` | `{ note }` (obligatoire) | `ConceptionView`. Retour en conception, la note part au concepteur |
 | POST | `/api/game/play` | — | `202 { pid, log }`. Lance `tools/jouer.sh` du projet ouvert dans une fenêtre (réimport puis jeu), détaché, sortie dans `.usine/logs/jouer.log`. `409` si le jeu tourne déjà ou si l'usine n'a pas d'écran (`DISPLAY`/`WAYLAND_DISPLAY`). Sans cette route (usine plus ancienne), l'interface se replie sur le relais `scripts/jouer-relais.ts` (`POST http://127.0.0.1:4801/play`) |
+| GET | `/api/staff` | — | `Staff` : `{ endpoint, available: string[] (modèles servis), modelOk, vision, contextWindow, maxTokens, pilotCompactAt, keepRecentTokens, parallel, maxAttempts, workerTimeoutMin, reviewerTimeoutMin, roles: { role: "pilote"\|"concepteur"\|"ouvrier"\|"relecteur", model, thinking, conversations }[], specialites: { type, thinking }[], reviewers: { id, label }[], usage: { pilote: {input,output}, concepteur: {input,output}, ouvriers: {input,output} (ouvriers + relecteurs, somme des runs), runs } }` |
+| PUT | `/api/staff` | sous-ensemble de `{ roles: { [role]: { model?, thinking? } }, contextWindow?, maxTokens?, pilotCompactAt?, parallel?, maxAttempts?, workerTimeoutMin?, reviewerTimeoutMin? }` | `Staff`. Tout est validé avant d'appliquer (400 sinon) ; écrit `usine.yaml` (commentaires gardés) et le commite ; reconfigure pilote et concepteur tout de suite, ouvriers et relecteurs à leur prochaine conversation. `thinking` ∈ off, minimal, low, medium, high, xhigh ; `maxTokens × 2 ≤ contextWindow` |
 | GET | `/api/config` | — | sans projet ouvert : `{ project: null, projects: Projects, … listes vides }` ; sinon `{ project: { slug, name, description, phase }, projects, statuses: {id,label,color}[], types: {id,label}[], reviewers: {id,label,description}[], milestones: {id,title}[], links: {label,url}[] }` |
 | GET | `/api/state` | — | `{ project: { slug, name, description, dir, phase } \| null, projects: Projects, conception: ConceptionView \| null, factory: FactoryState \| null, tickets: Ticket[], runs: RunSummary[], milestones: Milestone[], timeline: TimelineEvent[] }` (runs : actifs + 50 derniers ; timeline : 200 derniers) |
 | GET | `/api/stream` | — | SSE. `event: state` → même objet que `/api/state` (au plus toutes les 500 ms quand quelque chose change, et toutes les 15 s sinon) ; `event: timeline` → un `TimelineEvent` |
@@ -184,7 +190,7 @@ interface ConversationMessage {
 | GET | `/api/runs/:runId/diff` | — | `text/plain` : le diff du run par rapport à sa base |
 | GET | `/api/conversations/:cid` | — | `ConversationView` |
 | GET | `/api/conversations/:cid/stream` | — | SSE `event: view` → `ConversationView` (à chaque commit qui la touche, au plus toutes les 300 ms) |
-| POST | `/api/pilot/message` | `{ text }` | `{ ok: true }` — message de l'humain au pilote |
+| POST | `/api/pilot/message` | `{ text, images?: string[] }` (chemins rendus par l'upload ; le serveur joint les images au message du modèle) | `{ ok: true }` — message de l'humain au pilote |
 | POST | `/api/factory/:action` | — (`pause` \| `resume`) | `FactoryState` |
 | PUT | `/api/factory/parallel` | `{ parallel: 1..8 }` | `FactoryState` |
 | GET | `/api/files?path=<chemin>` | — | le fichier (image, journal, Markdown, glb, son) s'il est sous un dossier autorisé du projet : `docs/`, `assets_utilisateur/`, `.cache/shots`, `.cache/assets`, `.usine/`, worktrees. Chemin relatif au dépôt du jeu ou absolu |
