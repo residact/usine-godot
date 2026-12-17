@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { assembleGlb, boxUv, glbMaterials, hexToLinear, projectUv, quatXYZ, readGlb, transformUv, type Vec3 } from "../src/gltf.ts";
+import {
+  assembleGlb, boxUv, evalEasing, evalTrackAt, glbMaterials, hexToLinear, projectUv, quatXYZ, readGlb, rotateVecByQuat, transformUv, type Vec3,
+} from "../src/gltf.ts";
 
 const dir = join(import.meta.dirname, "../scripts/mock-assets");
 const ship = readFileSync(join(dir, "player_ship.glb"));
@@ -84,4 +86,119 @@ test("projection : chaque face prend la vue vers laquelle elle est tournée, mir
   const m = [-r[0], -r[1], -r[2], 0, r[3], r[4], r[5], 0, r[6], r[7], r[8], 0, 0, 0, 0, 1];
   const one = projectUv(new Float32Array([-1, 0, 0]), new Float32Array([-1, 0, 0]), m, box, { ...vues, arriere: [0, 0.75, 1, 0.25] });
   assert.ok(Math.abs(one[0] - 0.5) < 1e-6 && Math.abs(one[1] - 0.625) < 1e-6, `centre de la vue de face attendu, uv=${[...one]}`);
+});
+
+test("assembleGlb : animations glTF 2.0 (pivot, boucle 360°, ping_pong) et points d'attache", () => {
+  const out = assembleGlb(
+    [
+      { nom: "base-1", piece: "base", glb: ship, position: [0, 0, 0], rotation: [0, 0, 0], echelle: [1, 1, 1] },
+      { nom: "volet-1", piece: "volet", glb: pod, position: [2, -0.5, 0.4], rotation: [0, 0, 0], echelle: [1, 1, 1] },
+    ],
+    () => undefined,
+    (p) => readFileSync(p),
+    undefined,
+    undefined,
+    {
+      animations: [
+        {
+          id: "ouvrir",
+          nom: "ouvrir_volet",
+          mode: "bascule",
+          duree: 1.0,
+          lissage: "smooth",
+          pistes: [
+            {
+              cible: "volet-1",
+              pivot: [2, 0, 0.4],
+              cles: [
+                { t: 0, rotation: [-90, 0, 0], visible: false },
+                { t: 1, rotation: [0, 0, 0] },
+              ],
+            },
+          ],
+        },
+        {
+          id: "rotor",
+          nom: "rotation_continue",
+          mode: "boucle",
+          duree: 2.0,
+          lissage: "linear",
+          pistes: [
+            {
+              cible: "volet-1",
+              pivot: [2, -0.5, 0.4],
+              cles: [
+                { t: 0, rotation: [0, 0, 0] },
+                { t: 1, rotation: [0, 360, 0] },
+              ],
+            },
+          ],
+        },
+        {
+          id: "osc",
+          nom: "oscillation",
+          mode: "ping_pong",
+          duree: 1.5,
+          lissage: "smooth",
+          pistes: [
+            {
+              cible: "volet-1",
+              pivot: [2, 0, 0.4],
+              cles: [
+                { t: 0, rotation: [0, 0, -10] },
+                { t: 1, rotation: [0, 0, 10] },
+              ],
+            },
+          ],
+        },
+      ],
+      points: [
+        { id: "socket_enfant", parent: "volet-1", position: [2, -0.5, 1.2], rotation: [0, 0, 0], role: "effet" },
+        { id: "socket_racine", position: [0, 1, -2], role: "caméra" },
+      ],
+    },
+  );
+
+  const { json, bin } = readGlb(out);
+  for (const bv of json.bufferViews) assert.ok(bv.byteOffset + bv.byteLength <= bin.length);
+
+  // Nœuds : base-1 direct, volet-1 enveloppé dans un pivot, socket_enfant rattaché à volet-1, socket_racine à la scène.
+  const voletPivotIdx = json.nodes.findIndex((n: { name: string }) => n.name === "volet-1");
+  assert.ok(voletPivotIdx >= 0);
+  const voletPivot = json.nodes[voletPivotIdx];
+  assert.deepEqual(voletPivot.translation, [2, 0, 0.4]);
+  const childNames = (voletPivot.children ?? []).map((i: number) => json.nodes[i].name);
+  assert.ok(childNames.includes("volet-1_mesh"));
+  assert.ok(childNames.includes("socket_enfant"));
+  const inner = json.nodes[voletPivot.children[0]];
+  // T(pivot) + T(pos - pivot) = T(pos) au repos :
+  assert.ok(Math.abs((voletPivot.translation[1] + inner.translation[1]) - (-0.5)) < 1e-6);
+
+  const socketChild = json.nodes.find((n: { name: string }) => n.name === "socket_enfant");
+  assert.ok(Math.abs(socketChild.translation[1] - (-0.5)) < 1e-6);
+  assert.ok(Math.abs(socketChild.translation[2] - 0.8) < 1e-6);
+  assert.ok(json.scenes[0].nodes.some((i: number) => json.nodes[i].name === "socket_racine"));
+
+  // Animations glTF 2.0 valides : 3 clips, bufferView sans target sur les buffers d'anim, min/max sur le temps.
+  assert.equal(json.animations.length, 3);
+  assert.deepEqual(json.animations.map((a: { name: string }) => a.name), ["ouvrir_volet", "rotation_continue", "oscillation"]);
+  for (const anim of json.animations) {
+    assert.equal(anim.channels.length, 3);
+    for (const ch of anim.channels) assert.equal(ch.target.node, voletPivotIdx);
+    const timeAcc = json.accessors[anim.samplers[0].input];
+    assert.equal(timeAcc.type, "SCALAR");
+    assert.equal(timeAcc.min[0], 0);
+    assert.ok(timeAcc.max[0] > 0);
+    assert.equal(json.bufferViews[timeAcc.bufferView].target, undefined);
+  }
+  const oscTimeAcc = json.accessors[json.animations[2].samplers[0].input];
+  assert.equal(oscTimeAcc.max[0], 3.0);
+
+  // Vérification de evalEasing, evalTrackAt et rotateVecByQuat.
+  assert.equal(evalEasing(0.5, "linear"), 0.5);
+  assert.equal(evalEasing(0.5, "smooth"), 0.5);
+  const mid = evalTrackAt({ cible: "x", cles: [{ t: 0, rotation: [0, 0, 0] }, { t: 1, rotation: [0, 180, 0] }] }, 0.5, "linear");
+  assert.ok(Math.abs(mid.rotation[1] - 90) < 1e-6);
+  const rotated = rotateVecByQuat([1, 0, 0], quatXYZ([0, 90, 0]));
+  assert.ok(Math.abs(rotated[2] - (-1)) < 1e-6);
 });

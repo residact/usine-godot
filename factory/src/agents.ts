@@ -131,7 +131,7 @@ export async function createAgentKit(m: Manifest, host: ToolHost, chost: Concept
   const registry = createRegistry();
   for (const e of extensions) registry.install(e);
 
-  const PILOT_TICKET_TOOLS = ["lister_tickets", "lire_ticket", "creer_ticket", "modifier_ticket", "commenter_ticket", "demander_humain", "rediger_fiche_test"];
+  const PILOT_TICKET_TOOLS = ["lister_tickets", "lire_ticket", "creer_ticket", "modifier_ticket", "commenter_ticket", "demander_humain", "rediger_fiche_test", "chercher_usages"];
   /** Traduit les noms de usine.yaml en outils réels. */
   const expand = (names: string[]): ToolRegistration[] => {
     const out = new Set<string>();

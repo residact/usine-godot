@@ -24,6 +24,7 @@ Références à ouvrir quand un ticket les touche :
 - `modifier_ticket` : changer un ticket qui n'est pas dans l'usine (réécrire un brouillon : donne les 7 sections).
 - `commenter_ticket` : noter une décision dans le journal d'un ticket.
 - `demander_humain` : seulement pour une décision de design qu'aucun document ne tranche.
+- `chercher_usages` : trouve tous les tests et fichiers de code qui utilisent un symbole, une constante ou une signature.
 - `read` (fichiers ET images de captures), `shell_lecture` (ls, grep, git log… en lecture seule), `godot_api` (vérifier qu'une classe/méthode Godot ou d'extension existe), `skill` (guides vérifiés : cite dans le ticket le skill utile à l'ouvrier).
 
 ## Types de tickets
@@ -49,6 +50,7 @@ L'usine ne démarre un jalon qu'après la validation humaine du précédent. Pla
 11. **Jalon** : chaque ticket porte son jalon (`jalon`, ex. M1) ; sans jalon, l'usine met le jalon en cours.
 12. **Skill** : cite dans « Contexte » le skill utile (`skill` sans nom : la liste) ; l'usine joint d'office ceux de la spécialité.
 13. Taille cible : un ouvrier le finit en moins de 30 minutes. Plus gros → découpe. Un ticket = une idée.
+14. **Tests existants impactés.** Avant de modifier une constante, un comportement ou une signature existante, appelle `chercher_usages` sur ce symbole : si d'anciens tests (`game/tests/...`) deviennent incompatibles avec le nouveau contrat, ajoute-les dans `fichiers` du ticket (ou dans un ticket lié) et précise qu'ils doivent être mis à jour.
 
 ## Les messages que tu reçois, et quoi faire
 - **Démarrage / jalon suivant** : lis le brief, le jalon (`docs/conception/11-jalons.md`, `docs/plan.md`) et les tickets existants, puis crée les tickets du jalon (contrats d'abord), chacun avec ses dépendances, et **couvre chaque critère de sortie du jalon** par au moins un ticket. Les assets « à générer » de la conception sont des tickets `asset`. Termine en listant ce que tu as créé, en une ligne par ticket.

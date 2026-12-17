@@ -10,7 +10,7 @@ import type { Hub } from "./hub.ts";
 import { playGame } from "./play.ts";
 import { assetAt, assetHistory, listAssets } from "./assets.ts";
 import type { Run } from "./state.ts";
-import { FACTORY_STATUSES, STATUSES, type Ticket, type TicketPatch } from "./tickets.ts";
+import { FACTORY_STATUSES, isExternalAssignee, STATUSES, type Ticket, type TicketAssignee, type TicketPatch } from "./tickets.ts";
 import { readView, watchView } from "./views.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -180,6 +180,7 @@ export function createServer(hub: Hub) {
           .join(" · ") || "tous les tickets",
       })),
       milestones: F().m.tickets.milestones,
+      budgets: F().m.budgets,
       links: F().m.ui.links,
     })),
   );
@@ -295,7 +296,9 @@ export function createServer(hub: Hub) {
       const images = Array.isArray(b.images) ? b.images.filter((x): x is string => typeof x === "string") : [];
       const text = typeof b.text === "string" ? b.text.trim() : "";
       if (!text && !images.length) throw new HttpError(400, "Message vide");
-      await F().messageAtelier(String(req.params.id), text, images);
+      const cible = b.cible === "piece" || b.cible === "assemblage" ? b.cible : undefined;
+      const piece = typeof b.piece === "string" && b.piece.trim() ? b.piece.trim() : undefined;
+      await F().messageAtelier(String(req.params.id), text, images, cible || piece ? { cible, piece } : undefined);
       return F().atelierView(String(req.params.id));
     }),
   );
@@ -324,11 +327,15 @@ export function createServer(hub: Hub) {
       const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
       if (b.versions !== undefined && !isObj(b.versions)) throw new HttpError(400, "versions : objet { piece: n } attendu");
       if (b.materiaux !== undefined && !isObj(b.materiaux)) throw new HttpError(400, "materiaux : objet { \"piece/materiau\": réglages } attendu");
+      if (b.animations !== undefined && !Array.isArray(b.animations)) throw new HttpError(400, "animations : liste attendue");
+      if (b.points !== undefined && !Array.isArray(b.points)) throw new HttpError(400, "points : liste attendue");
       try {
         await F().setAssemblage(String(req.params.id), {
           placements: b.placements as Parameters<Factory["setAssemblage"]>[1]["placements"],
           versions: (b.versions ?? {}) as Record<string, number>,
           materiaux: (b.materiaux ?? {}) as Parameters<Factory["setAssemblage"]>[1]["materiaux"],
+          ...(b.animations !== undefined ? { animations: b.animations as Parameters<Factory["setAssemblage"]>[1]["animations"] } : {}),
+          ...(b.points !== undefined ? { points: b.points as Parameters<Factory["setAssemblage"]>[1]["points"] } : {}),
         });
         return F().atelierView(String(req.params.id));
       } catch (e) {
@@ -539,10 +546,17 @@ export function createServer(hub: Hub) {
     }),
   );
 
-  const PATCHABLE = ["title", "status", "type", "priority", "milestone", "labels", "depends", "files", "body", "thinking", "captures"] as const;
+  const PATCHABLE = ["title", "status", "type", "priority", "milestone", "labels", "depends", "files", "body", "thinking", "captures", "assignee"] as const;
   const pickPatch = (b: Record<string, unknown>): TicketPatch => {
     const out: Record<string, unknown> = {};
     for (const k of PATCHABLE) if (k in b) out[k] = b[k];
+    if ("assignee" in out) {
+      const v = out.assignee;
+      if (v !== null && v !== "pilote" && v !== "ouvrier" && v !== "humain" && !isExternalAssignee(v)) {
+        throw new HttpError(400, "assignee invalide (attendu pilote | ouvrier | humain | externe | externe:<nom> | null)");
+      }
+      out.assignee = v as TicketAssignee;
+    }
     return out as TicketPatch;
   };
 
@@ -589,6 +603,103 @@ export function createServer(hub: Hub) {
       const b = body(req);
       await F().action(String(req.params.id), String(b.action ?? ""), typeof b.note === "string" && b.note.trim() ? b.note.trim() : null);
       return ticketDto(F().tickets.require(String(req.params.id)));
+    }),
+  );
+
+  // --------------------------------------------------------------- assistance IA externe (/api/assist/*)
+  app.get("/api/assist/guide", (req, res, next) => {
+    try {
+      const proto = req.protocol || "http";
+      const host = req.get("host") || "127.0.0.1:4800";
+      res.type("text/markdown; charset=utf-8").send(F().assistGuide(`${proto}://${host}`));
+    } catch (e) {
+      next(e);
+    }
+  });
+  app.get("/api/assist/context", wrap(() => F().assistContext()));
+  app.get("/api/assist/tickets/:id", wrap((req) => F().assistTicket(String(req.params.id))));
+  app.post(
+    "/api/assist/tickets",
+    wrap(async (req, res) => {
+      const b = body(req);
+      if (typeof b.title !== "string" || !b.title.trim()) throw new HttpError(400, "title obligatoire");
+      try {
+        const out = await F().assistCreateTicket(b as Parameters<Factory["assistCreateTicket"]>[0]);
+        res.status(201);
+        return { ...out, ticket: ticketDto(out.ticket) };
+      } catch (e) {
+        throw new HttpError(400, e instanceof Error ? e.message : String(e));
+      }
+    }),
+  );
+  app.post(
+    "/api/assist/tickets/:id/claim",
+    wrap(async (req) => {
+      const b = body(req);
+      try {
+        const out = await F().assistClaimTicket(String(req.params.id), {
+          agent: typeof b.agent === "string" ? b.agent : undefined,
+          prepareWorktree: b.prepareWorktree !== false,
+          fresh: b.fresh === true,
+          stopWorker: b.stopWorker === true,
+          note: typeof b.note === "string" ? b.note : undefined,
+        });
+        return { ...out, ticket: ticketDto(out.ticket) };
+      } catch (e) {
+        throw new HttpError(400, e instanceof Error ? e.message : String(e));
+      }
+    }),
+  );
+  app.post(
+    "/api/assist/tickets/:id/complete",
+    wrap(async (req) => {
+      const b = body(req);
+      try {
+        const out = await F().assistCompleteTicket(String(req.params.id), {
+          agent: typeof b.agent === "string" ? b.agent : undefined,
+          summary: typeof b.summary === "string" ? b.summary : undefined,
+          mode: b.mode === "worktree" || b.mode === "direct" ? b.mode : undefined,
+          skipCheck: b.skipCheck === true,
+          skipSmoke: b.skipSmoke === true,
+          commitChanges: b.commitChanges !== false,
+          allowEmpty: b.allowEmpty === true,
+          notifyPilot: b.notifyPilot !== false,
+        });
+        return { ...out, ticket: ticketDto(out.ticket) };
+      } catch (e) {
+        throw new HttpError(400, e instanceof Error ? e.message : String(e));
+      }
+    }),
+  );
+  app.post(
+    "/api/assist/tickets/:id/release",
+    wrap(async (req) => {
+      const b = body(req);
+      try {
+        const out = await F().assistReleaseTicket(String(req.params.id), {
+          to: b.to === "worker" || b.to === "draft" || b.to === "blocked" ? b.to : undefined,
+          reason: typeof b.reason === "string" ? b.reason : undefined,
+          removeWorktree: b.removeWorktree !== false,
+          agent: typeof b.agent === "string" ? b.agent : undefined,
+        });
+        return { ticket: ticketDto(out.ticket) };
+      } catch (e) {
+        throw new HttpError(400, e instanceof Error ? e.message : String(e));
+      }
+    }),
+  );
+  app.post(
+    "/api/assist/tickets/:id/comment",
+    wrap(async (req) => {
+      const b = body(req);
+      if (typeof b.text !== "string" || !b.text.trim()) throw new HttpError(400, "text obligatoire");
+      const out = await F().assistCommentTicket(
+        String(req.params.id),
+        b.text.trim(),
+        typeof b.agent === "string" ? b.agent : undefined,
+        b.notifyPilot === true,
+      );
+      return { ticket: ticketDto(out.ticket) };
     }),
   );
 

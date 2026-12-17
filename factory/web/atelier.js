@@ -21,6 +21,14 @@ const SHAPE_DEFS = [
   ["pipe", "Tube creux", [["ro", "Rayon ext. (m)", 0.6], ["ri", "Rayon int. (m)", 0.35], ["h", "Hauteur Y (m)", 1]]],
 ];
 
+const ANIM_PRESETS = [
+  ["pivot", "Pivot / Volet", "bascule", 1.2, "smooth", { position: [0, 0, 0], rotation: [90, 0, 0], echelle: [1, 1, 1] }, "Pivoter/ouvrir autour d'une charnière"],
+  ["boucle", "Rotation continue", "boucle", 2.0, "linear", { position: [0, 0, 0], rotation: [0, 360, 0], echelle: [1, 1, 1] }, "Tourner en continu (roue, hélice, radar…)"],
+  ["glisser", "Coulissement", "bascule", 1.0, "smooth", { position: [0, 0.5, 0], rotation: [0, 0, 0], echelle: [1, 1, 1] }, "Glisser le long d'un axe (piston, trappe…)"],
+  ["osciller", "Oscillation", "ping_pong", 1.6, "smooth", { position: [0, 0, 0], rotation: [0, 0, 12], echelle: [1, 1, 1] }, "Va-et-vient doux"],
+  ["libre", "Personnalisée", "une_fois", 1.0, "smooth", { position: [0, 0, 0], rotation: [0, 45, 0], echelle: [1, 1, 1] }, "Animation libre"],
+];
+
 export function mountAtelier(root, id) {
   let a = null, dead = false, timer = 0, selV = null, followLast = true;
   let cmp = null;            // { a, b } numéros de versions comparées (0 = l'asset d'origine), ou null
@@ -31,6 +39,11 @@ export function mountAtelier(root, id) {
   let view = null;           // « assemblage » ou « version » (null : choisi au premier rendu)
   let pieceSel = null;       // pièce affichée dans la frise (null : toutes)
   let scope = null;          // vue « assemblage » limitée à une pièce (ses matières et textures), null : tout l'assemblage
+  let showVersions = false;  // afficher la frise des versions dans l'onglet Assemblage (pliée par défaut pour alléger l'UI)
+  let inspTab = "pieces";    // onglet d'inspecteur : "pieces" | "textures" | "animations"
+  let texMode = "zones";     // sous-mode de Textures : "zones" | "piece"
+  let chatScope = { cible: "assemblage", piece: null }; // cible du message envoyé à l'agent
+  let chatScopeBar = null, chatTextarea = null;
   let draft = null, draftRev = -1, dirty = false, saving = false, again = false, saveTimer = 0, draftEpoch = 0;
   const MAX_UNDO = 50;
   let undoStack = [], redoStack = [], lastSnap = null;
@@ -42,6 +55,12 @@ export function mountAtelier(root, id) {
   let shapeDraft = null;     // création/édition d'une forme simple (ghost 3D)
   let ghostInputs = null;    // champs Position/Rotation/Échelle du ghost synchronisés pendant le drag
   let boolRemoveTool = true; // retirer B après une opération booléenne A ± B
+  // Animations & points d'attache
+  let selAnimId = null, selPtId = null, animPlaying = false, animTime = 0, animRaf = 0, animLastTs = 0;
+  let animPresetOpen = false;
+  let animScrubber = null, animTimeEl = null, animPlayBtn = null;
+  let markerTarget = null;   // { kind: "pivot", animId, trackIdx } | { kind: "point", ptId }
+  let markerInputs = null;   // [inputX, inputY, inputZ] synchronisés pendant le drag du marqueur 3D
   let texLib = null, texLibLoading = false; // textures réutilisables : celles de l'atelier, envoyées, et du jeu
   const sent = new Set();    // textures envoyées pendant cette visite
   const tabs = h("div.at-tabs");
@@ -98,6 +117,7 @@ export function mountAtelier(root, id) {
     if (hs !== headSig) { headSig = hs; renderHead(); }
     renderStage();
     renderVersions();
+    updateChatScopeBar();
     if (a.conversationId !== convId) {
       conv?.destroy();
       convId = a.conversationId;
@@ -184,8 +204,11 @@ export function mountAtelier(root, id) {
   function renderVersions() {
     const list = shownVersions();
     const inAsm = view === "assemblage";
+    const hideFrise = inAsm && !showVersions && !cmp;
+    versions.hidden = hideFrise;
+    if (hideFrise) { versSig = "hidden"; clear(versions); return; }
     const usedN = inAsm && pieceSel ? usedVersion(pieceSel)?.n : null;
-    const s = JSON.stringify([selV, cmp, cmpStyle, a.statut, a.versions, a.cible, view, pieceSel, usedN]);
+    const s = JSON.stringify([selV, cmp, cmpStyle, a.statut, a.versions, a.cible, view, pieceSel, usedN, showVersions]);
     if (s === versSig) return;
     versSig = s;
     const n = list.length;
@@ -249,7 +272,7 @@ export function mountAtelier(root, id) {
 
   function renderTabs() {
     const ps = pieces();
-    const s = JSON.stringify([view, pieceSel, scope, ps, a.versions.length, !!a.assemblage, draft?.placements.map((p) => p.piece), undoStack.length, redoStack.length, open()]);
+    const s = JSON.stringify([view, pieceSel, scope, ps, a.versions.length, !!a.assemblage, draft?.placements.map((p) => p.piece), undoStack.length, redoStack.length, open(), showVersions]);
     if (s === tabsSig) return;
     tabsSig = s;
     if (!hasPieces() && !hasGlb()) { clear(tabs); tabs.hidden = true; return; }
@@ -257,31 +280,59 @@ export function mountAtelier(root, id) {
     const placed = new Set((draft?.placements ?? []).map((p) => p.piece));
     fill(tabs,
       draft ? h("button.at-tab" + (view === "assemblage" && !scope ? ".on" : ""), {
-        type: "button", title: "Toutes les pièces placées ensemble : déplacer, tourner, zones de couleur, matières et textures",
-        onclick: () => { view = "assemblage"; scope = null; cmp = null; clearShape(); pieceSel = primaryPl() ? draft?.placements.find((p) => p.id === primaryPl())?.piece ?? null : null; render(); },
+        type: "button", title: "Vue d'ensemble : placer, tourner, texturer et animer l'assemblage complet",
+        onclick: () => {
+          stopAnim(true);
+          view = "assemblage"; scope = null; cmp = null; clearShape(); clearMarker();
+          pieceSel = primaryPl() ? draft?.placements.find((p) => p.id === primaryPl())?.piece ?? null : null;
+          chatScope = { cible: "assemblage", piece: chatScope.piece ?? ps[0] ?? null };
+          render();
+        },
       }, icon("layers", 14), hasPieces() ? "Assemblage" : "Textures et matières") : null,
       h("span.at-tabs-sep"),
-      ps.map((p) => h("button.at-tab" + ((view === "version" || scope) && pieceSel === p ? ".on" : ""), {
-        type: "button", title: placed.has(p) || !a.assemblage ? `Versions de la pièce « ${p} »` : `« ${p} » n'est pas encore placée dans l'assemblage`,
-        onclick: () => { view = "version"; scope = null; clearShape(); pieceSel = p; followLast = true; cmp = null; render(); },
-      }, h("span", p), h("span.muted.small", String(a.versions.filter((v) => pieceOfV(v) === p).length)),
-        a.assemblage && !placed.has(p) ? h("span.at-tab-dot", { title: "non placée" }) : null)),
+      ps.map((p) => {
+        const isGlb = a.versions.some((v) => pieceOfV(v) === p && extOf(v.fichier) === ".glb");
+        const active = (scope === p) || (view === "version" && pieceSel === p);
+        return h("button.at-tab" + (active ? ".on" : ""), {
+          type: "button", title: `Isoler et modifier la pièce « ${p} »`,
+          onclick: () => {
+            stopAnim(true);
+            clearShape(); clearMarker(); cmp = null; pieceSel = p; followLast = true;
+            chatScope = { cible: "piece", piece: p };
+            if (draft && isGlb) {
+              view = "assemblage"; scope = p; selPls = []; zoneSel = null; texTarget = null;
+              if (inspTab === "animations") inspTab = "pieces";
+              inspSig = "";
+            } else {
+              view = "version"; scope = null;
+            }
+            render();
+          },
+        }, h("span", p), h("span.muted.small", String(a.versions.filter((v) => pieceOfV(v) === p).length)),
+          a.assemblage && !placed.has(p) ? h("span.at-tab-dot", { title: "non placée" }) : null);
+      }),
       h("span.spacer"),
       view === "assemblage" && open() && draft ? [
-        h("button.btn.ghost.small", { type: "button", disabled: !undoStack.length, title: "Annuler la dernière action sur l'assemblage (Ctrl+Z)", onclick: () => undo() }, icon("history", 13), "Annuler"),
+        h("button.btn.ghost.small", { type: "button", disabled: !undoStack.length, title: "Annuler la dernière action (Ctrl+Z)", onclick: () => undo() }, icon("history", 13), "Annuler"),
         h("button.btn.ghost.small", { type: "button", disabled: !redoStack.length, title: "Rétablir l'action annulée (Ctrl+Y / Ctrl+Maj+Z)", onclick: () => redo() }, icon("refresh", 13), "Rétablir"),
       ] : null,
-      // Pièce choisie : ses versions, ou ses matières et textures (zones, bibliothèque, réglages) seule dans la vue.
-      draft && pieceSel && hasPieces() && a.versions.some((v) => pieceOfV(v) === pieceSel && extOf(v.fichier) === ".glb") ? h("div.seg",
-        h("button" + (view === "version" ? ".on" : ""), { type: "button", onclick: () => { view = "version"; scope = null; clearShape(); render(); } }, "Versions"),
-        h("button" + (scope === pieceSel ? ".on" : ""), { type: "button", title: `Zones, textures, formes et matières de « ${pieceSel} » seule`, onclick: () => { view = "assemblage"; scope = pieceSel; selPls = []; zoneSel = null; texTarget = null; clearShape(); cmp = null; inspSig = ""; render(); } }, icon("palette", 12), "Matières et textures")) : null,
+      view === "assemblage" ? h("button.btn.small" + (showVersions ? ".on" : ".ghost"), {
+        type: "button", title: "Afficher/masquer l'historique des versions",
+        onclick: () => { showVersions = !showVersions; tabsSig = ""; renderTabs(); renderVersions(); },
+      }, icon("history", 13), `Versions (${shownVersions().length})`) : null,
       view === "version" && pieceSel ? h("button.btn.ghost.small", { type: "button", onclick: () => { pieceSel = null; followLast = true; render(); } }, "Toutes les versions") : null);
   }
 
   /* ---------- Assemblage : brouillon local, historique Ctrl+Z, enregistrement serveur ---------- */
 
   const clone = (x) => JSON.parse(JSON.stringify(x));
-  const snapDraft = () => (draft ? { placements: clone(draft.placements), versions: clone(draft.versions), materiaux: clone(draft.materiaux) } : null);
+  const snapDraft = () => (draft ? {
+    placements: clone(draft.placements),
+    versions: clone(draft.versions),
+    materiaux: clone(draft.materiaux),
+    animations: clone(draft.animations ?? []),
+    points: clone(draft.points ?? []),
+  } : null);
 
   /** Figer explicitement les numéros de versions utilisés (utile avant une opération CSG ou un undo/redo). */
   function pinVersions(snap) {
@@ -321,7 +372,8 @@ export function mountAtelier(root, id) {
 
   function undo() {
     if (!open() || view !== "assemblage" || !draft || !undoStack.length) return;
-    clearShape();
+    stopAnim(true);
+    clearShape(); clearMarker();
     const cur = pinVersions(snapDraft());
     const prev = undoStack.pop();
     if (cur) redoStack.push(cur);
@@ -330,7 +382,8 @@ export function mountAtelier(root, id) {
 
   function redo() {
     if (!open() || view !== "assemblage" || !draft || !redoStack.length) return;
-    clearShape();
+    stopAnim(true);
+    clearShape(); clearMarker();
     const cur = pinVersions(snapDraft());
     const next = redoStack.pop();
     if (cur) undoStack.push(cur);
@@ -343,7 +396,7 @@ export function mountAtelier(root, id) {
       if (dirty || saving) return;
       const ps = [...new Set(a.versions.filter((v) => extOf(v.fichier) === ".glb").map(pieceOfV))];
       if (draftRev !== -2 || draft?._pieces !== ps.join()) {
-        draft = ps.length ? { _pieces: ps.join(),  placements: ps.map((p) => ({ id: `${p}-1`, piece: p, position: [0, 0, 0], rotation: [0, 0, 0], echelle: [1, 1, 1] })), versions: {}, materiaux: {} } : null;
+        draft = ps.length ? { _pieces: ps.join(), placements: ps.map((p) => ({ id: `${p}-1`, piece: p, position: [0, 0, 0], rotation: [0, 0, 0], echelle: [1, 1, 1] })), versions: {}, materiaux: {}, animations: [], points: [] } : null;
         draftRev = -2;
         inspSig = "";
         if (!lastSnap && draft) lastSnap = snapDraft();
@@ -351,7 +404,13 @@ export function mountAtelier(root, id) {
       return;
     }
     if (dirty || saving || a.assemblage.rev === draftRev) return;
-    draft = { placements: clone(a.assemblage.placements), versions: clone(a.assemblage.versions), materiaux: clone(a.assemblage.materiaux) };
+    draft = {
+      placements: clone(a.assemblage.placements),
+      versions: clone(a.assemblage.versions),
+      materiaux: clone(a.assemblage.materiaux),
+      animations: clone(a.assemblage.animations ?? []),
+      points: clone(a.assemblage.points ?? []),
+    };
     draftRev = a.assemblage.rev;
     inspSig = "";
     if (!lastSnap || a.assemblage.parHumain === false) lastSnap = snapDraft();
@@ -382,6 +441,21 @@ export function mountAtelier(root, id) {
       p.id = nid;
     }
     selPls = selPls.map((id) => renamed.get(id) ?? id).filter((id, i, arr) => arr.indexOf(id) === i);
+    const valid = new Set(draft.placements.map((p) => p.id));
+    if (draft.animations?.length) {
+      draft.animations = draft.animations
+        .map((clip) => ({
+          ...clip,
+          pistes: clip.pistes.map((tr) => ({ ...tr, cible: renamed.get(tr.cible) ?? tr.cible })).filter((tr) => valid.has(tr.cible)),
+        }))
+        .filter((clip) => clip.pistes.length > 0);
+    }
+    if (draft.points?.length) {
+      draft.points = draft.points.map((pt) => {
+        const np = pt.parent ? (renamed.get(pt.parent) ?? pt.parent) : undefined;
+        return { ...pt, parent: np && valid.has(np) ? np : undefined };
+      });
+    }
   }
 
   async function save() {
@@ -434,7 +508,7 @@ export function mountAtelier(root, id) {
       asmViewer = viewer3d({
         label: "assemblage",
         onPick: (hit, mod) => {
-          if (shapeDraft) return;
+          if (shapeDraft || markerTarget || animPlaying) return;
           if (!hit) {
             selPls = [];
             pieceSel = scope || null;
@@ -449,6 +523,7 @@ export function mountAtelier(root, id) {
           if (hit?.materiau) {
             const c = asmViewer.allMaterials().find((m) => m.key === `${hit.piece}/${hit.materiau}`)?.zone;
             if (c && c !== zoneSel) { zoneSel = c; if (texTarget?.kind === "zone") texTarget = null; }
+            if (inspTab === "textures") texMode = "piece";
           }
           asmViewer.select(selPls, gizmoMode);
           inspSig = "";
@@ -456,6 +531,7 @@ export function mountAtelier(root, id) {
           renderVersions();
         },
         onTransform: open() ? (pid, t) => {
+          if (animPlaying) stopAnim(true);
           const p = draft.placements.find((x) => x.id === pid);
           if (!p) return;
           Object.assign(p, t);
@@ -466,6 +542,7 @@ export function mountAtelier(root, id) {
           saveTimer = setTimeout(save, 600);
         } : null,
         onTransformMany: open() ? (updates) => {
+          if (animPlaying) stopAnim(true);
           let touched = false;
           for (const [pid, t] of Object.entries(updates)) {
             const p = draft.placements.find((x) => x.id === pid);
@@ -501,7 +578,9 @@ export function mountAtelier(root, id) {
     asmViewer.loadAssembly(list, draft.materiaux, fileUrl, projectionOf()).then(() => {
       if (dead) return;
       if (shapeDraft) asmViewer.setShapeGhost(shapeDraft, shapeDraft.gizmo, onGhostTransform);
+      else if (markerTarget) syncMarkerGizmo();
       else if (selPls.length) asmViewer.select(selPls, gizmoMode);
+      syncAnimVisuals();
       renderInspector();
     });
     renderInspector();
@@ -516,6 +595,108 @@ export function mountAtelier(root, id) {
     asmViewer?.clearShapeGhost();
   }
 
+  function clearMarker() {
+    if (!markerTarget) return;
+    markerTarget = null;
+    markerInputs = null;
+    asmViewer?.setMarkerGizmo(null);
+  }
+
+  function stopAnim(clearPose = true) {
+    if (animRaf) { cancelAnimationFrame(animRaf); animRaf = 0; }
+    animPlaying = false;
+    animLastTs = 0;
+    if (clearPose && draft) {
+      animTime = 0;
+      asmViewer?.clearAnimationPose(draft.placements);
+    }
+    if (animPlayBtn) animPlayBtn.textContent = "▶ Jouer";
+    if (animScrubber && clearPose) animScrubber.value = "0";
+    if (animTimeEl && clearPose) animTimeEl.textContent = "0.00 s";
+  }
+
+  function activeClip() {
+    const list = draft?.animations ?? [];
+    if (!list.length) { selAnimId = null; return null; }
+    const hit = list.find((c) => c.id === selAnimId) ?? list[0];
+    selAnimId = hit.id;
+    return hit;
+  }
+
+  function clipTotalDur(clip) {
+    const d = Math.max(0.05, Number(clip?.duree) || 1);
+    return clip?.mode === "ping_pong" ? d * 2 : d;
+  }
+
+  function syncAnimVisuals() {
+    if (!asmViewer || !draft) return;
+    if (inspTab === "animations" && !scope) {
+      asmViewer.setAttachmentMarkers(draft.points ?? [], selPtId);
+      const c = activeClip();
+      if (c && (animPlaying || animTime > 0)) asmViewer.setAnimationPose(c, animTime, draft.placements);
+    } else {
+      asmViewer.setAttachmentMarkers([], null);
+    }
+  }
+
+  function syncMarkerGizmo() {
+    if (!markerTarget || !asmViewer || !draft) { asmViewer?.setMarkerGizmo(null); return; }
+    if (markerTarget.kind === "pivot") {
+      const clip = (draft.animations ?? []).find((c) => c.id === markerTarget.animId);
+      const tr = clip?.pistes?.[markerTarget.trackIdx];
+      if (!tr) { clearMarker(); return; }
+      const pos = tr.pivot ?? asmViewer.placementBounds(tr.cible)?.center ?? [0, 0, 0];
+      tr.pivot = [...pos];
+      asmViewer.setMarkerGizmo({ position: pos, color: 0xffd166 }, (np) => {
+        tr.pivot = np;
+        markerInputs?.forEach((inp, i) => { if (document.activeElement !== inp) inp.value = String(np[i]); });
+        dirty = true; draftEpoch++; clearTimeout(saveTimer); saveTimer = setTimeout(save, 600);
+      });
+    } else if (markerTarget.kind === "point") {
+      const pt = (draft.points ?? []).find((x) => x.id === markerTarget.ptId);
+      if (!pt) { clearMarker(); return; }
+      asmViewer.setMarkerGizmo({ position: pt.position, color: 0xff8997 }, (np) => {
+        pt.position = np;
+        markerInputs?.forEach((inp, i) => { if (document.activeElement !== inp) inp.value = String(np[i]); });
+        asmViewer.setAttachmentMarkers(draft.points ?? [], selPtId);
+        dirty = true; draftEpoch++; clearTimeout(saveTimer); saveTimer = setTimeout(save, 600);
+      });
+    }
+  }
+
+  function togglePlayAnim() {
+    const clip = activeClip();
+    if (!clip) return;
+    if (animPlaying) { stopAnim(false); return; }
+    clearMarker(); clearShape();
+    animPlaying = true;
+    if (animPlayBtn) animPlayBtn.textContent = "⏸ Pause";
+    const total = clipTotalDur(clip);
+    if (animTime >= total) animTime = 0;
+    animLastTs = performance.now();
+    const tick = (now) => {
+      if (!animPlaying || dead) return;
+      const dt = Math.min(0.1, (now - animLastTs) / 1000);
+      animLastTs = now;
+      animTime += dt;
+      if (clip.mode === "boucle" || clip.mode === "ping_pong") {
+        animTime = animTime % total;
+      } else if (animTime >= total) {
+        animTime = total;
+        asmViewer?.setAnimationPose(clip, animTime, draft.placements);
+        if (animScrubber) animScrubber.value = String(animTime);
+        if (animTimeEl) animTimeEl.textContent = `${animTime.toFixed(2)} s`;
+        stopAnim(false);
+        return;
+      }
+      asmViewer?.setAnimationPose(clip, animTime, draft.placements);
+      if (animScrubber) animScrubber.value = String(animTime);
+      if (animTimeEl) animTimeEl.textContent = `${animTime.toFixed(2)} s`;
+      animRaf = requestAnimationFrame(tick);
+    };
+    animRaf = requestAnimationFrame(tick);
+  }
+
   function onGhostTransform(tf) {
     if (!shapeDraft) return;
     Object.assign(shapeDraft, tf);
@@ -528,6 +709,8 @@ export function mountAtelier(root, id) {
 
   function openShapeCreator(defaultMode) {
     if (!open()) return;
+    stopAnim(true);
+    clearMarker();
     const center = asmViewer?.selectionCenter(scope ? [shownPlacements()[0]?.id].filter(Boolean) : selPls) ?? [0, 0, 0];
     const mode = defaultMode ?? (scope || selPls.length ? "ajouter" : "nouvelle");
     shapeDraft = {
@@ -667,8 +850,11 @@ export function mountAtelier(root, id) {
     selPls = selPls.filter((pid) => draft.placements.some((p) => p.id === pid));
     const sels = selPls.map((pid) => draft.placements.find((p) => p.id === pid)).filter(Boolean);
     const sel = sels.length === 1 ? sels[0] : null;
+    if (scope && inspTab === "animations") inspTab = "pieces";
     const s = JSON.stringify([selPls, draft.placements.map((p) => p.id), draft.versions, a.statut, a.assemblage?.apercu, saving || dirty,
-      asmViewer ? asmViewer.allMaterials().length : 0, draft.materiaux, zoneSel, texLib?.length ?? -1, scope, a.projection?.texture, !!shapeDraft, shapeDraft?.mode, shapeDraft?.forme, shapeDraft?.gizmo, texTarget, boolRemoveTool]);
+      asmViewer ? asmViewer.allMaterials().length : 0, draft.materiaux, zoneSel, texLib?.length ?? -1, scope, a.projection?.texture,
+      !!shapeDraft, shapeDraft?.mode, shapeDraft?.forme, shapeDraft?.gizmo, texTarget, boolRemoveTool, inspTab, texMode,
+      selAnimId, selPtId, animPlaying, animPresetOpen, markerTarget, draft.animations, draft.points]);
     if (s === inspSig && !focusMat) return;
     inspSig = s;
     const ps = pieces();
@@ -680,6 +866,7 @@ export function mountAtelier(root, id) {
         selPls = [pid];
       }
       pieceSel = draft.placements.find((p) => p.id === pid)?.piece ?? null;
+      if (inspTab === "textures") texMode = "piece";
       asmViewer?.select(selPls, gizmoMode);
       inspSig = "";
       renderInspector();
@@ -708,6 +895,12 @@ export function mountAtelier(root, id) {
           h("span.at-pl-name", p.id),
           p.echelle[0] < 0 ? h("span.badge", { title: "symétrique (échelle x négative)" }, "miroir") : null,
           h("span.spacer"),
+          open() ? h("button.icon-btn", { type: "button", title: `Parler de la pièce « ${p.piece} » à l'agent`, onclick: (e) => {
+            e.stopPropagation();
+            chatScope = { cible: "piece", piece: p.piece };
+            updateChatScopeBar();
+            chatTextarea?.focus();
+          } }, icon("chat", 13)) : null,
           edit ? h("button.icon-btn", { type: "button", title: "Dupliquer en miroir gauche/droite", onclick: (e) => {
             e.stopPropagation();
             draft.placements.push({ ...clone(p), id: `${p.piece}-tmp${Date.now()}`, position: [-p.position[0], p.position[1], p.position[2]], rotation: [p.rotation[0], -p.rotation[1], -p.rotation[2]], echelle: [-p.echelle[0], p.echelle[1], p.echelle[2]] });
@@ -736,7 +929,15 @@ export function mountAtelier(root, id) {
           onchange: (e) => {
             const v = Number(e.target.value);
             if (!Number.isFinite(v) || (k === "echelle" && Math.abs(v) < 1e-4)) { e.target.value = String(sel[k][i]); return; }
-            sel[k][i] = v;
+            if (k === "rotation" || k === "echelle") {
+              const next = [...sel[k]];
+              next[i] = v;
+              const tfOut = asmViewer?.setPlacementInPlace(sel.id, { [k]: next });
+              if (tfOut) { Object.assign(sel, tfOut); writeTransformInputs(sel); }
+              else sel[k][i] = v;
+            } else {
+              sel[k][i] = v;
+            }
             changed();
           },
         }));
@@ -752,12 +953,12 @@ export function mountAtelier(root, id) {
         h("div.at-insp-title", h("strong", sel.id), h("span.muted.small", `pièce ${sel.piece}`)),
         edit ? gz : null,
         vecRow("position", "Position (m)", 0.05), vecRow("rotation", "Rotation (°)", 5), vecRow("echelle", "Échelle", 0.05),
-        h("label.at-vec", h("span.field-label", "Version"),
+        vs.length > 1 ? h("label.at-vec", h("span.field-label", "Version"),
           h("select", { disabled: !edit, value: String(used?.n ?? ""), onchange: (e) => {
             const n = Number(e.target.value);
             if (n === vs.at(-1).n) delete draft.versions[sel.piece]; else draft.versions[sel.piece] = n;
             changed(true);
-          } }, [...vs].reverse().map((v) => h("option", { value: String(v.n) }, `v${v.n}${v === vs.at(-1) ? " (dernière)" : ""}`)))));
+          } }, [...vs].reverse().map((v) => h("option", { value: String(v.n) }, `v${v.n}${v === vs.at(-1) ? " (dernière)" : ""}`)))) : null);
     }
 
     const shapeBtn = edit ? h("button.btn.small" + (shapeDraft ? ".primary" : ".ghost"), {
@@ -765,45 +966,96 @@ export function mountAtelier(root, id) {
       onclick: () => (shapeDraft ? (clearShape(), inspSig = "", renderInspector()) : openShapeCreator()),
     }, icon("plus", 13), "Forme") : null;
 
+    const animCount = (draft.animations ?? []).length;
+    const inspTabs = h("div.seg.at-insp-tabs",
+      [
+        ["pieces", scope ? "Formes" : "Pièces", icon("box", 12)],
+        ["textures", "Textures", icon("palette", 12)],
+        ...(!scope ? [["animations", animCount ? `Animations (${animCount})` : "Animations", icon("film", 12)]] : []),
+      ].map(([tabKey, label, ico]) => h("button" + (inspTab === tabKey ? ".on" : ""), {
+        type: "button",
+        onclick: () => {
+          if (inspTab === tabKey) return;
+          if (inspTab === "animations") stopAnim(true);
+          clearMarker(); clearShape();
+          if (tabKey !== "textures") { texTarget = null; }
+          inspTab = tabKey;
+          inspSig = "";
+          syncAnimVisuals();
+          renderInspector(focusMat);
+        },
+      }, ico, " ", label)));
+
     if (scope) {
-      // Une seule pièce : ses zones, ses formes simples, ses textures et ses matières (le placement se règle dans l'assemblage).
       fill(insp,
         h("section.at-insp-sec", h("div.at-insp-title", h("strong", `Pièce « ${scope} »`), h("span.spacer"),
           saving || dirty ? h("span.muted.small", "enregistrement…") : null,
-          shapeBtn,
-          h("button.btn.ghost.small", { type: "button", title: "Revenir à l'assemblage complet", onclick: () => { scope = null; selPls = []; clearShape(); inspSig = ""; render(); } }, icon("layers", 12), "Assemblage")),
+          h("button.btn.ghost.small", { type: "button", title: "Revenir à l'assemblage complet", onclick: () => {
+            scope = null; selPls = []; clearShape(); clearMarker(); inspSig = "";
+            chatScope = { cible: "assemblage", piece: scope }; render();
+          } }, icon("layers", 12), "Assemblage")),
           h("div.muted.small", draft.placements.some((p) => p.piece === scope)
-            ? "Réglages communs à tous ses placements ; ils se voient aussi dans l'assemblage."
+            ? "Réglages communs à tous ses placements dans l'assemblage."
             : "Pas encore placée dans l'assemblage : montrée à l'origine.")),
-        shapeEditor(edit),
-        zonesSection(edit),
-        materialEditors(scope, edit, focusMat));
+        inspTabs,
+        inspTab === "textures"
+          ? [zonesSection(edit), materialEditors(scope, edit, focusMat)]
+          : [
+              h("section.at-insp-sec",
+                h("div.at-insp-title", h("strong", "Sculpture & formes"), h("span.spacer"), shapeBtn),
+                !shapeDraft ? h("div.muted.small", "Ajoute ou soustrais une forme simple sur cette pièce, ou demande des retouches à l'agent ci-contre.") : null),
+              shapeEditor(edit),
+            ]);
       syncTexDrag();
       return;
     }
 
-    const multi = sels.length >= 2 ? multiSelectionInspector(sels, edit) : null;
-    const mats = sel ? materialEditors(sel.piece, edit, focusMat) : null;
     const render = a.assemblage?.apercu;
-    fill(insp,
-      zonesSection(edit),
-      h("section.at-insp-sec",
-        h("div.at-insp-title", h("strong", "Pièces placées"), h("span.spacer"),
-          saving || dirty ? h("span.muted.small", "enregistrement…") : null,
-          sels.length >= 2 ? h("button.btn.small.ghost", { type: "button", onclick: () => { selPls = []; asmViewer?.select([]); inspSig = ""; renderInspector(); } }, "Tout désélectionner") : null,
-          shapeBtn),
-        listEl,
-        h("div.muted.small", "Clique une pièce (Maj+clic ou cases : plusieurs) ; le gizmo déplace la sélection.")),
-      shapeEditor(edit),
-      multi,
-      tf,
-      mats,
-      h("section.at-insp-sec",
-        h("div.at-insp-title", h("strong", "Rendu Godot"), h("span.spacer"),
-          h("button.btn.small.ghost", { type: "button", title: "Rendre l'assemblage dans Godot (comme dans le jeu, ~15 s)", onclick: (e) => godotRender(e.currentTarget) }, icon("camera", 13), "Rendre")),
-        render ? h("img.at-render", { src: fileUrl(render), alt: "Rendu Godot de l'assemblage", title: a.assemblage.apercuRev === a.assemblage.rev ? "Rendu à jour" : "Rendu d'une révision précédente", onclick: () => lightbox(fileUrl(render)) })
-          : h("div.muted.small", "Pas encore de rendu : l'agent en fait un à chaque assemblage, ou clique « Rendre ».")));
+    let tabBody = null;
+    if (inspTab === "pieces") {
+      const multi = sels.length >= 2 ? multiSelectionInspector(sels, edit) : null;
+      tabBody = [
+        h("section.at-insp-sec",
+          h("div.at-insp-title", h("strong", "Pièces placées"), h("span.spacer"),
+            saving || dirty ? h("span.muted.small", "enregistrement…") : null,
+            sels.length >= 2 ? h("button.btn.small.ghost", { type: "button", onclick: () => { selPls = []; asmViewer?.select([]); inspSig = ""; renderInspector(); } }, "Tout désélectionner") : null,
+            shapeBtn),
+          listEl,
+          h("div.muted.small", "Clique pour sélectionner (Maj+clic : plusieurs). Tourner pivote la pièce sur place.")),
+        shapeEditor(edit),
+        multi,
+        tf,
+        h("details.at-fold",
+          h("summary", icon("camera", 13), " Rendu Godot ", render ? h("span.badge", a.assemblage.apercuRev === a.assemblage.rev ? "à jour" : "précédent") : null),
+          h("div.at-fold-body",
+            h("button.btn.small.ghost", { type: "button", title: "Rendre l'assemblage dans Godot (~15 s)", onclick: (e) => godotRender(e.currentTarget) }, icon("camera", 13), "Rendre dans Godot"),
+            render ? h("img.at-render", { src: fileUrl(render), alt: "Rendu Godot de l'assemblage", onclick: () => lightbox(fileUrl(render)) })
+              : h("div.muted.small", "Pas encore de rendu : clique « Rendre dans Godot » ou demande à l'agent."))),
+      ];
+    } else if (inspTab === "textures") {
+      const canPieceTex = !!(sel || sels.length);
+      const texSwitch = h("div.seg",
+        h("button" + (texMode === "zones" || !canPieceTex ? ".on" : ""), { type: "button", onclick: () => { texMode = "zones"; inspSig = ""; renderInspector(); } }, "Zones de couleur"),
+        h("button" + (texMode === "piece" && canPieceTex ? ".on" : ""), {
+          type: "button", disabled: !canPieceTex,
+          title: canPieceTex ? "Régler la pièce sélectionnée seule" : "Clique une pièce dans la vue 3D d'abord",
+          onclick: () => { texMode = "piece"; inspSig = ""; renderInspector(); },
+        }, sel ? `Pièce : ${sel.piece}` : sels.length ? `${sels.length} pièces` : "Pièce seule"));
+      tabBody = [
+        h("section.at-insp-sec",
+          h("div.at-insp-title", h("strong", "Mode de texturage"), h("span.spacer"), saving || dirty ? h("span.muted.small", "enregistrement…") : null),
+          texSwitch),
+        texMode === "piece" && canPieceTex
+          ? (sel ? materialEditors(sel.piece, edit, focusMat) : multiMaterialsInspector(sels, edit))
+          : zonesSection(edit),
+      ];
+    } else {
+      tabBody = animationsInspector(edit);
+    }
+
+    fill(insp, inspTabs, tabBody);
     syncTexDrag();
+    syncAnimVisuals();
   }
 
   /** Panneau de modification groupée + booléens A±B pour 2+ sous-parties sélectionnées. */
@@ -858,15 +1110,53 @@ export function mountAtelier(root, id) {
         h("label.small.simp-check", h("input", { type: "checkbox", checked: boolRemoveTool, disabled: !edit, onchange: (e) => { boolRemoveTool = e.target.checked; } }), " Retirer B de l'assemblage après l'opération"));
     })() : null;
 
-    // Matières & textures groupées pour toutes les pièces sélectionnées
+    return h("section.at-insp-sec",
+      h("div.at-insp-title", h("strong", `Sélection (${sels.length} sous-parties)`), h("span.muted.small", sels.map((p) => p.id).join(" · "))),
+      edit ? gz : null,
+      deltaRow("Δ Pos. (m)", 0.05, 0, ([dx, dy, dz]) => { for (const p of sels) { p.position[0] += dx; p.position[1] += dy; p.position[2] += dz; } }),
+      deltaRow("Δ Rot. (°)", 5, 0, ([rx, ry, rz]) => {
+        for (const p of sels) {
+          const next = [p.rotation[0] + rx, p.rotation[1] + ry, p.rotation[2] + rz];
+          const tfOut = asmViewer?.setPlacementInPlace(p.id, { rotation: next });
+          if (tfOut) Object.assign(p, tfOut);
+          else p.rotation = next;
+        }
+      }),
+      deltaRow("× Échelle", 0.05, 1, ([sx, sy, sz]) => {
+        if (Math.abs(sx) < 1e-4 || Math.abs(sy) < 1e-4 || Math.abs(sz) < 1e-4) return;
+        for (const p of sels) {
+          const next = [p.echelle[0] * sx, p.echelle[1] * sy, p.echelle[2] * sz];
+          const tfOut = asmViewer?.setPlacementInPlace(p.id, { echelle: next });
+          if (tfOut) Object.assign(p, tfOut);
+          else p.echelle = next;
+        }
+      }),
+      h("div.at-group-actions",
+        edit ? h("button.btn.small.ghost", { type: "button", onclick: () => {
+          for (const p of sels) draft.placements.push({ ...clone(p), id: `${p.piece}-tmp${Date.now()}-${Math.random()}` });
+          changed(true);
+        } }, icon("plus", 12), "Dupliquer") : null,
+        edit ? h("button.btn.small.ghost", { type: "button", title: "Dupliquer en miroir X", onclick: () => {
+          for (const p of sels) draft.placements.push({ ...clone(p), id: `${p.piece}-tmp${Date.now()}-${Math.random()}`, position: [-p.position[0], p.position[1], p.position[2]], rotation: [p.rotation[0], -p.rotation[1], -p.rotation[2]], echelle: [-p.echelle[0], p.echelle[1], p.echelle[2]] });
+          changed(true);
+        } }, icon("compare", 12), "Miroir X") : null,
+        edit ? h("button.btn.small.ghost", { type: "button", onclick: () => alignAxis(0) }, "Aligner X") : null,
+        edit ? h("button.btn.small.ghost", { type: "button", onclick: () => alignAxis(1) }, "Aligner Y") : null,
+        edit ? h("button.btn.small.ghost", { type: "button", onclick: () => alignAxis(2) }, "Aligner Z") : null,
+        edit ? h("button.btn.small.danger.ghost", { type: "button", onclick: () => {
+          const drop = new Set(selPls);
+          draft.placements = draft.placements.filter((x) => !drop.has(x.id));
+          selPls = [];
+          asmViewer?.select([]);
+          changed(true);
+        } }, icon("trash", 12), "Retirer") : null),
+      boolSection);
+  }
+
+  function multiMaterialsInspector(sels, edit) {
     const uniquePieces = [...new Set(sels.map((p) => p.piece))];
     const groupMats = uniquePieces.flatMap((piece) => (asmViewer?.materialsOf(piece) ?? []).map((m) => ({ piece, name: m.name, key: `${piece}/${m.name}` })));
-    const groupPseudoZone = {
-      key: `sel:${uniquePieces.join(",")}`,
-      nom: `${uniquePieces.length} pièces`,
-      couleur: "#ffffff",
-      membres: groupMats,
-    };
+    const groupPseudoZone = { key: `sel:${uniquePieces.join(",")}`, nom: `${uniquePieces.length} pièces`, couleur: "#ffffff", membres: groupMats };
     const groupTexLib = groupMats.length ? textureLibBlock(
       common(groupPseudoZone, "texture"),
       (path) => { setZone(groupPseudoZone, { texture: path, projection: null }); changed(); },
@@ -874,47 +1164,253 @@ export function mountAtelier(root, id) {
       edit,
       `Appliquer sur les ${sels.length} sous-parties sélectionnées`,
     ) : null;
-
     const groupMatBlock = groupMats.length ? h("section.at-insp-sec",
       h("div.at-insp-title", h("strong", `Matières des ${sels.length} sous-parties`), h("span.muted.small", uniquePieces.join(", "))),
       h("div.at-mat-row", h("span.field-label", "Couleur"),
         h("input.at-swatch", { type: "color", value: common(groupPseudoZone, "couleur") ?? "#cccccc", disabled: !edit, onchange: (e) => { setZone(groupPseudoZone, { couleur: e.target.value }); changed(); } }),
         edit && groupMats.some((m) => draft.materiaux[m.key]?.texture) ? h("button.btn.ghost.small", { type: "button", onclick: () => { setZone(groupPseudoZone, { texture: null }); changed(); } }, "Retirer textures") : null),
       groupTexLib) : null;
+    return [groupMatBlock, ...uniquePieces.map((piece) => materialEditors(piece, edit, null))];
+  }
 
-    return [
-      h("section.at-insp-sec",
-        h("div.at-insp-title", h("strong", `Sélection (${sels.length} sous-parties)`), h("span.muted.small", sels.map((p) => p.id).join(" · "))),
-        edit ? gz : null,
-        deltaRow("Δ Pos. (m)", 0.05, 0, ([dx, dy, dz]) => { for (const p of sels) { p.position[0] += dx; p.position[1] += dy; p.position[2] += dz; } }),
-        deltaRow("Δ Rot. (°)", 5, 0, ([rx, ry, rz]) => { for (const p of sels) { p.rotation[0] += rx; p.rotation[1] += ry; p.rotation[2] += rz; } }),
-        deltaRow("× Échelle", 0.05, 1, ([sx, sy, sz]) => {
-          if (Math.abs(sx) < 1e-4 || Math.abs(sy) < 1e-4 || Math.abs(sz) < 1e-4) return;
-          for (const p of sels) { p.echelle[0] *= sx; p.echelle[1] *= sy; p.echelle[2] *= sz; }
-        }),
+  function animationsInspector(edit) {
+    draft.animations ??= [];
+    draft.points ??= [];
+    const list = draft.animations;
+    const clip = activeClip();
+    const total = clip ? clipTotalDur(clip) : 1;
+
+    const addClipPreset = (presetKey) => {
+      const def = ANIM_PRESETS.find((x) => x[0] === presetKey) ?? ANIM_PRESETS[0];
+      const baseId = def[0] === "libre" ? "animation" : def[0];
+      const used = new Set(list.map((c) => c.id));
+      let cid = baseId;
+      for (let i = 2; used.has(cid); i++) cid = `${baseId}_${i}`;
+      const targetId = primaryPl() ?? draft.placements[0]?.id;
+      if (!targetId) { toast("Place d'abord une pièce dans l'assemblage.", "error"); return; }
+      const b = asmViewer?.placementBounds(targetId);
+      const endPose = clone(def[5]);
+      const newClip = {
+        id: cid,
+        nom: cid,
+        mode: def[2],
+        duree: def[3],
+        lissage: def[4],
+        description: "",
+        pistes: [{
+          cible: targetId,
+          ...(b ? { pivot: b.center } : {}),
+          cles: [{ t: 0, position: [0, 0, 0], rotation: [0, 0, 0], echelle: [1, 1, 1] }, { t: 1, ...endPose }],
+        }],
+      };
+      list.push(newClip);
+      selAnimId = cid;
+      animPresetOpen = false;
+      stopAnim(true);
+      changed();
+    };
+
+    const headerSec = h("section.at-insp-sec",
+      h("div.at-insp-title", h("strong", "Animations"), h("span.spacer"),
+        saving || dirty ? h("span.muted.small", "enregistrement…") : null,
+        edit ? h("button.btn.small" + (animPresetOpen ? ".primary" : ""), { type: "button", onclick: () => { animPresetOpen = !animPresetOpen; inspSig = ""; renderInspector(); } }, icon("plus", 13), "Nouvelle") : null),
+      animPresetOpen || !list.length ? h("div.at-anim-presets",
+        h("div.muted.small", "Choisis un comportement générique (modifiable ensuite) :"),
+        h("div.at-group-actions", ANIM_PRESETS.map(([k, lbl, , , , , hint]) =>
+          h("button.btn.small.ghost", { type: "button", disabled: !edit || !draft.placements.length, title: hint, onclick: () => addClipPreset(k) }, lbl)))) : null,
+      list.length ? [
+        h("div.at-anim-clips", list.map((c) => h("button.btn.small" + (c.id === clip?.id ? ".on" : ".ghost"), {
+          type: "button",
+          onclick: () => { stopAnim(true); clearMarker(); selAnimId = c.id; inspSig = ""; renderInspector(); },
+        }, c.nom))),
+        clip ? (() => {
+          animTime = Math.min(animTime, total);
+          animPlayBtn = h("button.btn.small.primary", { type: "button", onclick: togglePlayAnim }, animPlaying ? "⏸ Pause" : "▶ Jouer");
+          animScrubber = h("input", {
+            type: "range", min: "0", max: String(total), step: "0.01", value: String(animTime),
+            oninput: (e) => {
+              if (animPlaying) stopAnim(false);
+              animTime = Number(e.target.value);
+              if (animTimeEl) animTimeEl.textContent = `${animTime.toFixed(2)} s`;
+              asmViewer?.setAnimationPose(clip, animTime, draft.placements);
+            },
+          });
+          animTimeEl = h("span.at-val", `${animTime.toFixed(2)} s`);
+          return h("div.at-anim-player",
+            animPlayBtn,
+            h("button.btn.small.ghost", { type: "button", title: "Revenir au repos", onclick: () => stopAnim(true) }, "⏹"),
+            animScrubber,
+            animTimeEl,
+            h("span.muted.small", `/ ${total.toFixed(2)} s`));
+        })() : null,
+      ] : h("div.muted.small", "Aucune animation : clique un modèle ci-dessus pour animer une pièce sur place ou le long d'un axe."));
+
+    let clipSec = null;
+    if (clip) {
+      const addTargetSel = h("select", draft.placements.map((p) => h("option", { value: p.id, selected: p.id === primaryPl() }, p.id)));
+      const pivotBounds = (pid, side) => {
+        const b = asmViewer?.placementBounds(pid);
+        if (!b) return [0, 0, 0];
+        const [x0, y0, z0] = b.min, [x1, y1, z1] = b.max, c = b.center;
+        if (side === "haut") return [c[0], y1, c[2]];
+        if (side === "bas") return [c[0], y0, c[2]];
+        if (side === "avant") return [c[0], c[1], z0];
+        if (side === "arriere") return [c[0], c[1], z1];
+        if (side === "gauche") return [x0, c[1], c[2]];
+        if (side === "droite") return [x1, c[1], c[2]];
+        return c;
+      };
+      const ensureTwoKeys = (tr) => {
+        if (!tr.cles.length) tr.cles.push({ t: 0, position: [0, 0, 0], rotation: [0, 0, 0], echelle: [1, 1, 1] });
+        if (tr.cles.length === 1) tr.cles.push({ t: 1, position: [0, 0, 0], rotation: [0, 0, 0], echelle: [1, 1, 1] });
+        tr.cles.sort((a, b) => a.t - b.t);
+        tr.cles[0].t = 0;
+        tr.cles[tr.cles.length - 1].t = 1;
+      };
+      clipSec = h("section.at-insp-sec",
+        h("div.at-insp-title", h("strong", clip.nom), h("span.muted.small", `${clip.mode} · ${clip.duree} s`), h("span.spacer"),
+          edit ? h("button.icon-btn", { type: "button", title: "Supprimer cette animation", onclick: () => {
+            stopAnim(true); clearMarker();
+            draft.animations = list.filter((x) => x !== clip);
+            selAnimId = draft.animations[0]?.id ?? null;
+            changed();
+          } }, icon("trash", 13)) : null),
+        h("label.at-mat-row", h("span.field-label", "Nom"),
+          h("input", { type: "text", value: clip.nom, disabled: !edit, onchange: (e) => { const v = e.target.value.trim(); if (v) { clip.nom = v; changed(); } } })),
+        h("div.at-anim-meta",
+          h("label.at-mat-row", h("span.field-label", "Mode"),
+            h("select", { disabled: !edit, value: clip.mode, onchange: (e) => { stopAnim(true); clip.mode = e.target.value; changed(); } },
+              [["bascule", "Bascule (aller / retour)"], ["boucle", "Boucle continue"], ["ping_pong", "Ping-pong"], ["une_fois", "Une fois"], ["parametre", "Pilotée par le jeu (0..1)"]].map(([k, l]) => h("option", { value: k }, l)))),
+          h("label.at-mat-row", h("span.field-label", "Durée (s)"),
+            h("input", { type: "number", min: "0.05", max: "120", step: "0.1", value: String(clip.duree), disabled: !edit, onchange: (e) => { const v = Number(e.target.value); if (v >= 0.05 && v <= 120) { stopAnim(true); clip.duree = v; changed(); } } })),
+          h("label.at-mat-row", h("span.field-label", "Lissage"),
+            h("select", { disabled: !edit, value: clip.lissage, onchange: (e) => { clip.lissage = e.target.value; changed(); } },
+              [["smooth", "Doux (départ & arrivée)"], ["linear", "Linéaire (constant)"], ["ease_in", "Accéléré"], ["ease_out", "Décéléré"]].map(([k, l]) => h("option", { value: k }, l)))),
+          h("label.at-mat-row", h("span.field-label", "Déclencheur"),
+            h("input", { type: "text", value: clip.description ?? "", placeholder: "ex. touche G, en vol, en approche…", disabled: !edit, onchange: (e) => { clip.description = e.target.value.trim() || undefined; changed(); } }))),
+        h("div.at-insp-title", h("strong.small", "Pistes (pièces animées)"), h("span.spacer"),
+          edit && draft.placements.length ? [addTargetSel, h("button.btn.small.ghost", { type: "button", onclick: () => {
+            const cId = addTargetSel.value;
+            const b = asmViewer?.placementBounds(cId);
+            clip.pistes.push({ cible: cId, ...(b ? { pivot: b.center } : {}), cles: [{ t: 0, position: [0, 0, 0], rotation: [0, 0, 0], echelle: [1, 1, 1] }, { t: 1, position: [0, 0, 0], rotation: [90, 0, 0], echelle: [1, 1, 1] }] });
+            changed();
+          } }, icon("plus", 12), "Piste")] : null),
+        clip.pistes.map((tr, ti) => {
+          ensureTwoKeys(tr);
+          const k0 = tr.cles[0], k1 = tr.cles[tr.cles.length - 1];
+          const isPivotPick = markerTarget?.kind === "pivot" && markerTarget.animId === clip.id && markerTarget.trackIdx === ti;
+          const pv = tr.pivot ?? asmViewer?.placementBounds(tr.cible)?.center ?? [0, 0, 0];
+          const pvInputs = [0, 1, 2].map((i) => h("input", {
+            type: "number", step: "0.05", value: String(pv[i] ?? 0), disabled: !edit,
+            onchange: (e) => {
+              const v = Number(e.target.value);
+              if (!Number.isFinite(v)) return;
+              tr.pivot = [...pv]; tr.pivot[i] = v;
+              if (isPivotPick) syncMarkerGizmo();
+              changed();
+            },
+          }));
+          if (isPivotPick) markerInputs = pvInputs;
+          const keyVec = (keyObj, prop, label, step, def) => {
+            const cur = keyObj[prop] ?? [...def];
+            return h("div.at-vec", h("span.field-label", label), [0, 1, 2].map((i) => h("input", {
+              type: "number", step: String(step), value: String(cur[i]), disabled: !edit,
+              onchange: (e) => {
+                const v = Number(e.target.value);
+                if (!Number.isFinite(v) || (prop === "echelle" && Math.abs(v) < 1e-4)) { e.target.value = String(cur[i]); return; }
+                const arr = [...(keyObj[prop] ?? def)];
+                arr[i] = v;
+                keyObj[prop] = arr;
+                if (animTime > 0) asmViewer?.setAnimationPose(clip, animTime, draft.placements);
+                changed();
+              },
+            })));
+          };
+          return h("div.at-anim-track",
+            h("div.at-mat-head", h("strong.mono.small", tr.cible), h("span.spacer"),
+              edit && clip.pistes.length > 1 ? h("button.icon-btn", { type: "button", title: "Retirer cette piste", onclick: () => { clearMarker(); clip.pistes.splice(ti, 1); changed(); } }, icon("x", 13)) : null),
+            h("div.at-pivot-row",
+              h("span.field-label", "Pivot"),
+              h("div.at-pivot-presets", [["centre", "Centre"], ["haut", "Haut"], ["bas", "Bas"], ["avant", "Avant"], ["arriere", "Arrière"], ["gauche", "G"], ["droite", "D"]].map(([side, lbl]) =>
+                h("button.btn.ghost.small", { type: "button", disabled: !edit, onclick: () => {
+                  tr.pivot = pivotBounds(tr.cible, side);
+                  if (isPivotPick) syncMarkerGizmo();
+                  changed();
+                } }, lbl)),
+              edit ? h("button.btn.small" + (isPivotPick ? ".primary" : ".ghost"), { type: "button", title: "Placer le pivot au gizmo dans la vue 3D", onclick: () => {
+                if (isPivotPick) clearMarker();
+                else { stopAnim(true); clearShape(); markerTarget = { kind: "pivot", animId: clip.id, trackIdx: ti }; syncMarkerGizmo(); }
+                inspSig = ""; renderInspector();
+              } }, icon("crosshair", 12), isPivotPick ? "OK" : "Gizmo") : null)),
+            h("details.at-fold",
+              h("summary", `Pivot exact (${pv.map((n) => Number(n).toFixed(2)).join(", ")})`),
+              h("div.at-fold-body", h("div.at-vec", h("span.field-label", "XYZ (m)"), pvInputs))),
+            keyVec(k1, "position", "Pos. fin (m)", 0.05, [0, 0, 0]),
+            keyVec(k1, "rotation", "Rot. fin (°)", 5, [0, 0, 0]),
+            keyVec(k1, "echelle", "Échelle fin", 0.05, [1, 1, 1]),
+            h("div.at-group-actions",
+              h("label.small.simp-check", h("input", { type: "checkbox", checked: k0.visible === false, disabled: !edit, onchange: (e) => { if (e.target.checked) k0.visible = false; else delete k0.visible; changed(); } }), " Cacher au début (t=0)"),
+              h("label.small.simp-check", h("input", { type: "checkbox", checked: k1.visible === false, disabled: !edit, onchange: (e) => { if (e.target.checked) k1.visible = false; else delete k1.visible; changed(); } }), " Cacher à la fin (t=1)")),
+            h("details.at-fold",
+              h("summary", `Pose de départ (t=0) & clés (${tr.cles.length})`),
+              h("div.at-fold-body",
+                keyVec(k0, "position", "Pos. début", 0.05, [0, 0, 0]),
+                keyVec(k0, "rotation", "Rot. début", 5, [0, 0, 0]),
+                keyVec(k0, "echelle", "Échelle déb.", 0.05, [1, 1, 1]),
+                edit ? h("button.btn.small.ghost", { type: "button", onclick: () => { tr.cles.splice(tr.cles.length - 1, 0, { t: 0.5, position: [0, 0, 0], rotation: [0, 0, 0], echelle: [1, 1, 1] }); changed(); } }, icon("plus", 12), "Ajouter une clé à t=0.5") : null,
+                tr.cles.slice(1, -1).map((km, mi) => h("div.at-key-mid",
+                  h("div.at-mat-row", h("span.field-label", "Instant (0..1)"),
+                    h("input", { type: "number", min: "0.01", max: "0.99", step: "0.05", value: String(km.t), disabled: !edit, onchange: (e) => { const v = Number(e.target.value); if (v > 0 && v < 1) { km.t = v; tr.cles.sort((a, b) => a.t - b.t); changed(); } } }),
+                    edit ? h("button.icon-btn", { type: "button", onclick: () => { tr.cles.splice(mi + 1, 1); changed(); } }, icon("x", 12)) : null),
+                  keyVec(km, "position", "Position", 0.05, [0, 0, 0]),
+                  keyVec(km, "rotation", "Rotation (°)", 5, [0, 0, 0]))))));
+        }));
+    }
+
+    const pts = draft.points;
+    const ptsSec = h("details.at-fold", { open: pts.length > 0 || markerTarget?.kind === "point" },
+      h("summary", icon("crosshair", 13), ` Points d'attache / Sockets (${pts.length})`),
+      h("div.at-fold-body",
         h("div.at-group-actions",
+          h("span.muted.small", "Points nommés exportés dans le .glb (effets, lumières, projectiles, caméra…)."),
+          h("span.spacer"),
           edit ? h("button.btn.small.ghost", { type: "button", onclick: () => {
-            for (const p of sels) draft.placements.push({ ...clone(p), id: `${p.piece}-tmp${Date.now()}-${Math.random()}` });
-            changed(true);
-          } }, icon("plus", 12), "Dupliquer") : null,
-          edit ? h("button.btn.small.ghost", { type: "button", title: "Dupliquer en miroir X", onclick: () => {
-            for (const p of sels) draft.placements.push({ ...clone(p), id: `${p.piece}-tmp${Date.now()}-${Math.random()}`, position: [-p.position[0], p.position[1], p.position[2]], rotation: [p.rotation[0], -p.rotation[1], -p.rotation[2]], echelle: [-p.echelle[0], p.echelle[1], p.echelle[2]] });
-            changed(true);
-          } }, icon("compare", 12), "Miroir X") : null,
-          edit ? h("button.btn.small.ghost", { type: "button", onclick: () => alignAxis(0) }, "Aligner X") : null,
-          edit ? h("button.btn.small.ghost", { type: "button", onclick: () => alignAxis(1) }, "Aligner Y") : null,
-          edit ? h("button.btn.small.ghost", { type: "button", onclick: () => alignAxis(2) }, "Aligner Z") : null,
-          edit ? h("button.btn.small.danger.ghost", { type: "button", onclick: () => {
-            const drop = new Set(selPls);
-            draft.placements = draft.placements.filter((x) => !drop.has(x.id));
-            selPls = [];
-            asmViewer?.select([]);
-            changed(true);
-          } }, icon("trash", 12), "Retirer") : null),
-        boolSection),
-      groupMatBlock,
-      ...uniquePieces.map((piece) => materialEditors(piece, edit, null)),
-    ];
+            const used = new Set(pts.map((p) => p.id));
+            let pid = "point_1";
+            for (let i = 2; used.has(pid); i++) pid = `point_${i}`;
+            const center = asmViewer?.selectionCenter(selPls) ?? [0, 0, 0];
+            pts.push({ id: pid, ...(primaryPl() ? { parent: primaryPl() } : {}), position: center, rotation: [0, 0, 0], role: "" });
+            selPtId = pid;
+            changed();
+          } }, icon("plus", 12), "Ajouter") : null),
+        pts.map((pt, pi) => {
+          const isPick = markerTarget?.kind === "point" && markerTarget.ptId === pt.id;
+          const pInputs = [0, 1, 2].map((i) => h("input", {
+            type: "number", step: "0.05", value: String(pt.position[i]), disabled: !edit,
+            onchange: (e) => { const v = Number(e.target.value); if (Number.isFinite(v)) { pt.position[i] = v; if (isPick) syncMarkerGizmo(); changed(); } },
+          }));
+          if (isPick) markerInputs = pInputs;
+          return h("div.at-anim-track" + (pt.id === selPtId ? ".on" : ""), { onclick: () => { if (selPtId !== pt.id) { selPtId = pt.id; syncAnimVisuals(); } } },
+            h("div.at-mat-head",
+              h("input", { type: "text", value: pt.id, disabled: !edit, style: { width: "130px" }, onchange: (e) => { const v = e.target.value.trim(); if (v) { pt.id = v; selPtId = v; changed(); } } }),
+              edit ? h("button.btn.small" + (isPick ? ".primary" : ".ghost"), { type: "button", title: "Déplacer ce point au gizmo 3D", onclick: (e) => {
+                e.stopPropagation();
+                if (isPick) clearMarker();
+                else { stopAnim(true); clearShape(); selPtId = pt.id; markerTarget = { kind: "point", ptId: pt.id }; syncMarkerGizmo(); }
+                inspSig = ""; renderInspector();
+              } }, icon("crosshair", 12), isPick ? "OK" : "Gizmo") : null,
+              h("span.spacer"),
+              edit ? h("button.icon-btn", { type: "button", onclick: (e) => { e.stopPropagation(); if (isPick) clearMarker(); pts.splice(pi, 1); changed(); } }, icon("trash", 12)) : null),
+            h("label.at-mat-row", h("span.field-label", "Parent"),
+              h("select", { disabled: !edit, value: pt.parent ?? "", onchange: (e) => { pt.parent = e.target.value || undefined; changed(); } },
+                h("option", { value: "" }, "(racine de l'asset)"),
+                draft.placements.map((p) => h("option", { value: p.id }, p.id)))),
+            h("label.at-mat-row", h("span.field-label", "Rôle"),
+              h("input", { type: "text", value: pt.role ?? "", placeholder: "effet, lumière, caméra, contact…", disabled: !edit, onchange: (e) => { pt.role = e.target.value.trim() || undefined; changed(); } })),
+            h("div.at-vec", h("span.field-label", "Position (m)"), pInputs));
+        })));
+
+    return [headerSec, clipSec, ptsSec];
   }
 
   /** Bibliothèque partagée de textures cliquables et glissables. */
@@ -972,11 +1468,14 @@ export function mountAtelier(root, id) {
     const r0 = getReg();
     return h("div.at-texplace",
       h("div.at-texplace-head", drag, isActive ? h("span.muted.small", "glisser : déplacer · molette : taille · Maj + molette : tourner") : null),
-      h("label.at-mat-row", h("span.field-label", "Taille"), sT, nT, h("span.muted.small", "m")),
-      h("label.at-mat-row", h("span.field-label", "Glisser ↔"), sX, oX),
-      h("label.at-mat-row", h("span.field-label", "Glisser ↕"), sY, oY),
-      h("label.at-mat-row", h("span.field-label", "Angle"), sA, oA),
-      edit && (r0.decalage || r0.angle || (r0.taille ?? 1) !== 1) ? h("button.btn.ghost.small", { type: "button", onclick: () => { patchReg({ decalage: null, angle: null, taille: null }); changed(); } }, icon("refresh", 12), "Recentrer") : null);
+      h("details.at-fold",
+        h("summary", `Placement UV (${(r0.taille ?? 1).toFixed(2)} m · ${Math.round(r0.angle ?? 0)}°)`),
+        h("div.at-fold-body",
+          h("label.at-mat-row", h("span.field-label", "Taille"), sT, nT, h("span.muted.small", "m")),
+          h("label.at-mat-row", h("span.field-label", "Glisser ↔"), sX, oX),
+          h("label.at-mat-row", h("span.field-label", "Glisser ↕"), sY, oY),
+          h("label.at-mat-row", h("span.field-label", "Angle"), sA, oA),
+          edit && (r0.decalage || r0.angle || (r0.taille ?? 1) !== 1) ? h("button.btn.ghost.small", { type: "button", onclick: () => { patchReg({ decalage: null, angle: null, taille: null }); changed(); } }, icon("refresh", 12), "Recentrer") : null)));
   }
 
   /** Une carte par matériau de la pièce : couleur, métal, rugosité, émission, texture + bibliothèque et placement UV. */
@@ -1149,7 +1648,7 @@ export function mountAtelier(root, id) {
   }
   /** Mode « glisser la texture » de la vue, branché sur la zone choisie OU sur le matériau d'une sous-partie. */
   function syncTexDrag() {
-    if (view !== "assemblage" || !texTarget || !open() || shapeDraft) {
+    if (view !== "assemblage" || !texTarget || !open() || shapeDraft || markerTarget || inspTab !== "textures") {
       asmViewer?.setTextureDrag(null);
       return;
     }
@@ -1297,15 +1796,50 @@ export function mountAtelier(root, id) {
 
   /* ---------- Composeur : texte, images (référence ou capture), capture annotée de la visionneuse ---------- */
 
+  function updateChatScopeBar() {
+    if (!chatScopeBar || !a) return;
+    const ps = pieces();
+    if (!ps.length) { chatScope = { cible: "assemblage", piece: null }; clear(chatScopeBar); chatScopeBar.hidden = true; return; }
+    chatScopeBar.hidden = false;
+    if (chatScope.cible === "piece" && (!chatScope.piece || !ps.includes(chatScope.piece))) {
+      chatScope.piece = pieceSel && ps.includes(pieceSel) ? pieceSel : ps[0];
+    }
+    const curPiece = chatScope.piece && ps.includes(chatScope.piece) ? chatScope.piece : ps[0];
+    const selEl = h("select", {
+      disabled: !open(),
+      value: curPiece,
+      onchange: (e) => { chatScope = { cible: "piece", piece: e.target.value }; updateChatScopeBar(); },
+    }, ps.map((p) => h("option", { value: p }, p)));
+    fill(chatScopeBar,
+      h("span.muted.small", "Parler de :"),
+      h("button.btn.small" + (chatScope.cible === "assemblage" ? ".on" : ".ghost"), {
+        type: "button",
+        onclick: () => { chatScope = { cible: "assemblage", piece: curPiece }; updateChatScopeBar(); chatTextarea?.focus(); },
+      }, icon("layers", 12), "Assemblage"),
+      h("button.btn.small" + (chatScope.cible === "piece" ? ".on" : ".ghost"), {
+        type: "button",
+        onclick: () => { chatScope = { cible: "piece", piece: curPiece }; updateChatScopeBar(); chatTextarea?.focus(); },
+      }, icon("box", 12), "Pièce"),
+      chatScope.cible === "piece" ? selEl : null);
+    if (chatTextarea) {
+      chatTextarea.placeholder = chatScope.cible === "piece"
+        ? `Retouche sur « ${curPiece} » seule… (Colle une image avec Ctrl+V ou joins une capture)`
+        : "Demande sur l'assemblage complet (placements, textures, animations, nouvelle pièce)…";
+    }
+  }
+
   function renderComposer() {
     if (!open()) {
+      chatScopeBar = null; chatTextarea = null;
       fill(composerBox, h("div.note.small", a.statut === "preparation"
         ? "L'agent démarre : tu pourras lui écrire dans un instant."
         : a.statut === "valide" ? "Atelier validé : la discussion est close." : "Atelier abandonné : la discussion est close."));
       return;
     }
     const att = imageAttacher("atelier");
+    chatScopeBar = h("div.at-chat-scope");
     const ta = h("textarea", { rows: "3", placeholder: "Ce qui va, ce qui ne va pas, ce que tu veux à la place… Colle une image (Ctrl+V) ou joins une capture de la vue." });
+    chatTextarea = ta;
     const send = h("button.btn.primary", { type: "button", onclick: () => submit() }, icon("send", 14), "Envoyer");
     const cap = h("button.btn.ghost.small", {
       type: "button", title: "Capturer la vue 3D, l'annoter au feutre et la joindre",
@@ -1325,7 +1859,9 @@ export function mountAtelier(root, id) {
       if (!text && !att.paths().length) { ta.focus(); return; }
       send.disabled = true;
       try {
-        a = await api.atelierMessage(id, text, att.paths());
+        const hasMultiple = pieces().length > 1 || !!a.assemblage;
+        const sendScope = hasMultiple ? chatScope : null;
+        a = await api.atelierMessage(id, text, att.paths(), sendScope);
         ta.value = "";
         att.clear();
         followLast = true;
@@ -1338,9 +1874,10 @@ export function mountAtelier(root, id) {
       }
     }
     ta.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) submit(); });
-    const newPiece = h("button.btn.ghost.small", { type: "button", title: "Demander à l'agent une pièce de plus (train, propulseur, canon…), à placer dans l'assemblage", onclick: askPiece }, icon("plus", 13), "Nouvelle pièce");
-    fill(composerBox, att.thumbs, box,
+    const newPiece = h("button.btn.ghost.small", { type: "button", title: "Demander à l'agent une pièce de plus à placer dans l'assemblage", onclick: askPiece }, icon("plus", 13), "Nouvelle pièce");
+    fill(composerBox, chatScopeBar, att.thumbs, box,
       h("div.composer-foot", cap, newPiece, h("span.spacer"), h("span", "Ctrl+Entrée : envoyer")));
+    updateChatScopeBar();
   }
 
   function askPiece() {
@@ -1372,8 +1909,10 @@ export function mountAtelier(root, id) {
 
   function validate() {
     const asm = a.assemblage?.placements.length;
+    const animN = (draft?.animations ?? a.assemblage?.animations ?? []).length;
+    const ptN = (draft?.points ?? a.assemblage?.points ?? []).length;
     const sel = h("select", { value: asm && view === "assemblage" ? "asm" : String(selV) },
-      asm ? h("option", { value: "asm" }, `Assemblage complet — ${a.assemblage.placements.length} placements, ${new Set(a.assemblage.placements.map((p) => p.piece)).size} pièces, matières incluses`) : null,
+      asm ? h("option", { value: "asm" }, `Assemblage complet — ${a.assemblage.placements.length} placements, ${new Set(a.assemblage.placements.map((p) => p.piece)).size} pièces${animN ? `, ${animN} anim.` : ""}${ptN ? `, ${ptN} pts` : ""}`) : null,
       [...a.versions].reverse().map((v) => h("option", { value: String(v.n) }, `${hasPieces() ? `${pieceOfV(v)} · ` : ""}Version ${v.n} — ${v.note.slice(0, 70)}${v.note.length > 70 ? "…" : ""}`)));
     const note = h("textarea", { rows: "3", placeholder: "Note pour le ticket d'intégration (facultative) : échelle, placement, ce qu'il reste à ajuster…" });
     const simpWidget = a.versions.some((v) => extOf(v.fichier) === ".glb")
@@ -1381,6 +1920,7 @@ export function mountAtelier(root, id) {
           optional: true,
           defaultEnabled: false,
           initialRatio: 0.5,
+          info: asm ? asmViewer?.info : viewer?.info,
           previewFn: async (ratio, agressif) => {
             if (dirty || saving) { clearTimeout(saveTimer); await save(); }
             const isAsm = sel.value === "asm";
@@ -1395,7 +1935,7 @@ export function mountAtelier(root, id) {
       onClose: () => simpWidget?.destroy(),
       body: h("div.ticket-form",
         h("p.muted.small", "La version choisie est commitée dans assets_utilisateur/atelier/, puis un ticket « asset » part au pilote pour l'intégrer au jeu. L'atelier se ferme."),
-        asm ? h("p.muted.small", "Assemblage : un seul .glb avec toutes les pièces placées, leurs matières et textures, plus les pièces séparées et assemblage.json.") : null,
+        asm ? h("p.muted.small", `Assemblage : un seul .glb avec toutes les pièces placées, leurs matières et textures${animN || ptN ? `, ${animN} animation(s) glTF et ${ptN} point(s) d'attache` : ""}, plus les pièces séparées et assemblage.json.`) : null,
         h("label.field", h("span.field-label", "Version"), sel),
         simpWidget?.el || null,
         h("label.field", h("span.field-label", "Note"), note)),
@@ -1452,9 +1992,10 @@ export function mountAtelier(root, id) {
     update() {},
     unmount() {
       document.removeEventListener("keydown", onKey);
+      stopAnim(false);
       if (dirty && draft && !saving) api.atelierAssemblage(id, draft).catch(() => {});
       dead = true; clearTimeout(timer); clearTimeout(refetch); clearTimeout(saveTimer);
-      clearShape();
+      clearShape(); clearMarker();
       conv?.destroy(); viewer?.destroy(); asmViewer?.destroy(); cmpView?.destroy(); clear(stage);
     },
   };

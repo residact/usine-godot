@@ -3,11 +3,16 @@
 // durable : un redémarrage reprend chaque run à sa phase, et retrouve ses conversations par requestId.
 import { EventEmitter } from "node:events";
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { type AssembleArgs, type Assemblage, type Atelier, AtelierDoc, type AtelierVersion, type MateriauArgs, type PlacementArgs, PRINCIPAL, pieceOf, type ProposeArgs, type ReferencesArgs, type CompareArgs, type EbaucherArgs, type GenererArgs, type ToolOutput } from "./atelier.ts";
+import {
+  type AnimationClip, type AnimEasing, type AnimKeyframe, type AnimMode, type AnimTrack,
+  type AssembleArgs, type Assemblage, type Atelier, AtelierDoc, type AtelierVersion, type MateriauArgs,
+  type PlacementArgs, type PointAttache, PRINCIPAL, pieceOf, type ProposeArgs, type ReferencesArgs, type CompareArgs,
+  type EbaucherArgs, type GenererArgs, type ToolOutput,
+} from "./atelier.ts";
 import { type Comparaison, compareGlb, renderGlb, VUES } from "./apercu.ts";
 import { bulleSculta, bulleSurSculta, type Contours, exprPiece, loftSculta, plaqueSculta, revolutionSculta, tableau } from "./silhouettes.ts";
 import { ebauche } from "./ebauche.ts";
-import { assembleGlb, assemblyBox, bakeGlbTransform, glbMaterials, hexToLinear, invMat4, mul, quatXYZ, trs, type Reglage, type Vec3 } from "./gltf.ts";
+import { assembleGlb, assemblyBox, bakeGlbTransform, glbMaterials, glbStats, hexToLinear, invMat4, mul, quatXYZ, trs, type Reglage, type Vec3 } from "./gltf.ts";
 import { buildPrimitiveGlb, csgGlb, simplifyGlbFile, type FormeKind, type FormeParams } from "./sculpt.ts";
 import { createHash } from "node:crypto";
 import { basename, dirname, extname, join, relative, resolve } from "node:path";
@@ -28,10 +33,10 @@ import {
   type AgentInfo, Agents, FactorySettings, type InferenceStat, type Metrics, MetricsDoc, type MilestoneGate, Milestones, type ReviewResult, type Run, type RunPhase, Runs,
   type Settings, Timeline, type TimelineEvent,
 } from "./state.ts";
-import { FACTORY_STATUSES, type Ticket, type TicketStore } from "./tickets.ts";
+import { FACTORY_STATUSES, isExternalAssignee, normalizeExternalAssignee, type Ticket, type TicketAssignee, type TicketStore } from "./tickets.ts";
 import { pendingHumanChecks, renderSheet, replaceSheet, type Scenario, sheetItems, sheetProblems, uncovered } from "./fiche.ts";
 import { readinessProblems, renderBody, type ToolHost, type Verdict, type WorkerReport } from "./tools.ts";
-import { fill, minutes, run, sleep, tail } from "./util.ts";
+import { fill, minutes, needsPerfReview, run, type RunResult, Semaphore, sleep, tail } from "./util.ts";
 import { readView, sumUsage } from "./views.ts";
 
 const NOT_WORK = ["epic", "test_humain"];
@@ -105,6 +110,9 @@ export class Factory extends EventEmitter {
   private sheetAsked = new Set<string>();
   private driving = new Set<string>();
   private mainLock = new Mutex();
+  private llmSem: Semaphore;
+  private checkCache = new Map<string, { fp: string; res: RunResult }>();
+  private mergesSinceSnapshot = 0;
   private timer?: NodeJS.Timeout;
   model: ModelStatus;
   private closing = false;
@@ -116,6 +124,7 @@ export class Factory extends EventEmitter {
     super();
     this.setMaxListeners(100);
     this.git = new Git(m);
+    this.llmSem = new Semaphore(m.factory.maxLlmConcurrency);
     this.model = { url: m.models.endpoint, ok: false, models: [], error: "pas encore vérifié" };
   }
 
@@ -135,6 +144,8 @@ export class Factory extends EventEmitter {
       currentMilestone: () => this.currentMilestone() ?? this.m.tickets.milestones.find((x) => this.milestones.get(x.id)?.status !== "valide")?.id ?? null,
       pilotBoard: (cid) => (cid === this.settings.pilotConversationId ? this.pilotBoard() : undefined),
       recordInference: (cid, ms, usage, error) => this.recordInference(cid, ms, usage, error),
+      runCachedCheck: (cwd, cmd, timeoutMs, logFile) => this.runCachedCheck(cwd, cmd, timeoutMs, logFile),
+      hasWorktreeChanges: (cid, cwd) => this.hasWorktreeChanges(cid, cwd),
       writeMilestoneSheet: (jalon, scenarios) => this.writeMilestoneSheet(jalon, scenarios),
       maxTokensFor: (cid) => {
         const r = this.roleOf(cid);
@@ -210,9 +221,11 @@ export class Factory extends EventEmitter {
       this.event(r.ticketId, "run", "warn", `${r.id} non repris : sa copie de travail (${r.worktree}) n'appartient pas à ce projet`);
     }
 
-    // Tickets restés « dans l'usine » sans run actif (arrêt brutal pendant une transition) : retour à « prêt ».
+    // Tickets restés « dans l'usine » sans run actif (arrêt brutal pendant une transition) : retour à « prêt »
+    // sauf s'ils sont pris en charge par une IA externe.
     for (const t of this.tickets.list())
-      if (FACTORY_STATUSES.includes(t.status) && !this.activeRunOf(t.id)) this.tickets.update(t.id, { status: "pret" }, "usine", "reprise après arrêt");
+      if (FACTORY_STATUSES.includes(t.status) && !this.activeRunOf(t.id) && !isExternalAssignee(t.assignee))
+        this.tickets.update(t.id, { status: "pret" }, "usine", "reprise après arrêt");
     // En pause au démarrage : pi-durable reprendrait de lui-même les générations interrompues ; on les suspend.
     if (this.settings.paused) await this.suspendRuns(this.allRuns().filter((r) => r.status === "running" && !r.paused));
     for (const r of this.runs.values()) if (r.status === "running") void this.drive(r.id);
@@ -314,6 +327,7 @@ export class Factory extends EventEmitter {
       pilotCompactAt: m.models.contextWindow - (comp.reserveTokens ?? 0),
       keepRecentTokens: comp.keepRecentTokens ?? 0,
       parallel: this.parallel,
+      maxLlmConcurrency: m.factory.maxLlmConcurrency,
       maxAttempts: m.factory.maxAttempts,
       workerTimeoutMin: m.factory.workerTimeoutMin,
       reviewerTimeoutMin: m.factory.reviewerTimeoutMin,
@@ -343,7 +357,7 @@ export class Factory extends EventEmitter {
   async updateStaff(p: {
     roles?: Partial<Record<Role, { model?: string; thinking?: Thinking; maxTokens?: number | null }>>;
     contextWindow?: number; maxTokens?: number; pilotCompactAt?: number;
-    parallel?: number; maxAttempts?: number; workerTimeoutMin?: number; reviewerTimeoutMin?: number;
+    parallel?: number; maxLlmConcurrency?: number; maxAttempts?: number; workerTimeoutMin?: number; reviewerTimeoutMin?: number;
   }) {
     const m = this.m;
     const THINK: Thinking[] = ["off", "minimal", "low", "medium", "high", "xhigh"];
@@ -377,6 +391,7 @@ export class Factory extends EventEmitter {
     const wTimeout = p.workerTimeoutMin !== undefined ? int(p.workerTimeoutMin, 5, 480, "délai ouvrier") : undefined;
     const rTimeout = p.reviewerTimeoutMin !== undefined ? int(p.reviewerTimeoutMin, 2, 240, "délai relecteur") : undefined;
     const parallel = p.parallel !== undefined ? int(p.parallel, 1, 8, "ouvriers en parallèle") : undefined;
+    const llmConc = p.maxLlmConcurrency !== undefined ? int(p.maxLlmConcurrency, 1, 16, "concurrence LLM") : undefined;
 
     const doc = YAML.parseDocument(readFileSync(m.file, "utf8"));
     for (const [role, r] of roles) {
@@ -398,6 +413,10 @@ export class Factory extends EventEmitter {
     if (attempts !== undefined) doc.setIn(["factory", "max_attempts"], (m.factory.maxAttempts = attempts));
     if (wTimeout !== undefined) doc.setIn(["factory", "worker_timeout_min"], (m.factory.workerTimeoutMin = wTimeout));
     if (rTimeout !== undefined) doc.setIn(["factory", "reviewer_timeout_min"], (m.factory.reviewerTimeoutMin = rTimeout));
+    if (llmConc !== undefined) {
+      doc.setIn(["factory", "max_llm_concurrency"], (m.factory.maxLlmConcurrency = llmConc));
+      this.llmSem.setLimit(llmConc);
+    }
     writeFileSync(m.file, doc.toString({ lineWidth: 140 }));
     if (parallel !== undefined) await this.setParallel(parallel);
     applyLocalModels(this.localModels, m);
@@ -617,19 +636,21 @@ export class Factory extends EventEmitter {
     return c;
   }
 
-  /** Soumet (exactement une fois grâce au requestId) puis attend la réponse, au plus `timeoutMs`. */
+  /** Soumet (exactement une fois grâce au requestId) puis attend la réponse, au plus `timeoutMs` (borné par le sémaphore LLM). */
   private async ask(cid: number, content: string, requestId: string, timeoutMs: number): Promise<string> {
-    const c = await this.conversation(cid);
-    const submission = await c.submit({ type: "input", content, requestId, whenBusy: "followUp" }, ctx);
-    let timer: NodeJS.Timeout | undefined;
-    const timeout = new Promise<"timeout">((r) => (timer = setTimeout(() => r("timeout"), timeoutMs)));
-    const settled = await Promise.race([submission.wait(ctx), timeout]);
-    clearTimeout(timer);
-    if (settled === "timeout") {
-      await c.abort(ctx).catch(() => {});
-      return "timeout";
-    }
-    return settled.status === "done" ? "done" : `unanswered: ${(settled as { reason?: string }).reason ?? "?"}`;
+    return this.llmSem.run(async () => {
+      const c = await this.conversation(cid);
+      const submission = await c.submit({ type: "input", content, requestId, whenBusy: "followUp" }, ctx);
+      let timer: NodeJS.Timeout | undefined;
+      const timeout = new Promise<"timeout">((r) => (timer = setTimeout(() => r("timeout"), timeoutMs)));
+      const settled = await Promise.race([submission.wait(ctx), timeout]);
+      clearTimeout(timer);
+      if (settled === "timeout") {
+        await c.abort(ctx).catch(() => {});
+        return "timeout";
+      }
+      return settled.status === "done" ? "done" : `unanswered: ${(settled as { reason?: string }).reason ?? "?"}`;
+    });
   }
 
   // ================================================================ pilote
@@ -708,7 +729,7 @@ export class Factory extends EventEmitter {
 
   private onTicketCreated(t: Ticket, by?: string) {
     this.emitChanged();
-    if (by === "pilote" || by === "usine") return;
+    if (by === "pilote" || by === "usine" || isExternalAssignee(t.assignee) || (by?.startsWith("externe") && t.status !== "brouillon")) return;
     if (t.status === "brouillon" && !NOT_WORK.includes(t.type))
       void this.tellPilot(
         `nouveau:${t.id}`,
@@ -1124,12 +1145,15 @@ export class Factory extends EventEmitter {
       const active = this.allRuns().filter((r) => r.status === "running");
       let free = this.parallel - active.length;
       if (free <= 0) return;
-      const busyFiles = active.flatMap((r) => this.tickets.get(r.ticketId)?.files ?? []);
+      const busyFiles = [
+        ...active.flatMap((r) => this.tickets.get(r.ticketId)?.files ?? []),
+        ...this.tickets.list().filter((t) => t.status === "en_cours" && isExternalAssignee(t.assignee)).flatMap((t) => t.files),
+      ];
       const current = this.currentMilestone();
       const order = this.m.tickets.milestones.map((x) => x.id);
       const candidates = this.tickets
         .list()
-        .filter((t) => t.status === "pret" && !NOT_WORK.includes(t.type) && !this.activeRunOf(t.id))
+        .filter((t) => t.status === "pret" && !NOT_WORK.includes(t.type) && !this.activeRunOf(t.id) && !isExternalAssignee(t.assignee))
         .filter((t) => this.phase !== "architecture" || t.type === "architecture")
         .filter((t) => this.tickets.blockedBy(t).length === 0)
         .filter((t) => !this.m.factory.milestoneGate || !t.milestone || !current || order.indexOf(t.milestone) <= order.indexOf(current))
@@ -1171,6 +1195,20 @@ export class Factory extends EventEmitter {
     }, ctx);
   }
 
+  private async autoSnapshotMilestone(msId: string, stage: string) {
+    if (this.m.factory.autoSnapshotEvery <= 0) return;
+    try {
+      await this.mainLock.lock(async () => {
+        if ((await this.git.dirtyOutsideTickets()).length) return;
+        await this.git.commitTickets(`tickets : snapshot jalon ${msId}`);
+        const snap = await this.git.createSnapshot(`Auto jalon ${msId} (${stage})`, `Snapshot automatique jalon ${msId}`, true);
+        this.event(null, "snapshot", "info", `snapshot automatique : ${snap.tag}`);
+      });
+    } catch (e) {
+      this.event(null, "snapshot", "warn", `snapshot automatique jalon ${msId} ignoré : ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
   /** Jalon dont tous les tickets de travail sont terminés : test humain (et vérification visuelle par le pilote). */
   private async checkMilestones() {
     if (!this.producing) return;
@@ -1184,6 +1222,7 @@ export class Factory extends EventEmitter {
         if (t?.status === "termine") {
           await this.saveMilestone({ ...gate, status: "valide" });
           this.event(null, "jalon", "ok", `jalon ${ms.id} validé par l'humain`);
+          await this.autoSnapshotMilestone(ms.id, "validé");
           await this.askPlan(ms.id);
         } else if (t) {
           // La fiche suit le jalon : un correctif livré pendant le test devient un point, et le pilote le couvre.
@@ -1204,6 +1243,7 @@ export class Factory extends EventEmitter {
       }
       if (!this.m.factory.milestoneGate) {
         await this.saveMilestone({ ...gate, status: "valide" });
+        await this.autoSnapshotMilestone(ms.id, "validé");
         await this.askPlan(ms.id);
         continue;
       }
@@ -1216,6 +1256,7 @@ export class Factory extends EventEmitter {
       );
       await this.saveMilestone({ ...gate, status: "test_humain", ticketId: t.id });
       this.event(t.id, "jalon", "ok", `jalon ${ms.id} terminé : test humain ${t.id}`);
+      await this.autoSnapshotMilestone(ms.id, "fin de jalon");
       await this.askSheet(ms.id, t.id, null);
     }
   }
@@ -1468,6 +1509,32 @@ export class Factory extends EventEmitter {
     );
   }
 
+  /** Exécute une vérification avec cache par empreinte git du worktree : évite de relancer 3× check.sh sur des fichiers inchangés. */
+  private async runCachedCheck(cwd: string, cmd: string, timeoutMs: number, logFile?: string): Promise<RunResult & { cached?: boolean }> {
+    const fp = await this.git.worktreeFingerprint(cwd).catch(() => "");
+    const key = `${resolve(cwd)}::${cmd}`;
+    const hit = fp ? this.checkCache.get(key) : undefined;
+    if (hit && hit.fp === fp && hit.res.code === 0) {
+      if (logFile) {
+        mkdirSync(dirname(logFile), { recursive: true });
+        writeFileSync(logFile, `$ ${cmd}  (résultat en cache, arbre inchangé)\n${hit.res.out}`);
+      }
+      return { ...hit.res, durationMs: 0, cached: true };
+    }
+    const res = await run(cmd, { cwd, timeoutMs, logFile });
+    if (fp && res.code === 0) this.checkCache.set(key, { fp, res });
+    else this.checkCache.delete(key);
+    return res;
+  }
+
+  /** Vrai si le worktree de la conversation contient au moins un fichier modifié par rapport à la base du run. */
+  private async hasWorktreeChanges(cid: number, cwd: string): Promise<boolean> {
+    const r = this.runOfConversation(cid);
+    const base = r?.base || "HEAD";
+    const changed = (await this.git.changedFiles(cwd, base)).filter((f) => !f.startsWith(".cache/") && !f.startsWith(".usine/"));
+    return changed.length > 0;
+  }
+
   private async phaseWork(r: Run, t: Ticket) {
     if (!r.worker.conversationId)
       await this.newConversation({
@@ -1522,7 +1589,7 @@ export class Factory extends EventEmitter {
     if (r.workerOutcome === "timeout") {
       this.event(t.id, "ouvrier", "warn", `délai de ${this.m.factory.workerTimeoutMin} min dépassé`);
     } else if (report?.bloque) {
-      return this.fail(r, `L'ouvrier s'est déclaré bloqué : ${report.bloque}`, `L'ouvrier précédent était bloqué :\n${report.bloque}`);
+      return this.escalateBlocked(r, t, report.bloque);
     }
     await this.setPhase(r, "controles");
   }
@@ -1548,7 +1615,9 @@ export class Factory extends EventEmitter {
       const cmd = fill(g.run, { captures: t.captures.map((c) => JSON.stringify(c)).join(" "), ticket: t.id, out: JSON.stringify(shotsDir ?? "") });
       const logPath = join(logDir, `${g.id}.log`);
       this.event(t.id, "controle", "info", `contrôle ${g.id}…`);
-      const res = await run(cmd, { cwd: r.worktree, timeoutMs: g.timeout_s * 1000, logFile: logPath });
+      const res: RunResult & { cached?: boolean } = g.id === "check"
+        ? await this.runCachedCheck(r.worktree, cmd, g.timeout_s * 1000, logPath)
+        : await run(cmd, { cwd: r.worktree, timeoutMs: g.timeout_s * 1000, logFile: logPath });
       r.gates.push({ name: g.id, ok: res.code === 0, durationMs: res.durationMs, excerpt: tail(res.out, 40), logPath });
       if (shotsDir && existsSync(shotsDir)) r.captures = readdirSync(shotsDir).filter((f) => f.endsWith(".png")).map((f) => join(shotsDir, f));
       await this.saveRun(r);
@@ -1558,25 +1627,31 @@ export class Factory extends EventEmitter {
           `Contrôle « ${g.label} » en échec${res.timedOut ? " (délai dépassé)" : ""}.`,
           `Le contrôle « ${g.label} » (${g.run}) échoue${res.timedOut ? " : délai dépassé, cherche une boucle infinie" : ""}. Sortie :\n\`\`\`\n${tail(res.out, 50)}\n\`\`\``,
         );
-      this.event(t.id, "controle", "ok", `contrôle ${g.id} OK (${minutes(res.durationMs)})`);
+      this.event(t.id, "controle", "ok", `contrôle ${g.id} OK (${minutes(res.durationMs)})${res.cached ? " [cache]" : ""}`);
     }
     await this.setPhase(r, "relecture");
   }
 
-  private reviewersFor(t: Ticket): ReviewerDef[] {
-    return this.m.agents.relecteurs.filter(
-      (rv) =>
-        (!rv.types || rv.types.includes(t.type)) &&
-        (!rv.labels || rv.labels.some((l) => t.labels.includes(l))) &&
-        (rv.when !== "captures" || t.captures.length > 0),
-    );
+  private reviewersFor(t: Ticket, diff = ""): ReviewerDef[] {
+    const perfDiff = diff ? needsPerfReview(diff) : false;
+    return this.m.agents.relecteurs.filter((rv) => {
+      if (rv.when === "captures" && t.captures.length === 0) return false;
+      const typeOk = !rv.types || rv.types.includes(t.type) || (rv.id === "tests" && t.type === "integration" && rv.types.includes("code"));
+      if (!typeOk) return false;
+      if (rv.labels) {
+        const hasLabel = rv.labels.some((l) => t.labels.includes(l));
+        const autoPerf = rv.id === "perf" && perfDiff && ["code", "integration", "shader", "correctif"].includes(t.type);
+        if (!hasLabel && !autoPerf) return false;
+      }
+      return true;
+    });
   }
 
   private async phaseReview(r: Run, t: Ticket) {
     this.tickets.update(t.id, { status: "revue" }, "usine");
-    const reviewers = this.reviewersFor(t);
-    if (!reviewers.length) return this.setPhase(r, "integration");
     const diff = await this.git.diff(r.worktree, r.base);
+    const reviewers = this.reviewersFor(t, diff);
+    if (!reviewers.length) return this.setPhase(r, "integration");
     const report = r.worker.conversationId ? this.reports.get(r.worker.conversationId) : undefined;
     const material =
       `${this.ticketForAgent(t)}\n\n## Résultat des contrôles automatiques\n${r.gates.map((g) => `- ${g.name} : ${g.ok ? "OK" : "KO"}`).join("\n")}\n` +
@@ -1630,7 +1705,69 @@ export class Factory extends EventEmitter {
         `Relecture : ${blocking.length} point(s) bloquant(s).`,
         blocking.map((p, i) => `- Défaut ${i + 1} (${p.by}) : ${p.texte}${p.fichier ? `\n  Où : ${p.fichier}` : ""}`).join("\n"),
       );
+    // Réserves non bloquantes : on les remonte au pilote pour qu'il ajuste les tickets suivants ou crée un correctif.
+    const nonBlocking = r.reviews.flatMap((x) =>
+      x.points.filter((p) => !p.ok && !p.bloquant).map((p) => ({ ...p, by: x.label })),
+    );
+    if (nonBlocking.length) {
+      const notes = nonBlocking.map((p) => `- (${p.by}) ${p.texte}${p.fichier ? ` [${p.fichier}]` : ""}`).join("\n");
+      this.tickets.appendJournal(t.id, "usine", `réserves non bloquantes transmises au pilote (${nonBlocking.length})`);
+      if (this.producing) {
+        void this.tellPilot(
+          `reserves:${r.id}`,
+          `${t.id} « ${t.title} » est accepté, mais les relecteurs ont signalé ${nonBlocking.length} réserve(s) non bloquante(s) :\n${notes}\n` +
+            `Si une réserve signale un désaccord avec d'autres modules ou une dette hors périmètre, mets à jour les tickets concernés ou crée un ticket correctif avant qu'elle ne provoque une régression.`,
+        );
+      }
+    }
     await this.setPhase(r, "integration");
+  }
+
+  private async runSmokeGate(cwd: string, ticketId: string, logPath?: string): Promise<{ ok: boolean; out: string; metrics?: { physics_ms_avg?: number; physics_ms_max?: number; process_ms_avg?: number; orphans?: number; memory_mb?: number; draw_calls?: number; primitives?: number } }> {
+    const script = join(cwd, "tools/smoke.sh");
+    if (!existsSync(script)) return { ok: true, out: "" };
+    const outJson = join(this.m.factory.data, "logs", `smoke-${ticketId}-${Date.now()}.json`);
+    const cmd = `bash tools/smoke.sh --out ${JSON.stringify(outJson)}`;
+    const res = await run(cmd, {
+      cwd,
+      timeoutMs: 180_000,
+      logFile: logPath,
+      env: {
+        MAX_PHYSICS_MS: String(this.m.budgets.perf.maxPhysicsMs),
+        MAX_ORPHANS: String(this.m.budgets.perf.maxOrphans),
+      },
+    });
+    let metrics;
+    try {
+      if (existsSync(outJson)) {
+        metrics = JSON.parse(readFileSync(outJson, "utf8"));
+        rmSync(outJson, { force: true });
+      }
+    } catch { /* ignore */ }
+    return { ok: res.code === 0, out: res.out, metrics };
+  }
+
+  private recordPerfSample(ticketId: string, sample: { physics_ms_avg?: number; physics_ms_max?: number; process_ms_avg?: number; orphans?: number; memory_mb?: number; draw_calls?: number; primitives?: number }) {
+    const file = join(this.m.factory.data, "perf.json");
+    let history: ({ ticketId: string; at: number } & typeof sample)[] = [];
+    try { if (existsSync(file)) history = JSON.parse(readFileSync(file, "utf8")); } catch { history = []; }
+    const prevVals = history.map((h) => h.physics_ms_avg).filter((v): v is number => typeof v === "number" && v > 0).sort((a, b) => a - b);
+    const cur = sample.physics_ms_avg;
+    if (prevVals.length >= 3 && typeof cur === "number" && cur > 2) {
+      const med = prevVals[Math.floor(prevVals.length / 2)]!;
+      const pct = ((cur - med) / med) * 100;
+      if (pct > this.m.budgets.perf.regressionPct) {
+        const msg = `Perf physique après ${ticketId} : ${cur.toFixed(2)} ms/frame (+${Math.round(pct)} % vs médiane ${med.toFixed(2)} ms)`;
+        this.event(ticketId, "perf", "warn", msg);
+        if (this.producing) {
+          void this.tellPilot(`perf:${ticketId}`, `${msg}. Vérifie si ${ticketId} a introduit un calcul lourd dans _physics_process.`);
+        }
+      }
+    }
+    history.push({ ticketId, at: Date.now(), ...sample });
+    if (history.length > 50) history = history.slice(-50);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, JSON.stringify(history, null, 2) + "\n");
   }
 
   private async phaseIntegrate(r: Run, t: Ticket) {
@@ -1651,19 +1788,40 @@ export class Factory extends EventEmitter {
       const before = await this.git.head(r.worktree);
       const merge = await this.git.mergeMainInto(r.worktree);
       if (!merge.ok) return void (await this.fail(r, `Conflit avec la branche principale : ${merge.conflict}`, `Conflit de fusion avec la branche principale sur : ${merge.conflict}. Reprends ces fichiers à partir de leur version actuelle.`, false, true));
-      if ((await this.git.head(r.worktree)) !== before) {
+      const mainMoved = (await this.git.head(r.worktree)) !== before;
+      if (mainMoved) {
         const check = this.m.gates.find((g) => g.id === "check");
         if (check) {
-          const res = await run(check.run, { cwd: r.worktree, timeoutMs: check.timeout_s * 1000, logFile: join(this.m.factory.data, "logs", r.id.replace("#", "-"), "check-apres-fusion.log") });
+          const res = await this.runCachedCheck(r.worktree, check.run, check.timeout_s * 1000, join(this.m.factory.data, "logs", r.id.replace("#", "-"), "check-apres-fusion.log"));
           r.gates.push({ name: "check après fusion", ok: res.code === 0, durationMs: res.durationMs, excerpt: tail(res.out, 40), logPath: "" });
           if (res.code !== 0) return void (await this.fail(r, "La vérification échoue une fois la branche principale fusionnée.", `Après fusion de la branche principale, la vérification échoue :\n\`\`\`\n${tail(res.out, 50)}\n\`\`\``));
         }
+      }
+      if (existsSync(join(r.worktree, "tools/smoke.sh")) && (mainMoved || ["integration", "correctif", "architecture"].includes(t.type))) {
+        const sm = await this.runSmokeGate(r.worktree, t.id, join(this.m.factory.data, "logs", r.id.replace("#", "-"), "smoke.log"));
+        r.gates.push({ name: "smoke", ok: sm.ok, durationMs: 0, excerpt: tail(sm.out, 30), logPath: "" });
+        if (!sm.ok) return void (await this.fail(r, "Le test smoke gameplay échoue.", `Le lancement de la scène principale (tools/smoke.sh) échoue :\n\`\`\`\n${tail(sm.out, 40)}\n\`\`\``));
       }
       this.tickets.update(t.id, { status: "termine", assignee: null }, "usine", `fusionné (${r.id})`);
       await this.git.commitTickets(`tickets : ${t.id} terminé`);
       await this.git.integrate(t.id, t.title);
       await this.git.removeWorktree(t.id, true);
       await this.refreshMainImport();
+      if (existsSync(join(this.m.root, "tools/smoke.sh"))) {
+        const smMain = await this.runSmokeGate(this.m.root, t.id, join(this.m.factory.data, "logs", "smoke-main.log"));
+        if (!smMain.ok) this.event(t.id, "smoke", "warn", `smoke sur main en avertissement après ${t.id}`);
+        else if (smMain.metrics) this.recordPerfSample(t.id, smMain.metrics);
+      }
+      this.mergesSinceSnapshot++;
+      if (this.m.factory.autoSnapshotEvery > 0 && this.mergesSinceSnapshot >= this.m.factory.autoSnapshotEvery) {
+        this.mergesSinceSnapshot = 0;
+        try {
+          const snap = await this.git.createSnapshot(`Auto après ${t.id}`, `Snapshot automatique toutes les ${this.m.factory.autoSnapshotEvery} fusions`, true);
+          this.event(t.id, "snapshot", "info", `snapshot automatique : ${snap.tag}`);
+        } catch (e) {
+          this.event(t.id, "snapshot", "warn", `snapshot automatique ignoré : ${e instanceof Error ? e.message : String(e)}`);
+        }
+      }
       await this.finish(r, "ok", null);
       this.event(t.id, "fusion", "ok", `${t.id} fusionné en ${minutes(Date.now() - r.startedAt)} (tentative ${r.attempt})`);
     });
@@ -1708,6 +1866,31 @@ export class Factory extends EventEmitter {
    * Une erreur de l'usine (git, disque, outil) n'est pas la faute de l'ouvrier : pas de tentative décomptée, et le ticket
    * passe « bloque » pour l'humain (le relancer après correction), sans boucler ni déranger le pilote.
    */
+  /** L'ouvrier s'est déclaré bloqué : arrêt immédiat sans relancer à l'identique, escalade au pilote (ou humain). */
+  private async escalateBlocked(r: Run, t: Ticket, reason: string) {
+    r.feedback = null;
+    r.resumePhase = null;
+    await this.finish(r, "ko", `L'ouvrier s'est déclaré bloqué : ${reason}`);
+    const latest = this.tickets.get(t.id);
+    if (!latest) return;
+    const assignee = this.producing ? "pilote" : "humain";
+    this.tickets.update(
+      t.id,
+      { status: "bloque", assignee, attempts: Math.max(0, latest.attempts - 1) },
+      "usine",
+      `bloqué par l'ouvrier : ${reason}`,
+    );
+    this.event(t.id, "run", "error", `${t.id} bloqué (escalade immédiate, pas de relance automatique) : ${reason}`);
+    if (this.producing) {
+      await this.tellPilot(
+        `ouvrier-bloque:${r.id}`,
+        `${t.id} « ${t.title} » s'est déclaré BLOQUÉ (non relancé à l'identique) :\n${reason}\n\n` +
+          `Arbitre avant de le repasser « pret » : élargis « Fichiers autorisés » (ex. tests impactés via chercher_usages), ` +
+          `résous la contradiction de contrat, ou crée un ticket prérequis / découpe le ticket.`,
+      );
+    }
+  }
+
   private async factoryError(r: Run, error: string) {
     const failedPhase = r.phase;
     r.feedback = null;
@@ -1941,7 +2124,13 @@ export class Factory extends EventEmitter {
     const t = this.tickets.require(ticketId);
     switch (action) {
       case "arreter":
-        if (!this.activeRunOf(t.id)) throw new Error("Ce ticket n'est pas dans l'usine.");
+        if (!this.activeRunOf(t.id)) {
+          if (isExternalAssignee(t.assignee) && t.status === "en_cours") {
+            this.tickets.update(t.id, { status: "bloque", assignee: "humain" }, "humain", note ?? "prise en charge externe arrêtée");
+            return;
+          }
+          throw new Error("Ce ticket n'est pas dans l'usine.");
+        }
         await this.stop(t.id);
         return;
       case "relancer": {
@@ -1951,7 +2140,7 @@ export class Factory extends EventEmitter {
           await this.resumeRun(t, last, note);
           return;
         }
-        this.tickets.update(t.id, { status: "pret", attempts: 0 }, "humain", note ?? "relancé");
+        this.tickets.update(t.id, { status: "pret", attempts: 0, ...(isExternalAssignee(t.assignee) ? { assignee: "ouvrier" as TicketAssignee } : {}) }, "humain", note ?? "relancé");
         return;
       }
       case "abandonner":
@@ -2127,14 +2316,25 @@ export class Factory extends EventEmitter {
     return null;
   }
 
-  async messageAtelier(id: string, text: string, images: string[] = []) {
+  async messageAtelier(id: string, text: string, images: string[] = [], opts?: { cible?: "assemblage" | "piece"; piece?: string }) {
     const a = this.getAtelier(id);
     if (a.statut !== "en_cours") throw new Error(`Atelier ${id} : ${a.statut === "preparation" ? "encore en préparation" : "fermé"}`);
-    let head = `Retour de l'humain : ${text || "(voir les images)"}`;
+    const body = text || "(voir les images)";
+    let scopeHead = "";
+    if (opts?.cible === "piece" && opts.piece) {
+      const targetPiece = slugPiece(opts.piece) || opts.piece;
+      const v = this.pieceVersion(a, targetPiece);
+      scopeHead = `[Cible : pièce individuelle « ${targetPiece} » (v${v?.n ?? "?"}, fichier ${v?.fichier ?? "?"}, source ${v?.source ?? "aucune"}) — modifie UNIQUEMENT cette pièce et propose une nouvelle version avec proposer_version(piece="${targetPiece}"), sans toucher aux autres pièces.]\n\n`;
+    } else if (opts?.cible === "assemblage") {
+      scopeHead = `[Cible : ASSEMBLAGE COMPLET — tu peux ajuster les placements, matières, animations, points d'attache, ou retoucher/ajouter des pièces pour améliorer l'ensemble.]\n\n`;
+    }
+    let head = `${scopeHead}Retour de l'humain : ${body}`;
     if (a.assemblage?.parHumain) {
       head += `\n\nL'humain a modifié l'assemblage dans l'interface (repars de cet état, ne l'écrase pas) :\n${this.describeAssemblage(a)}`;
       a.assemblage.parHumain = false;
       await this.saveAtelier(a);
+    } else if (opts?.cible === "assemblage" && a.assemblage) {
+      head += `\n\nÉtat actuel de l'assemblage :\n${this.describeAssemblage(a)}`;
     }
     // Images pas encore signalées à l'agent (nouvelles, ou d'avant la copie dans son dossier) : leurs chemins chez lui.
     if (images.length) a.images = [...(a.images ?? []), ...images];
@@ -2216,10 +2416,24 @@ export class Factory extends EventEmitter {
     if (a.assemblage) await this.rebuildAssemblage(a);
     await this.saveAtelier(a);
     this.event(null, "atelier", "ok", `atelier ${a.id} : version ${n} proposée (pièce ${piece})`);
+    const budgetWarn = /\.glb$/i.test(v.fichier) ? this.checkGlbBudget(join(this.m.root, v.fichier)) : null;
+    if (budgetWarn) this.event(null, "atelier", "warn", `atelier ${a.id} : ${budgetWarn}`);
     const unplaced = a.assemblage && !a.assemblage.placements.some((x) => x.piece === piece);
     return `Version ${n} de la pièce « ${piece} » montrée à l'humain. Attends son retour.` +
+      (budgetWarn ? `\nAvertissement performance : ${budgetWarn} Pense à simplifier ou alléger le maillage.` : "") +
       (unplaced ? `\nLa pièce « ${piece} » n'est pas encore dans l'assemblage : place-la avec assembler (et regarde le rendu) avant de finir ton tour.` : "") +
       (multi.length ? `\nAttention : ces pièces contiennent des morceaux non reliés entre eux : ${multi.join(", ")}. Si ce sont des morceaux flottants, c'est un défaut à corriger à la prochaine version.` : "");
+  }
+
+  private checkGlbBudget(absPath: string): string | null {
+    try {
+      const st = glbStats(readFileSync(absPath));
+      const { maxTriangles, maxGlbKb } = this.m.budgets.assets;
+      const msgs: string[] = [];
+      if (st.triangles > maxTriangles) msgs.push(`${st.triangles} triangles (budget max ${maxTriangles})`);
+      if (st.bytes > maxGlbKb * 1024) msgs.push(`${Math.round(st.bytes / 1024)} Ko (budget max ${maxGlbKb} Ko)`);
+      return msgs.length ? `dépassement budget asset (${msgs.join(", ")})` : null;
+    } catch { return null; }
   }
 
   // ---------------------------------------------------------------- bibliothèque de textures d'un atelier
@@ -2407,6 +2621,113 @@ export class Factory extends EventEmitter {
     };
     if (x.materiauxComplets) { as.materiaux = {}; x.materiauxComplets.forEach(setMat); }
     for (const m of x.materiaux ?? []) setMat(m);
+    const validIds = new Set(as.placements.map((p) => p.id));
+    if (x.animations !== undefined) {
+      as.animations = this.sanitizeAnimations(x.animations, validIds);
+    } else if (x.placements && as.animations?.length) {
+      as.animations = as.animations
+        .map((clip) => ({ ...clip, pistes: clip.pistes.filter((tr) => validIds.has(tr.cible)) }))
+        .filter((clip) => clip.pistes.length > 0);
+    }
+    if (x.points !== undefined) {
+      as.points = this.sanitizePoints(x.points, validIds);
+    } else if (x.placements && as.points?.length) {
+      as.points = as.points.map((pt) => (pt.parent && !validIds.has(pt.parent) ? { ...pt, parent: undefined } : pt));
+    }
+  }
+
+  private sanitizeAnimations(raw: unknown[], validIds: Set<string>): AnimationClip[] {
+    if (!Array.isArray(raw)) throw new Error("animations : liste attendue");
+    const modes = new Set<AnimMode>(["une_fois", "boucle", "ping_pong", "bascule", "parametre"]);
+    const easings = new Set<AnimEasing>(["linear", "smooth", "ease_in", "ease_out"]);
+    const optVec3 = (v: unknown, label: string): Vec3 | undefined => {
+      if (v === undefined || v === null) return undefined;
+      if (!Array.isArray(v) || v.length !== 3 || v.some((c) => typeof c !== "number" || !Number.isFinite(c)))
+        throw new Error(`${label} : trois nombres [x, y, z] attendus`);
+      return [v[0]!, v[1]!, v[2]!];
+    };
+    const seen = new Set<string>();
+    const out: AnimationClip[] = [];
+    for (let i = 0; i < raw.length; i++) {
+      const c = raw[i] as Record<string, unknown>;
+      if (!c || typeof c !== "object") continue;
+      const nom = typeof c.nom === "string" && c.nom.trim() ? c.nom.trim().slice(0, 64) : `animation_${i + 1}`;
+      const baseId = (typeof c.id === "string" && c.id.trim() ? c.id.trim() : nom)
+        .toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9_-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 40) || `anim_${i + 1}`;
+      let id = baseId;
+      for (let k = 2; seen.has(id); k++) id = `${baseId}_${k}`;
+      seen.add(id);
+      const mode: AnimMode = typeof c.mode === "string" && modes.has(c.mode as AnimMode) ? (c.mode as AnimMode) : "une_fois";
+      const lissage: AnimEasing = typeof c.lissage === "string" && easings.has(c.lissage as AnimEasing) ? (c.lissage as AnimEasing) : "smooth";
+      const dureeRaw = Number(c.duree ?? 1);
+      const duree = Number.isFinite(dureeRaw) ? Math.max(0.05, Math.min(120, Math.round(dureeRaw * 100) / 100)) : 1;
+      const rawTracks = Array.isArray(c.pistes) ? c.pistes : [];
+      const pistes: AnimTrack[] = [];
+      for (const rt of rawTracks) {
+        const tObj = rt as Record<string, unknown>;
+        if (!tObj || typeof tObj !== "object") continue;
+        const cible = typeof tObj.cible === "string" ? tObj.cible.trim() : "";
+        if (!cible || !validIds.has(cible)) continue;
+        const pivot = optVec3(tObj.pivot, `pivot de ${cible}`);
+        const rawKeys = Array.isArray(tObj.cles) ? tObj.cles : [];
+        const cles: AnimKeyframe[] = [];
+        for (const rk of rawKeys) {
+          const kObj = rk as Record<string, unknown>;
+          if (!kObj || typeof kObj !== "object") continue;
+          const tVal = Number(kObj.t);
+          if (!Number.isFinite(tVal)) continue;
+          const pos = optVec3(kObj.position, `position clé de ${cible}`);
+          const rot = optVec3(kObj.rotation, `rotation clé de ${cible}`);
+          const scl = optVec3(kObj.echelle, `échelle clé de ${cible}`);
+          if (scl && scl.some((n) => Math.abs(n) < 1e-4)) throw new Error(`échelle clé de ${cible} : aucune composante nulle`);
+          cles.push({
+            t: Math.max(0, Math.min(1, tVal)),
+            ...(pos ? { position: pos } : {}),
+            ...(rot ? { rotation: rot } : {}),
+            ...(scl ? { echelle: scl } : {}),
+            ...(kObj.visible === false ? { visible: false } : {}),
+          });
+        }
+        cles.sort((a, b) => a.t - b.t);
+        if (cles.length < 2) throw new Error(`piste ${cible} (${nom}) : au moins 2 clés attendues`);
+        pistes.push({ cible, ...(pivot ? { pivot } : {}), cles });
+      }
+      if (!pistes.length) continue;
+      out.push({
+        id, nom, mode, duree, lissage,
+        ...(typeof c.description === "string" && c.description.trim() ? { description: c.description.trim().slice(0, 240) } : {}),
+        pistes,
+      });
+    }
+    return out;
+  }
+
+  private sanitizePoints(raw: unknown[], validIds: Set<string>): PointAttache[] {
+    if (!Array.isArray(raw)) throw new Error("points : liste attendue");
+    const seen = new Set<string>();
+    const out: PointAttache[] = [];
+    for (let i = 0; i < raw.length; i++) {
+      const p = raw[i] as Record<string, unknown>;
+      if (!p || typeof p !== "object") continue;
+      const baseId = (typeof p.id === "string" && p.id.trim() ? p.id.trim() : `point_${i + 1}`)
+        .toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9_-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 48) || `point_${i + 1}`;
+      let id = baseId;
+      for (let k = 2; seen.has(id); k++) id = `${baseId}_${k}`;
+      seen.add(id);
+      if (!Array.isArray(p.position) || p.position.length !== 3 || p.position.some((c) => typeof c !== "number" || !Number.isFinite(c)))
+        throw new Error(`point ${id} : position [x, y, z] attendue`);
+      const position: Vec3 = [p.position[0]!, p.position[1]!, p.position[2]!];
+      let rotation: Vec3 | undefined;
+      if (p.rotation !== undefined && p.rotation !== null) {
+        if (!Array.isArray(p.rotation) || p.rotation.length !== 3 || p.rotation.some((c) => typeof c !== "number" || !Number.isFinite(c)))
+          throw new Error(`point ${id} : rotation [rx, ry, rz] attendue`);
+        rotation = [p.rotation[0]!, p.rotation[1]!, p.rotation[2]!];
+      }
+      const parent = typeof p.parent === "string" && p.parent.trim() && validIds.has(p.parent.trim()) ? p.parent.trim() : undefined;
+      const role = typeof p.role === "string" && p.role.trim() ? p.role.trim().slice(0, 80) : undefined;
+      out.push({ id, ...(parent ? { parent } : {}), position, ...(rotation ? { rotation } : {}), ...(role ? { role } : {}) });
+    }
+    return out;
   }
 
   /** Reconstruit le .glb fusionné de l'assemblage (nouvelle révision). */
@@ -2424,7 +2745,14 @@ export class Factory extends EventEmitter {
     const proj = a.projection && existsSync(join(this.m.root, a.projection.texture)) ? a.projection : undefined;
     as.boite = assemblyBox(parts);
     const sortie: { colonnesModele?: Record<string, number[]> } = {};
-    const glb = assembleGlb(parts, (piece, mat) => as.materiaux[`${piece}/${mat}`], (t) => readFileSync(join(this.m.root, t)), proj, sortie);
+    const glb = assembleGlb(
+      parts,
+      (piece, mat) => as.materiaux[`${piece}/${mat}`],
+      (t) => readFileSync(join(this.m.root, t)),
+      proj,
+      sortie,
+      { animations: as.animations, points: as.points },
+    );
     if (sortie.colonnesModele) as.colonnes = sortie.colonnesModele; else delete as.colonnes;
     const file = join(dir, `assemblage-r${as.rev}.glb`);
     writeFileSync(file, glb);
@@ -2465,6 +2793,18 @@ export class Factory extends EventEmitter {
       for (const [k, v] of mats) lines.push(`- ${k} : ${Object.entries(v).map(([kk, vv]) => `${kk}=${vv}`).join(" ")}`);
     }
     for (const x of pieces) lines.push(`Matériaux de ${x} : ${this.pieceMaterials(a, x).join(", ") || "?"}`);
+    if (as.animations?.length) {
+      lines.push("Animations :");
+      for (const anim of as.animations) {
+        lines.push(`- ${anim.nom} (${anim.mode}, ${anim.duree} s) sur ${anim.pistes.map((p) => p.cible).join(", ")}${anim.description ? ` — ${anim.description}` : ""}`);
+      }
+    }
+    if (as.points?.length) {
+      lines.push("Points d'attache :");
+      for (const pt of as.points) {
+        lines.push(`- ${pt.id} (${pt.parent ? `parent ${pt.parent}` : "racine"}) pos ${r(pt.position)}${pt.role ? ` — ${pt.role}` : ""}`);
+      }
+    }
     return lines.join("\n");
   }
 
@@ -2742,8 +3082,17 @@ export class Factory extends EventEmitter {
     return out;
   }
 
-  /** L'humain modifie l'assemblage dans l'interface (état complet : placements, versions, matériaux). */
-  async setAssemblage(id: string, b: { placements: PlacementArgs[]; versions: Record<string, number>; materiaux: Record<string, Omit<MateriauArgs, "piece" | "materiau">> }) {
+  /** L'humain modifie l'assemblage dans l'interface (état complet : placements, versions, matériaux, animations, points). */
+  async setAssemblage(
+    id: string,
+    b: {
+      placements: PlacementArgs[];
+      versions: Record<string, number>;
+      materiaux: Record<string, Omit<MateriauArgs, "piece" | "materiau">>;
+      animations?: AnimationClip[];
+      points?: PointAttache[];
+    },
+  ) {
     const a = this.getAtelier(id);
     if (a.statut !== "en_cours") throw new Error(`Atelier ${id} : ${a.statut}`);
     if (!a.versions.length) throw new Error("Aucune pièce à assembler.");
@@ -2757,6 +3106,8 @@ export class Factory extends EventEmitter {
         if (i <= 0) throw new Error(`clé de matériau invalide : ${k} (attendu piece/materiau)`);
         return { ...r, piece: k.slice(0, i), materiau: k.slice(i + 1) };
       }),
+      ...(b.animations !== undefined ? { animations: b.animations } : {}),
+      ...(b.points !== undefined ? { points: b.points } : {}),
     }, null);
     as.parHumain = true;
     await this.rebuildAssemblage(a);
@@ -3012,6 +3363,8 @@ export class Factory extends EventEmitter {
       renameSync(tmp, firstAbs);
       simpNote = ` Maillage simplifié à ${Math.round(simplifier.ratio * 100)} % (${before.triangles} → ${after.triangles} triangles, ${Math.round(before.bytes / 1024)} → ${Math.round(after.bytes / 1024)} Ko).`;
     }
+    const bw = /\.glb$/i.test(firstAbs) ? this.checkGlbBudget(firstAbs) : null;
+    if (bw) this.event(null, "atelier", "warn", `atelier ${a.id} validé avec ${bw}`);
     await this.mainLock.lock(() => this.git.commitPaths(copies, `atelier ${a.id} : ${a.titre} (version ${v.n} validée)`));
     const fichier = copies[0];
     const source = v.source ? copies[1] : null;
@@ -3040,6 +3393,8 @@ export class Factory extends EventEmitter {
       renameSync(tmp, glbAbs);
       simpNote = ` Maillage simplifié à ${Math.round(simplifier.ratio * 100)} % (${before.triangles} → ${after.triangles} triangles, ${Math.round(before.bytes / 1024)} → ${Math.round(after.bytes / 1024)} Ko).`;
     }
+    const bwAsm = this.checkGlbBudget(join(destDir, glb));
+    if (bwAsm) this.event(null, "atelier", "warn", `atelier ${a.id} validé avec ${bwAsm}`);
     if (!renderErr && as.apercu) copy(as.apercu, `${slug}.png`);
     const pieces: Record<string, { version: number; fichier: string; source: string | null }> = {};
     for (const piece of new Set(as.placements.map((p) => p.piece))) {
@@ -3059,16 +3414,24 @@ export class Factory extends EventEmitter {
       titre: a.titre, atelier: a.id, fichier: glb,
       repere: "Godot : Y en haut, avant en −Z, mètres ; rotations en degrés, ordre XYZ",
       pieces, placements: as.placements, materiaux,
+      animations: as.animations ?? [],
+      points: as.points ?? [],
     };
     writeFileSync(join(destDir, "assemblage.json"), JSON.stringify(desc, null, 2) + "\n");
     copies.push(relative(this.m.root, join(destDir, "assemblage.json")));
     await this.mainLock.lock(() => this.git.commitPaths(copies, `atelier ${a.id} : ${a.titre} (assemblage r${as.rev} validé)`));
     const rel = (f: string) => relative(this.m.root, join(destDir, f));
+    const animSummary = as.animations?.length
+      ? ` Animations intégrées dans l'AnimationPlayer du .glb : ${as.animations.map((an) => `${an.nom} (${an.mode}, ${an.duree}s${an.description ? ` : ${an.description}` : ""})`).join(" ; ")}.`
+      : "";
+    const ptSummary = as.points?.length
+      ? ` Points d'attache nommés (Node3D dans le .glb) : ${as.points.map((pt) => `${pt.id}${pt.parent ? ` (sous ${pt.parent})` : ""}${pt.role ? ` [${pt.role}]` : ""}`).join(", ")}.`
+      : "";
     return this.closeAtelier(a, null, note, copies, {
       contexte:
         `L'humain a validé dans l'atelier ${a.id} l'ASSEMBLAGE de « ${a.titre} » : ${rel(glb)} (toutes les pièces fusionnées, ` +
-        `matières et textures incluses).${simpNote} Pièces séparées dans ${rel("pieces/")} (${Object.keys(pieces).join(", ")}), placements et ` +
-        `réglages dans ${rel("assemblage.json")} — à utiliser seulement si une pièce doit bouger dans le jeu (train rétractable, tourelle…).`,
+        `matières, textures et nœuds nommés inclus).${simpNote}${animSummary}${ptSummary} Pièces séparées dans ${rel("pieces/")} (${Object.keys(pieces).join(", ")}), placements, animations et ` +
+        `points d'attache dans ${rel("assemblage.json")}.`,
       fichier: rel(glb), source: null,
     });
   }
@@ -3124,6 +3487,387 @@ export class Factory extends EventEmitter {
     await this.git.removeWorktree(a.id, true).catch(() => {});
     this.event(null, "atelier", "warn", `atelier ${a.id} abandonné`);
     return a;
+  }
+
+  // ================================================================ assistance IA externe (pi.dev, Gemini, Claude Code…)
+
+  /** État synthétique de l'usine pour une IA externe qui intervient ponctuellement. */
+  async assistContext() {
+    const all = this.tickets.list();
+    const runs = this.allRuns();
+    const active = runs.filter((r) => r.status === "running");
+    const branch = await this.git.branch().catch(() => "main");
+    const head = await this.git.head().catch(() => "");
+    const dirtyFiles = await this.git.dirtyOutsideTickets().catch(() => []);
+    const blocked = all
+      .filter((t) => t.status === "bloque")
+      .map((t) => {
+        const last = this.runsOf(t.id)[0];
+        return {
+          id: t.id, title: t.title, type: t.type, priority: t.priority, milestone: t.milestone,
+          files: t.files, attempts: t.attempts, assignee: t.assignee,
+          lastRun: last ? {
+            id: last.id, phase: last.phase, status: last.status, error: last.error, feedback: last.feedback,
+            gates: last.gates.map((g) => ({ name: g.name, ok: g.ok, excerpt: tail(g.excerpt, 15) })),
+            reviews: last.reviews.map((rv) => ({ reviewer: rv.reviewer, verdict: rv.verdict, summary: rv.summary })),
+          } : null,
+        };
+      });
+    const external = all
+      .filter((t) => isExternalAssignee(t.assignee) && !["termine", "abandonne"].includes(t.status))
+      .map((t) => {
+        const wt = this.git.worktreeDir(t.id);
+        return { id: t.id, title: t.title, status: t.status, type: t.type, milestone: t.milestone, assignee: t.assignee, files: t.files, worktree: existsSync(wt) ? wt : null };
+      });
+    const inProgress = active.map((r) => ({
+      ticketId: r.ticketId, runId: r.id, phase: r.phase, files: this.tickets.get(r.ticketId)?.files ?? [],
+    }));
+    const recentFailures = runs
+      .filter((r) => r.status === "ko")
+      .slice(0, 6)
+      .map((r) => ({ runId: r.id, ticketId: r.ticketId, phase: r.phase, error: r.error, endedAt: r.endedAt }));
+    const perfFile = join(this.m.factory.data, "perf.json");
+    let perf: unknown[] = [];
+    if (existsSync(perfFile)) {
+      try { const arr = JSON.parse(readFileSync(perfFile, "utf8")) as unknown[]; perf = arr.slice(-5); } catch {}
+    }
+    return {
+      project: { slug: basename(this.m.root), name: this.m.project.name, description: this.m.project.description, dir: this.m.root, phase: this.phase, branch, head, dirtyFiles },
+      factory: { paused: this.paused, parallel: this.parallel, activeRuns: active.length, modelOk: this.model.ok },
+      currentMilestone: this.currentMilestone(),
+      blocked,
+      external,
+      inProgress,
+      readyCount: all.filter((t) => t.status === "pret" && !NOT_WORK.includes(t.type) && !isExternalAssignee(t.assignee)).length,
+      recentFailures,
+      recentEvents: this.timeline.slice(-20),
+      perf,
+      types: this.m.tickets.types.map((t) => t.id),
+      reserved: this.m.workspace.reserved,
+      reservedOverrideTypes: this.m.workspace.reservedOverrideTypes,
+    };
+  }
+
+  /** Détail complet d'un ticket pour diagnostic par une IA externe (worktree, runs, dernier diff). */
+  async assistTicket(id: string) {
+    const t = this.tickets.require(id);
+    const runs = this.runsOf(t.id);
+    const wt = this.git.worktreeDir(t.id);
+    const hasWt = existsSync(wt);
+    let lastDiff = "";
+    if (hasWt) {
+      try { lastDiff = (await this.git.diff(wt, await this.git.head())).slice(0, 20_000); } catch {}
+    } else if (runs[0]?.base) {
+      try { lastDiff = (await this.git.branchDiff(runs[0].branch, runs[0].base)).slice(0, 20_000); } catch {}
+    }
+    return {
+      ticket: t,
+      blockedBy: this.tickets.blockedBy(t),
+      worktree: hasWt ? wt : null,
+      branch: `t/${t.id}`,
+      runs,
+      lastDiff,
+      history: this.timeline.filter((e) => e.ticketId === t.id),
+    };
+  }
+
+  /**
+   * Crée un ticket d'assistance depuis une IA externe, assigné au choix à :
+   * - `self` : l'IA externe elle-même (`externe:<agent>`, statut `en_cours` + worktree isolé prêt) ;
+   * - `worker` : les ouvriers de l'usine (statut `pret`, validé par `readinessProblems`, planifié aussitôt) ;
+   * - `draft` : le pilote (statut `brouillon` pour découpage/complément).
+   */
+  async assistCreateTicket(input: {
+    title: string;
+    type?: string;
+    priority?: 1 | 2 | 3;
+    milestone?: string | null;
+    labels?: string[];
+    depends?: string[];
+    files?: string[];
+    captures?: string[];
+    thinking?: "low" | "medium" | "high" | null;
+    body?: string;
+    contexte?: string;
+    contrats?: string;
+    comportement?: string[];
+    contraintes?: string[];
+    criteres?: string[];
+    tests?: string[];
+    pieces_jointes?: string[];
+    assignTo?: "self" | "worker" | "draft";
+    agent?: string;
+    prepareWorktree?: boolean;
+  }) {
+    const title = input.title?.trim();
+    if (!title) throw new Error("title obligatoire");
+    const assignTo = input.assignTo ?? "worker";
+    if (!["self", "worker", "draft"].includes(assignTo)) throw new Error(`assignTo invalide : ${assignTo} (attendu self | worker | draft)`);
+
+    const hasStructured = !!(input.contexte || input.contrats || input.comportement?.length || input.contraintes?.length || input.criteres?.length || input.tests?.length);
+    const bodyText = input.body?.trim()
+      ? input.body
+      : hasStructured
+        ? renderBody({
+            contexte: input.contexte ?? "",
+            contrats: input.contrats ?? "",
+            comportement: input.comportement ?? [],
+            contraintes: input.contraintes ?? ["GDScript typé, aucune valeur magique (tout vient de Cfg), 300 lignes max par fichier."],
+            criteres: input.criteres ?? ["tools/check.sh passe"],
+            tests: input.tests ?? [],
+            pieces_jointes: input.pieces_jointes ?? [],
+          })
+        : undefined;
+
+    const extWho = normalizeExternalAssignee(input.agent);
+    const labels = [...new Set([...(input.labels ?? []), "assist-ia"])];
+    const type = input.type ?? "correctif";
+    const priority = ([1, 2, 3].includes(Number(input.priority)) ? Number(input.priority) : 2) as 1 | 2 | 3;
+    const milestone = input.milestone ?? (assignTo === "draft" ? null : this.currentMilestone());
+    const depends = (input.depends ?? []).map((d) => d.toUpperCase());
+    const files = input.files ?? [];
+    const captures = input.captures ?? [];
+    const thinking = input.thinking ?? null;
+
+    if (assignTo === "worker") {
+      const candidate: Ticket = {
+        id: this.tickets.nextId(),
+        title, status: "pret", type, priority, milestone, labels, depends, files,
+        parent: null, thinking, captures, attempts: 0, assignee: "ouvrier",
+        created: "", updated: "", body: bodyText ?? "", path: "",
+      };
+      const problems = readinessProblems(this.m, candidate, this.tickets);
+      if (problems.length) throw new Error(`Ticket refusé pour délégation à un ouvrier :\n- ${problems.join("\n- ")}`);
+    }
+
+    const status = assignTo === "self" ? "en_cours" : assignTo === "worker" ? "pret" : "brouillon";
+    const assignee: TicketAssignee = assignTo === "self" ? extWho : assignTo === "worker" ? "ouvrier" : "pilote";
+    const t = this.tickets.create(
+      { title, status, type, priority, milestone, labels, depends, files, captures, thinking, assignee, body: bodyText },
+      extWho,
+    );
+
+    let worktree: string | null = null;
+    let base: string | null = null;
+    if (assignTo === "self" && input.prepareWorktree !== false) {
+      base = await this.git.head();
+      worktree = await this.git.prepareWorktree(t.id, base, true);
+    }
+    this.event(t.id, "assist", "info", `${t.id} créé par ${extWho} → ${assignTo === "self" ? "pris en charge directement" : assignTo === "worker" ? "délégué à un ouvrier" : "envoyé au pilote"}`);
+    if (assignTo === "worker") void this.tick();
+    return { ticket: this.tickets.require(t.id), worktree, branch: worktree ? `t/${t.id}` : null, base };
+  }
+
+  /** Permet à une IA externe de prendre la main sur un ticket existant (bloqué, prêt, brouillon…). */
+  async assistClaimTicket(
+    id: string,
+    opts: { agent?: string; prepareWorktree?: boolean; fresh?: boolean; stopWorker?: boolean; note?: string } = {},
+  ) {
+    const t = this.tickets.require(id);
+    if (t.status === "termine" || t.status === "abandonne") throw new Error(`${t.id} est déjà ${t.status}.`);
+    if (this.activeRunOf(t.id)) {
+      if (!opts.stopWorker) throw new Error(`Un ouvrier travaille déjà sur ${t.id} (passe stopWorker: true pour l'arrêter).`);
+      await this.stop(t.id);
+    }
+    const extWho = normalizeExternalAssignee(opts.agent);
+    const updated = this.tickets.update(
+      t.id,
+      { status: "en_cours", assignee: extWho },
+      extWho,
+      opts.note ?? `pris en charge par ${extWho}`,
+    );
+    let worktree: string | null = null;
+    let base: string | null = null;
+    let changedFiles: string[] = [];
+    if (opts.prepareWorktree !== false) {
+      base = await this.git.head();
+      worktree = await this.git.prepareWorktree(t.id, base, opts.fresh === true);
+      changedFiles = await this.git.changedFiles(worktree, base).catch(() => []);
+    }
+    this.event(t.id, "assist", "info", `${t.id} pris en charge par ${extWho}`);
+    return { ticket: updated, worktree, branch: worktree ? `t/${t.id}` : null, base, changedFiles };
+  }
+
+  /**
+   * Clôture atomiquement un ticket résolu par une IA externe : vérifie `check.sh` et `smoke.sh`,
+   * fusionne le worktree dans `main` (ou commite les changements directs), met à jour les jalons et prévient le pilote.
+   */
+  async assistCompleteTicket(
+    id: string,
+    opts: {
+      agent?: string;
+      summary?: string;
+      mode?: "worktree" | "direct";
+      skipCheck?: boolean;
+      skipSmoke?: boolean;
+      commitChanges?: boolean;
+      allowEmpty?: boolean;
+      notifyPilot?: boolean;
+    } = {},
+  ) {
+    const t0 = this.tickets.require(id);
+    if (this.activeRunOf(t0.id)) throw new Error(`Un run ouvrier est actif sur ${t0.id} : arrête-le avant de clôturer.`);
+    const extWho = normalizeExternalAssignee(opts.agent);
+    const wt = this.git.worktreeDir(t0.id);
+    const mode = opts.mode ?? (existsSync(wt) ? "worktree" : "direct");
+
+    const result = await this.mainLock.lock(async () => {
+      const t = this.tickets.require(id);
+      let checkOut: { ok: boolean; durationMs: number; excerpt: string } | null = null;
+      let smokeOut: { ok: boolean; excerpt: string } | null = null;
+
+      if (mode === "worktree") {
+        if (!existsSync(wt)) throw new Error(`Worktree introuvable pour ${t.id} : ${wt}`);
+        const dirty = await this.git.dirtyOutsideTickets();
+        if (dirty.length) throw new Error(`La branche principale a des changements non commités (${dirty.slice(0, 5).join(", ")}) : commite-les ou annule-les d'abord.`);
+        await this.git.commitWork(wt, `${t.id} : ${t.title}`);
+        const base = await this.git.head();
+        const changed = await this.git.changedFiles(wt, base);
+        if (!changed.length && !opts.allowEmpty) throw new Error(`Aucune modification dans ${wt} par rapport à ${base.slice(0, 7)}.`);
+
+        const merge = await this.git.mergeMainInto(wt);
+        if (!merge.ok) throw new Error(`Conflit de fusion avec main sur : ${merge.conflict}`);
+
+        if (!opts.skipCheck) {
+          const check = this.m.gates.find((g) => g.id === "check");
+          if (check) {
+            const res = await this.runCachedCheck(wt, check.run, check.timeout_s * 1000, join(this.m.factory.data, "logs", `assist-${t.id}`, "check.log"));
+            checkOut = { ok: res.code === 0, durationMs: res.durationMs, excerpt: tail(res.out, 30) };
+            if (res.code !== 0) throw new Error(`tools/check.sh a échoué dans ${wt} :\n${checkOut.excerpt}`);
+          }
+        }
+        if (!opts.skipSmoke && existsSync(join(wt, "tools/smoke.sh"))) {
+          const sm = await this.runSmokeGate(wt, t.id, join(this.m.factory.data, "logs", `assist-${t.id}`, "smoke.log"));
+          smokeOut = { ok: sm.ok, excerpt: tail(sm.out, 25) };
+          if (!sm.ok) throw new Error(`tools/smoke.sh a échoué dans ${wt} :\n${smokeOut.excerpt}`);
+        }
+
+        const doneTicket = this.tickets.update(
+          t.id,
+          { status: "termine", assignee: null },
+          extWho,
+          `résolu par ${extWho}${opts.summary ? ` : ${opts.summary}` : ""}`,
+        );
+        await this.git.commitTickets(`tickets : ${t.id} terminé (${extWho})`);
+        await this.git.integrate(t.id, t.title);
+        await this.git.removeWorktree(t.id, true);
+        await this.refreshMainImport();
+        if (existsSync(join(this.m.root, "tools/smoke.sh"))) {
+          const smMain = await this.runSmokeGate(this.m.root, t.id, join(this.m.factory.data, "logs", "smoke-main.log"));
+          if (smMain.ok && smMain.metrics) this.recordPerfSample(t.id, smMain.metrics);
+        }
+        return { ticket: doneTicket, commit: await this.git.head(), check: checkOut, smoke: smokeOut };
+      }
+
+      // Mode direct : changements effectués directement sur la branche principale.
+      if (!opts.skipCheck) {
+        const check = this.m.gates.find((g) => g.id === "check");
+        if (check) {
+          const res = await this.runCachedCheck(this.m.root, check.run, check.timeout_s * 1000, join(this.m.factory.data, "logs", `assist-${t.id}`, "check.log"));
+          checkOut = { ok: res.code === 0, durationMs: res.durationMs, excerpt: tail(res.out, 30) };
+          if (res.code !== 0) throw new Error(`tools/check.sh a échoué :\n${checkOut.excerpt}`);
+        }
+      }
+      if (!opts.skipSmoke && existsSync(join(this.m.root, "tools/smoke.sh"))) {
+        const sm = await this.runSmokeGate(this.m.root, t.id, join(this.m.factory.data, "logs", `assist-${t.id}`, "smoke.log"));
+        smokeOut = { ok: sm.ok, excerpt: tail(sm.out, 25) };
+        if (!sm.ok) throw new Error(`tools/smoke.sh a échoué :\n${smokeOut.excerpt}`);
+        if (sm.metrics) this.recordPerfSample(t.id, sm.metrics);
+      }
+      if (opts.commitChanges !== false) {
+        const dirty = await this.git.dirtyOutsideTickets();
+        if (dirty.length) await this.git.commitPaths(dirty, `${t.id} : ${t.title} (${extWho})`);
+      }
+      const doneTicket = this.tickets.update(
+        t.id,
+        { status: "termine", assignee: null },
+        extWho,
+        `résolu par ${extWho}${opts.summary ? ` : ${opts.summary}` : ""}`,
+      );
+      await this.git.commitTickets(`tickets : ${t.id} terminé (${extWho})`);
+      return { ticket: doneTicket, commit: await this.git.head(), check: checkOut, smoke: smokeOut };
+    });
+
+    this.event(t0.id, "fusion", "ok", `${t0.id} terminé par ${extWho} (${mode})`);
+    if (opts.notifyPilot !== false && this.producing) {
+      void this.tellPilot(
+        `externe:${t0.id}:${Date.now()}`,
+        `Le ticket ${t0.id} « ${t0.title} » a été résolu et fusionné par une IA externe (${extWho}).` +
+          (opts.summary ? ` Résumé : ${opts.summary}` : "") +
+          `\nPrends-en compte l'état actuel si d'autres tickets dépendent de lui.`,
+      );
+    }
+    await this.checkMilestones();
+    void this.tick();
+    return { ok: true, mode, ...result };
+  }
+
+  /** Rend un ticket pris par une IA externe à l'usine (ouvrier, pilote ou bloqué). */
+  async assistReleaseTicket(
+    id: string,
+    opts: { to?: "worker" | "draft" | "blocked"; reason?: string; removeWorktree?: boolean; agent?: string } = {},
+  ) {
+    const t = this.tickets.require(id);
+    const to = opts.to ?? "worker";
+    if (!["worker", "draft", "blocked"].includes(to)) throw new Error(`to invalide : ${to}`);
+    const extWho = normalizeExternalAssignee(opts.agent);
+    const status = to === "worker" ? "pret" : to === "draft" ? "brouillon" : "bloque";
+    const assignee: TicketAssignee = to === "worker" ? "ouvrier" : to === "draft" ? "pilote" : "humain";
+    const updated = this.tickets.update(
+      t.id,
+      { status, assignee, ...(to === "worker" ? { attempts: 0 } : {}) },
+      extWho,
+      `rendu à ${to}${opts.reason ? ` : ${opts.reason}` : ""}`,
+    );
+    if (opts.removeWorktree !== false && !this.activeRunOf(t.id)) {
+      await this.git.removeWorktree(t.id, true).catch(() => {});
+    }
+    this.event(t.id, "assist", "info", `${t.id} rendu par ${extWho} → ${to}`);
+    if (to === "worker") void this.tick();
+    return { ticket: updated };
+  }
+
+  /** Ajoute une note datée au journal d'un ticket depuis une IA externe. */
+  async assistCommentTicket(id: string, text: string, agent?: string, notifyPilot = false) {
+    const t = this.tickets.require(id);
+    const extWho = normalizeExternalAssignee(agent);
+    this.tickets.appendJournal(t.id, extWho, text);
+    if (notifyPilot && this.producing) {
+      await this.tellPilot(
+        `assist-note:${t.id}:${Date.now()}`,
+        `Note d'assistance externe (${extWho}) sur ${t.id} « ${t.title} » : ${text}`,
+      );
+    }
+    return { ticket: this.tickets.require(t.id) };
+  }
+
+  /** Guide Markdown générique prêt à copier pour toute IA externe (pi.dev, Gemini, Claude Code…). */
+  assistGuide(baseUrl: string): string {
+    return [
+      `# Guide d'assistance IA externe — ${this.m.project.name}`,
+      "",
+      `- **URL de l'usine** : \`${baseUrl}\``,
+      `- **Dépôt du jeu** : \`${this.m.root}\``,
+      `- **Phase actuelle** : \`${this.phase}\` · **Jalon courant** : \`${this.currentMilestone() ?? "aucun"}\``,
+      `- **CLI prête à l'emploi** : \`tools/assist.sh\` (dans le dépôt du jeu)`,
+      "",
+      "## Décider : prendre pour soi vs déléguer à un ouvrier",
+      "- **Déléguer à l'ouvrier (`assignTo: \"worker\"`)** : bug localisé (1–4 fichiers), contrat clair, critère et test précis.",
+      "- **Prendre pour soi (`assignTo: \"self\"` ou `claim`)** : échecs répétés (≥ 2 tentatives), bug transversal/physique/architecture, refonte multi-fichiers ou fichier réservé bloqué.",
+      "",
+      "## Endpoints HTTP (`/api/assist/*`)",
+      "- `GET  /api/assist/context` : état, tickets bloqués, échecs récents, tickets externes, perfs.",
+      "- `GET  /api/assist/tickets/:id` : détail complet du ticket, runs, dernier diff.",
+      "- `POST /api/assist/tickets` : créer un ticket (`assignTo: \"self\" | \"worker\" | \"draft\"`, `agent: \"claude-code\"`).",
+      "- `POST /api/assist/tickets/:id/claim` : prendre en main un ticket existant et préparer son worktree.",
+      "- `POST /api/assist/tickets/:id/complete` : vérifier (`check.sh` + `smoke.sh`), fusionner dans `main`, clôturer.",
+      "- `POST /api/assist/tickets/:id/release` : rendre un ticket à un ouvrier, au pilote ou à l'humain.",
+      "- `POST /api/assist/tickets/:id/comment` : journaliser une note sur un ticket.",
+      "",
+      "## Règles de sécurité",
+      "1. Ne jamais modifier `.usine/usine.sqlite` ni fusionner manuellement dans `main` pendant que l'usine tourne.",
+      "2. Travailler dans le `worktree` renvoyé par `create` / `claim`, vérifier avec `tools/check.sh`, puis appeler `complete`.",
+    ].join("\n") + "\n";
   }
 
   /** Attente active de la fin de tous les runs (utilisé par le test de bout en bout). */

@@ -23,6 +23,78 @@ export type Reglage = {
 /** Planche de projection : image et cadre de chaque vue dans l'image ([u0, v0, largeur, hauteur], 0..1). */
 export type Projection = { texture: string; vues: Record<string, number[]>; colonnes?: Record<string, number[]> };
 
+export type AnimEasing = "linear" | "smooth" | "ease_in" | "ease_out";
+export type AnimMode = "une_fois" | "boucle" | "ping_pong" | "bascule" | "parametre";
+export type AnimKeyframe = { t: number; position?: Vec3; rotation?: Vec3; echelle?: Vec3; visible?: boolean };
+export type AnimTrack = { cible: string; pivot?: Vec3; cles: AnimKeyframe[] };
+export type AnimationClip = {
+  id: string;
+  nom: string;
+  mode: AnimMode;
+  duree: number;
+  lissage: AnimEasing;
+  description?: string;
+  pistes: AnimTrack[];
+};
+export type PointAttache = { id: string; parent?: string; position: Vec3; rotation?: Vec3; role?: string };
+
+export function evalEasing(u: number, easing: AnimEasing): number {
+  const t = Math.max(0, Math.min(1, u));
+  if (easing === "linear") return t;
+  if (easing === "ease_in") return t * t;
+  if (easing === "ease_out") return 1 - (1 - t) * (1 - t);
+  return t * t * (3 - 2 * t);
+}
+
+export function evalTrackAt(
+  track: AnimTrack,
+  u: number,
+  easing: AnimEasing,
+): { position: Vec3; rotation: Vec3; echelle: Vec3; visible: boolean } {
+  const cles = [...(track.cles ?? [])].sort((a, b) => a.t - b.t);
+  if (!cles.length) return { position: [0, 0, 0], rotation: [0, 0, 0], echelle: [1, 1, 1], visible: true };
+  const c = Math.max(0, Math.min(1, u));
+  let a = cles[0]!, b = cles[cles.length - 1]!;
+  if (c <= a.t) b = a;
+  else if (c >= b.t) a = b;
+  else {
+    for (let i = 0; i < cles.length - 1; i++) {
+      if (c >= cles[i]!.t && c <= cles[i + 1]!.t) { a = cles[i]!; b = cles[i + 1]!; break; }
+    }
+  }
+  const span = b.t - a.t;
+  const k = evalEasing(span > 1e-6 ? (c - a.t) / span : 0, easing);
+  const lerp3 = (v0: Vec3 | undefined, v1: Vec3 | undefined, def: Vec3): Vec3 => {
+    const p0 = v0 ?? def, p1 = v1 ?? def;
+    return [p0[0] + (p1[0] - p0[0]) * k, p0[1] + (p1[1] - p0[1]) * k, p0[2] + (p1[2] - p0[2]) * k];
+  };
+  const visible =
+    a.visible === false && b.visible === false ? false
+      : a.visible === false && c <= a.t + 0.001 ? false
+        : b.visible === false && c >= b.t - 0.001 ? false
+          : true;
+  return {
+    position: lerp3(a.position, b.position, [0, 0, 0]),
+    rotation: lerp3(a.rotation, b.rotation, [0, 0, 0]),
+    echelle: lerp3(a.echelle, b.echelle, [1, 1, 1]),
+    visible,
+  };
+}
+
+export function rotateVecByQuat(v: Vec3, q: [number, number, number, number]): Vec3 {
+  const [vx, vy, vz] = v;
+  const [qx, qy, qz, qw] = q;
+  const ix = qw * vx + qy * vz - qz * vy;
+  const iy = qw * vy + qz * vx - qx * vz;
+  const iz = qw * vz + qx * vy - qy * vx;
+  const iw = -qx * vx - qy * vy - qz * vz;
+  return [
+    ix * qw + iw * -qx + iy * -qz - iz * -qy,
+    iy * qw + iw * -qy + iz * -qx - ix * -qz,
+    iz * qw + iw * -qz + ix * -qy - iy * -qx,
+  ];
+}
+
 export type PiecePlacee = { nom: string; piece: string; glb: Buffer; position: Vec3; rotation: Vec3; echelle: Vec3 };
 
 const GLB_MAGIC = 0x46546c67, JSON_CHUNK = 0x4e4f534a, BIN_CHUNK = 0x004e4942;
@@ -390,12 +462,26 @@ export function assembleGlb(
   lireTexture: (chemin: string) => Buffer,
   projection?: Projection,
   sortie?: { colonnesModele?: Record<string, number[]> },
+  animOpts?: { animations?: AnimationClip[]; points?: PointAttache[] },
 ): Buffer {
   const out: Json = {
     asset: { version: "2.0", generator: "usine · atelier d'assets" },
     scene: 0, scenes: [{ name: "assemblage", nodes: [] as number[] }],
     nodes: [], meshes: [], accessors: [], bufferViews: [], materials: [], textures: [], images: [], samplers: [],
+    animations: [],
   };
+  const animations = animOpts?.animations ?? [];
+  const points = animOpts?.points ?? [];
+  const trackPivotByTarget = new Map<string, Vec3>();
+  const animatedTargets = new Set<string>();
+  for (const clip of animations) {
+    for (const tr of clip.pistes ?? []) {
+      animatedTargets.add(tr.cible);
+      if (tr.pivot && !trackPivotByTarget.has(tr.cible)) trackPivotByTarget.set(tr.cible, tr.pivot);
+    }
+  }
+  const parentedTargets = new Set(points.map((pt) => pt.parent).filter((p): p is string => !!p));
+  const placementNodes = new Map<string, { nodeIdx: number; pivot: Vec3 }>();
   const chunks: Buffer[] = [];
   let binLen = 0;
   const pushBin = (b: Buffer) => {
@@ -541,10 +627,126 @@ export function assembleGlb(
       out.nodes.push(c);
     }
     const roots: number[] = (g.scenes?.[g.scene ?? 0]?.nodes ?? []).map((x: number) => x + nodeOff);
-    out.nodes.push({ name: p.nom, translation: p.position, rotation: quatXYZ(p.rotation), scale: p.echelle, children: roots });
-    out.scenes[0].nodes.push(out.nodes.length - 1);
+    if (animatedTargets.has(p.nom) || parentedTargets.has(p.nom)) {
+      let pivot = trackPivotByTarget.get(p.nom);
+      if (!pivot) {
+        const bx = assemblyBox([p]);
+        pivot = [(bx.min[0] + bx.max[0]) / 2, (bx.min[1] + bx.max[1]) / 2, (bx.min[2] + bx.max[2]) / 2];
+      }
+      const innerIdx = out.nodes.length;
+      out.nodes.push({
+        name: `${p.nom}_mesh`,
+        translation: [p.position[0] - pivot[0], p.position[1] - pivot[1], p.position[2] - pivot[2]],
+        rotation: quatXYZ(p.rotation),
+        scale: p.echelle,
+        children: roots,
+      });
+      const pivotIdx = out.nodes.length;
+      out.nodes.push({
+        name: p.nom,
+        translation: pivot,
+        rotation: [0, 0, 0, 1],
+        scale: [1, 1, 1],
+        children: [innerIdx],
+      });
+      out.scenes[0].nodes.push(pivotIdx);
+      placementNodes.set(p.nom, { nodeIdx: pivotIdx, pivot });
+    } else {
+      const nodeIdx = out.nodes.length;
+      out.nodes.push({ name: p.nom, translation: p.position, rotation: quatXYZ(p.rotation), scale: p.echelle, children: roots });
+      out.scenes[0].nodes.push(nodeIdx);
+      placementNodes.set(p.nom, { nodeIdx, pivot: [0, 0, 0] });
+    }
   }
-  for (const k of ["meshes", "accessors", "bufferViews", "materials", "textures", "images", "samplers"]) if (!out[k].length) delete out[k];
+
+  for (const pt of points) {
+    const parent = pt.parent ? placementNodes.get(pt.parent) : undefined;
+    const node: Json = {
+      name: pt.id,
+      translation: parent ? [pt.position[0] - parent.pivot[0], pt.position[1] - parent.pivot[1], pt.position[2] - parent.pivot[2]] : pt.position,
+      ...(pt.rotation ? { rotation: quatXYZ(pt.rotation) } : {}),
+    };
+    const idx = out.nodes.length;
+    out.nodes.push(node);
+    if (parent) {
+      out.nodes[parent.nodeIdx].children ??= [];
+      out.nodes[parent.nodeIdx].children.push(idx);
+    } else {
+      out.scenes[0].nodes.push(idx);
+    }
+  }
+
+  for (const clip of animations) {
+    const tracks = (clip.pistes ?? []).filter((tr) => placementNodes.has(tr.cible) && tr.cles?.length);
+    if (!tracks.length) continue;
+    const dur = Math.max(0.05, Number(clip.duree) || 1);
+    const totalDur = clip.mode === "ping_pong" ? dur * 2 : dur;
+    const steps = Math.max(2, Math.min(240, Math.ceil(totalDur * 24)));
+    const times = new Float32Array(steps + 1);
+    for (let i = 0; i <= steps; i++) times[i] = (i / steps) * totalDur;
+    const timeAt = pushBin(Buffer.from(times.buffer, times.byteOffset, times.byteLength));
+    out.bufferViews.push({ buffer: 0, byteOffset: timeAt, byteLength: times.byteLength });
+    const timeAcc = out.accessors.length;
+    out.accessors.push({ bufferView: out.bufferViews.length - 1, componentType: 5126, count: steps + 1, type: "SCALAR", min: [0], max: [totalDur] });
+
+    const samplers: Json[] = [];
+    const channels: Json[] = [];
+    for (const tr of tracks) {
+      const target = placementNodes.get(tr.cible)!;
+      const pNode = target.pivot;
+      const pTrack = tr.pivot ?? pNode;
+      const trans = new Float32Array((steps + 1) * 3);
+      const rot = new Float32Array((steps + 1) * 4);
+      const scl = new Float32Array((steps + 1) * 3);
+      let prevQ: [number, number, number, number] | null = null;
+      for (let i = 0; i <= steps; i++) {
+        const tSec = times[i]!;
+        const u = clip.mode === "ping_pong"
+          ? (tSec <= dur ? tSec / dur : Math.max(0, 2 - tSec / dur))
+          : Math.min(1, tSec / dur);
+        const pose = evalTrackAt(tr, u, clip.lissage);
+        let q = quatXYZ(pose.rotation);
+        if (prevQ && prevQ[0] * q[0] + prevQ[1] * q[1] + prevQ[2] * q[2] + prevQ[3] * q[3] < 0) {
+          q = [-q[0], -q[1], -q[2], -q[3]];
+        }
+        prevQ = q;
+        const s: Vec3 = pose.visible
+          ? [
+              Math.abs(pose.echelle[0]) < 1e-4 ? 1e-4 : pose.echelle[0],
+              Math.abs(pose.echelle[1]) < 1e-4 ? 1e-4 : pose.echelle[1],
+              Math.abs(pose.echelle[2]) < 1e-4 ? 1e-4 : pose.echelle[2],
+            ]
+          : [1e-4, 1e-4, 1e-4];
+        const dp: Vec3 = [pNode[0] - pTrack[0], pNode[1] - pTrack[1], pNode[2] - pTrack[2]];
+        const scaledDp: Vec3 = [dp[0] * s[0], dp[1] * s[1], dp[2] * s[2]];
+        const rotDp = rotateVecByQuat(scaledDp, q);
+        trans[i * 3] = pTrack[0] + pose.position[0] + rotDp[0];
+        trans[i * 3 + 1] = pTrack[1] + pose.position[1] + rotDp[1];
+        trans[i * 3 + 2] = pTrack[2] + pose.position[2] + rotDp[2];
+        rot[i * 4] = q[0]; rot[i * 4 + 1] = q[1]; rot[i * 4 + 2] = q[2]; rot[i * 4 + 3] = q[3];
+        scl[i * 3] = s[0]; scl[i * 3 + 1] = s[1]; scl[i * 3 + 2] = s[2];
+      }
+      const addVecAcc = (buf: Float32Array, type: "VEC3" | "VEC4") => {
+        const at = pushBin(Buffer.from(buf.buffer, buf.byteOffset, buf.byteLength));
+        out.bufferViews.push({ buffer: 0, byteOffset: at, byteLength: buf.byteLength });
+        const accIdx = out.accessors.length;
+        out.accessors.push({ bufferView: out.bufferViews.length - 1, componentType: 5126, count: steps + 1, type });
+        return accIdx;
+      };
+      for (const [path, accIdx] of [
+        ["translation", addVecAcc(trans, "VEC3")],
+        ["rotation", addVecAcc(rot, "VEC4")],
+        ["scale", addVecAcc(scl, "VEC3")],
+      ] as const) {
+        const sIdx = samplers.length;
+        samplers.push({ input: timeAcc, interpolation: "LINEAR", output: accIdx });
+        channels.push({ sampler: sIdx, target: { node: target.nodeIdx, path } });
+      }
+    }
+    if (channels.length) out.animations.push({ name: clip.nom || clip.id, channels, samplers });
+  }
+
+  for (const k of ["meshes", "accessors", "bufferViews", "materials", "textures", "images", "samplers", "animations"]) if (!out[k].length) delete out[k];
   if (used.size) out.extensionsUsed = [...used];
   if (required.size) out.extensionsRequired = [...required];
   return writeGlb(out, Buffer.concat(chunks));

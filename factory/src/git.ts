@@ -1,6 +1,7 @@
 // Opérations git de l'usine : un worktree et une branche t/<ID> par ticket, diff, périmètre, intégration sur main.
 // L'usine est seule à écrire sur la branche principale pendant qu'elle tourne (hors tickets/, qu'elle commite elle-même).
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import type { Manifest } from "./manifest.ts";
 import { covered, run } from "./util.ts";
@@ -295,6 +296,37 @@ export class Git {
     await this.ok(`reset --hard ${JSON.stringify(tag)}`);
     // Nettoie les fichiers non suivis (ex. nouveaux tickets créés après le snapshot) sans toucher aux dossiers locaux de l'usine.
     await this.ok("clean -fd -e .usine -e .bin -e .cache -e game/.godot");
+  }
+
+  /** Empreinte SHA-1 de l'arbre de travail (HEAD + diff suivi + fichiers non suivis hors .cache/ et .usine/). */
+  async worktreeFingerprint(dir: string): Promise<string> {
+    const h = createHash("sha1");
+    const head = (await this.git("rev-parse HEAD", dir)).out.trim();
+    h.update(head).update("\0");
+    const st = await this.git("status --porcelain=v1 --untracked-files=all", dir);
+    const lines = st.out
+      .split("\n")
+      .filter((l) => l.length > 3)
+      .map((l) => ({ xy: l.slice(0, 2), path: l.slice(3).replace(/^"(.*)"$/, "$1") }))
+      .filter((e) => !e.path.startsWith(".cache/") && !e.path.startsWith(".usine/") && e.path !== ".cache" && e.path !== ".usine")
+      .sort((a, b) => a.path.localeCompare(b.path));
+    for (const e of lines) {
+      h.update(e.xy).update(":").update(e.path).update("\0");
+      if (e.xy === "??") {
+        const abs = join(dir, e.path);
+        try {
+          const s = statSync(abs);
+          if (s.isFile()) {
+            h.update(String(s.size)).update(":");
+            if (s.size <= 1_048_576) h.update(readFileSync(abs));
+            else h.update(String(s.mtimeMs));
+          }
+        } catch { /* supprimé entre temps */ }
+      }
+    }
+    const diff = await this.git("diff HEAD", dir);
+    h.update(diff.out);
+    return h.digest("hex");
   }
 
   /** Supprime un tag snap/* (ne touche pas aux commits). */

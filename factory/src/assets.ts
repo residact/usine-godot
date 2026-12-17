@@ -2,8 +2,8 @@
 // avec leur provenance git (dernier commit, ticket qui l'a produit, nombre de versions). Lecture seule : les demandes de
 // création ou de modification deviennent des tickets (le code décide, les ouvriers « asset » font le travail).
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, statSync } from "node:fs";
-import { extname, join, relative } from "node:path";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { basename, dirname, extname, join, relative } from "node:path";
 import type { Manifest } from "./manifest.ts";
 
 export type AssetKind = "modele" | "texture" | "materiau" | "shader" | "effet" | "son" | "source";
@@ -18,6 +18,14 @@ const KINDS: Record<string, AssetKind> = {
   ".sculta": "source", ".blend": "source", ".fbx": "source", ".obj": "source",
 };
 
+export type AssetAssemblyInfo = {
+  role: "root" | "piece" | "texture" | "preview";
+  root: string;
+  atelier?: string;
+  titre?: string;
+  piecesCount?: number;
+};
+
 export type AssetEntry = {
   path: string;                 // relatif au dépôt
   kind: AssetKind;
@@ -25,11 +33,17 @@ export type AssetEntry = {
   size: number;
   mtime: number;
   fournie: boolean;             // fourni par l'humain (assets_utilisateur/)
+  usedInGame: boolean;          // référencé dans game/src, scènes ou project.godot
+  usedBy: string[];             // fichiers qui le référencent (max 5)
+  assembly: AssetAssemblyInfo | null; // rattachement à un assemblage (assemblage.json)
   commit: { hash: string; at: number; subject: string; ticket: string | null } | null;
   versions: number;             // nombre de commits qui l'ont touché
 };
 
 const SKIP = new Set(["addons", ".godot", ".tmp", "export", "tests"]);
+const USAGE_EXT = new Set([".gd", ".tscn", ".tres", ".godot", ".json", ".gdshader"]);
+const MAX_SCAN_BYTES = 512 * 1024;
+const normRel = (p: string) => p.replace(/\\/g, "/");
 
 function walk(root: string, dir: string, out: string[]) {
   if (!existsSync(dir)) return;
@@ -37,8 +51,101 @@ function walk(root: string, dir: string, out: string[]) {
     if (e.name.startsWith(".") || SKIP.has(e.name)) continue;
     const p = join(dir, e.name);
     if (e.isDirectory()) walk(root, p, out);
-    else if (e.isFile() && KINDS[extname(e.name).toLowerCase()]) out.push(relative(root, p));
+    else if (e.isFile() && KINDS[extname(e.name).toLowerCase()]) out.push(normRel(relative(root, p)));
   }
+}
+
+function collectGameRefs(root: string): { path: string; content: string }[] {
+  const out: { path: string; content: string }[] = [];
+  const walkRefs = (dir: string) => {
+    if (!existsSync(dir)) return;
+    for (const e of readdirSync(dir, { withFileTypes: true })) {
+      if (e.name.startsWith(".") || SKIP.has(e.name)) continue;
+      const p = join(dir, e.name);
+      if (e.isDirectory()) walkRefs(p);
+      else if (e.isFile() && USAGE_EXT.has(extname(e.name).toLowerCase())) {
+        try {
+          if (statSync(p).size <= MAX_SCAN_BYTES) out.push({ path: normRel(relative(root, p)), content: readFileSync(p, "utf8") });
+        } catch { /* fichier illisible */ }
+      }
+    }
+  };
+  walkRefs(join(root, "game"));
+  return out;
+}
+
+function escapeRe(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function detectUsage(path: string, refs: { path: string; content: string }[]): string[] {
+  if (!path.startsWith("game/")) return [];
+  const ext = extname(path);
+  const resPath = `res://${path.slice(5)}`;
+  const fileName = basename(path);
+  const stem = ext ? fileName.slice(0, -ext.length) : fileName;
+  const stemRe = stem.length >= 3 ? new RegExp(`["']${escapeRe(stem)}["']`) : null;
+  const usedBy: string[] = [];
+  for (const r of refs) {
+    if (r.path === path) continue;
+    if (r.content.includes(resPath) || r.content.includes(fileName) || (stemRe && stemRe.test(r.content))) {
+      usedBy.push(r.path);
+      if (usedBy.length >= 5) break;
+    }
+  }
+  return usedBy;
+}
+
+function detectAssemblies(root: string): Map<string, AssetAssemblyInfo> {
+  const byFile = new Map<string, AssetAssemblyInfo>();
+  const manifests: string[] = [];
+  const walkJson = (dir: string) => {
+    if (!existsSync(dir)) return;
+    for (const e of readdirSync(dir, { withFileTypes: true })) {
+      if (e.name.startsWith(".") || SKIP.has(e.name)) continue;
+      const p = join(dir, e.name);
+      if (e.isDirectory()) walkJson(p);
+      else if (e.isFile() && e.name === "assemblage.json") manifests.push(p);
+    }
+  };
+  walkJson(join(root, "assets_utilisateur"));
+  walkJson(join(root, "game"));
+
+  for (const mf of manifests) {
+    try {
+      const desc = JSON.parse(readFileSync(mf, "utf8")) as {
+        titre?: string; atelier?: string; fichier?: string; pieces?: Record<string, unknown>;
+      };
+      if (!desc?.fichier) continue;
+      const dir = dirname(mf);
+      const rootRel = normRel(relative(root, join(dir, desc.fichier)));
+      const dirRel = normRel(relative(root, dir));
+      const baseNoExt = desc.fichier.replace(/\.[^.]+$/, "");
+      const previewRel = normRel(relative(root, join(dir, `${baseNoExt}.png`)));
+      const piecesCount = Object.keys(desc.pieces ?? {}).length;
+      byFile.set(rootRel, {
+        role: "root", root: rootRel,
+        ...(desc.atelier ? { atelier: desc.atelier } : {}),
+        ...(desc.titre ? { titre: desc.titre } : {}),
+        piecesCount,
+      });
+      if (existsSync(join(dir, `${baseNoExt}.png`))) {
+        byFile.set(previewRel, { role: "preview", root: rootRel, ...(desc.atelier ? { atelier: desc.atelier } : {}), ...(desc.titre ? { titre: desc.titre } : {}) });
+      }
+      const scanSub = (sub: string, role: "piece" | "texture") => {
+        const sd = join(dir, sub);
+        if (!existsSync(sd)) return;
+        for (const e of readdirSync(sd, { withFileTypes: true })) {
+          if (!e.isFile()) continue;
+          const rel = `${dirRel}/${sub}/${e.name}`;
+          byFile.set(rel, { role, root: rootRel, ...(desc.atelier ? { atelier: desc.atelier } : {}), ...(desc.titre ? { titre: desc.titre } : {}) });
+        }
+      };
+      scanSub("pieces", "piece");
+      scanSub("textures", "texture");
+    } catch { /* assemblage.json invalide */ }
+  }
+  return byFile;
 }
 
 function git(m: Manifest, args: string[], maxBuffer = 64 * 1024 * 1024): Buffer {
@@ -70,13 +177,19 @@ export function listAssets(m: Manifest, prefix: string): AssetEntry[] {
   } catch {
     /* pas de git : pas de provenance */
   }
+  const refs = collectGameRefs(m.root);
+  const assemblies = detectAssemblies(m.root);
   return files
     .map((path) => {
       const st = statSync(join(m.root, path));
       const ext = extname(path).toLowerCase();
+      const usedBy = detectUsage(path, refs);
       return {
         path, kind: KINDS[ext], ext, size: st.size, mtime: st.mtimeMs,
         fournie: path.startsWith("assets_utilisateur/"),
+        usedInGame: usedBy.length > 0,
+        usedBy,
+        assembly: assemblies.get(path) ?? null,
         commit: last.get(path) ?? null,
         versions: count.get(path) ?? 0,
       };

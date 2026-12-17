@@ -42,7 +42,12 @@ export interface Manifest {
   factory: {
     parallel: number; worktrees: string; data: string;
     workerTimeoutMin: number; reviewerTimeoutMin: number; maxAttempts: number;
+    maxLlmConcurrency: number; autoSnapshotEvery: number;
     autoMerge: boolean; milestoneGate: boolean; commitTickets: boolean;
+  };
+  budgets: {
+    assets: { maxTriangles: number; maxGlbKb: number; maxTexturePx: number };
+    perf: { maxPhysicsMs: number; maxOrphans: number; regressionPct: number };
   };
   tickets: { dir: string; prefix: string; types: TicketType[]; milestones: MilestoneDef[] };
   workspace: { prepare: string[]; reserved: string[]; reservedOverrideTypes: string[] };
@@ -174,9 +179,23 @@ export function loadManifest(file: string, usine = USINE_ROOT): Manifest {
       workerTimeoutMin: Number(raw.factory?.worker_timeout_min ?? 45),
       reviewerTimeoutMin: Number(raw.factory?.reviewer_timeout_min ?? 15),
       maxAttempts: Number(raw.factory?.max_attempts ?? 3),
+      maxLlmConcurrency: Math.max(1, Math.min(16, Math.round(Number(raw.factory?.max_llm_concurrency ?? 3)) || 3)),
+      autoSnapshotEvery: Math.max(0, Math.min(100, Math.round(Number(raw.factory?.auto_snapshot_every ?? 5)))),
       autoMerge: raw.factory?.auto_merge !== false,
       milestoneGate: raw.factory?.milestone_gate !== false,
       commitTickets: raw.factory?.commit_tickets !== false,
+    },
+    budgets: {
+      assets: {
+        maxTriangles: Math.max(100, Number(raw.budgets?.assets?.max_triangles ?? 25_000)),
+        maxGlbKb: Math.max(10, Number(raw.budgets?.assets?.max_glb_kb ?? 1024)),
+        maxTexturePx: Math.max(64, Number(raw.budgets?.assets?.max_texture_px ?? 2048)),
+      },
+      perf: {
+        maxPhysicsMs: Math.max(1, Number(raw.budgets?.perf?.max_physics_ms ?? 16.6)),
+        maxOrphans: Math.max(0, Math.round(Number(raw.budgets?.perf?.max_orphans ?? 0))),
+        regressionPct: Math.max(5, Number(raw.budgets?.perf?.regression_pct ?? 35)),
+      },
     },
     tickets: {
       dir: abs(raw.tickets?.dir ?? "tickets"),

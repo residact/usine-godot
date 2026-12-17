@@ -86,7 +86,7 @@ export function mountKanban(root, { query }) {
     if (dragging) { pending = true; return; }
     refreshLabels();
     const tickets = store.state.tickets.filter(matches);
-    const sig = JSON.stringify([cycleSig]) + JSON.stringify(tickets.map((t) => [t.id, t.title, statusOf(t), t.type, t.priority, t.milestone, t.labels, t.blockedBy,
+    const sig = JSON.stringify([cycleSig]) + JSON.stringify(tickets.map((t) => [t.id, t.title, statusOf(t), t.type, t.priority, t.milestone, t.labels, t.assignee, t.blockedBy,
       t.run && [t.run.id, t.run.phase, t.run.status, t.run.error, t.run.paused]]));
     if (!force && sig === lastSig) return;
     lastSig = sig;
@@ -137,7 +137,8 @@ export function mountKanban(root, { query }) {
         h("span.spacer"),
         h("span.prio.p" + t.priority, { title: ["", "Priorité haute", "Priorité normale", "Priorité basse"][t.priority] }, "P" + t.priority)),
       h("div.card-title", t.title),
-      (t.milestone || t.labels.length) ? h("div.card-meta",
+      (t.milestone || t.labels.length || t.assignee?.startsWith("externe")) ? h("div.card-meta",
+        t.assignee?.startsWith("externe") ? h("span.tag.ext-ai", { title: "Pris en charge par une IA externe" }, t.assignee) : null,
         t.milestone ? h("span.tag.milestone", t.milestone) : null,
         t.labels.map((l) => h("span.tag", l))) : null,
       t.blockedBy.length ? h("div.card-blocked", "Bloqué par ", t.blockedBy.join(", ")) : null,

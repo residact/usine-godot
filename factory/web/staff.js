@@ -23,6 +23,7 @@ const LIMITS = [
 ];
 const FACTORY = [
   ["parallel", "Ouvriers en parallèle", "ouvriers", "1 à 8"],
+  ["maxLlmConcurrency", "Concurrence LLM", "requêtes", "1 à 16 requêtes simultanées vers le serveur de modèles (évite de saturer la VRAM)."],
   ["maxAttempts", "Tentatives par ticket", "essais", "Au-delà, le ticket passe « bloqué »."],
   ["workerTimeoutMin", "Délai d'un ouvrier", "min", "Temps maximum d'un passage d'ouvrier."],
   ["reviewerTimeoutMin", "Délai d'un relecteur", "min", "Temps maximum d'une relecture."],
@@ -94,6 +95,7 @@ export function mountStaff(root) {
     if (Number.isInteger(cw) && Number.isInteger(mt) && mt * 2 > cw) w.maxTokens = `maxTokens × 2 (${fmtTokens(mt * 2)}) dépasse la fenêtre (${fmtTokens(cw)}).`;
     if (Number.isInteger(cw) && Number.isInteger(pc) && Number.isInteger(mt) && pc > cw - mt) w.pilotCompactAt = "Le résumé doit se déclencher avant la réserve de réponse.";
     if (Number.isInteger(draft.parallel) && (draft.parallel < 1 || draft.parallel > 8)) w.parallel = "Entre 1 et 8.";
+    if (Number.isInteger(draft.maxLlmConcurrency) && (draft.maxLlmConcurrency < 1 || draft.maxLlmConcurrency > 16)) w.maxLlmConcurrency = "Entre 1 et 16.";
     for (const [role, v] of Object.entries(draft.roles)) {
       const m = v.maxTokens;
       if (m == null) continue;

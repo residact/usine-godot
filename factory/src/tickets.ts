@@ -22,6 +22,17 @@ export type TicketStatus = (typeof STATUSES)[number]["id"];
 /** Statuts que seule l'usine pose (un ticket y est « dans l'usine »). */
 export const FACTORY_STATUSES: TicketStatus[] = ["en_cours", "verification", "revue"];
 
+export type TicketAssignee = "pilote" | "ouvrier" | "humain" | "externe" | `externe:${string}` | null;
+
+export function isExternalAssignee(a: unknown): a is "externe" | `externe:${string}` {
+  return typeof a === "string" && (a === "externe" || /^externe:[a-z0-9._-]{1,40}$/i.test(a));
+}
+
+export function normalizeExternalAssignee(agent?: string | null): "externe" | `externe:${string}` {
+  const s = (agent ?? "").trim().toLowerCase().normalize("NFD").replace(/\p{Diacritic}/gu, "").replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);
+  return s ? `externe:${s}` : "externe";
+}
+
 export interface Ticket {
   id: string;
   title: string;
@@ -36,7 +47,7 @@ export interface Ticket {
   thinking: "low" | "medium" | "high" | null;
   captures: string[];
   attempts: number;
-  assignee: "pilote" | "ouvrier" | "humain" | null;
+  assignee: TicketAssignee;
   created: string;
   updated: string;
   body: string;
@@ -97,7 +108,11 @@ function parse(path: string, text: string, root: string): Ticket {
     thinking: ["low", "medium", "high"].includes(String(h.thinking)) ? (h.thinking as "low") : null,
     captures: list(h.captures),
     attempts: Number(h.attempts ?? 0) || 0,
-    assignee: ["pilote", "ouvrier", "humain"].includes(String(h.assignee)) ? (h.assignee as "pilote") : null,
+    assignee: (["pilote", "ouvrier", "humain"].includes(String(h.assignee))
+      ? (String(h.assignee) as TicketAssignee)
+      : isExternalAssignee(h.assignee)
+        ? h.assignee
+        : null),
     created: String(h.created ?? nowIso()),
     updated: String(h.updated ?? nowIso()),
     body: m[2].replace(/^\n+/, ""),

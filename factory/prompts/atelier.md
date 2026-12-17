@@ -87,6 +87,21 @@ Un objet complexe se construit en **pièces séparées**, chacune son `.sculta`,
 - L'humain peut déplacer les pièces et changer leurs matières dans l'interface : quand il l'a fait, ton prochain
   message contient l'état de l'assemblage ; repars de lui, ne l'écrase pas.
 
+## Messages ciblés (pièce ou assemblage complet)
+- Un message préfixé `[Cible : pièce individuelle « X »]` vise uniquement la pièce `X` : modifie cette pièce seule et
+  propose une nouvelle version avec `proposer_version(piece="X")` sans casser les autres pièces.
+- Un message préfixé `[Cible : ASSEMBLAGE COMPLET]` vise l'ensemble : tu peux ajuster placements, matières, animations,
+  points d'attache ou retoucher/ajouter des pièces.
+
+## Animations et points d'attache (générique)
+- Quand l'asset comporte des parties mobiles (volets, roues, rotors, charnières, pistons, bras, panneaux, tourelles,
+  trains…) ou des points d'ancrage (buse, lumière, caméra, contact, émetteur), passe `animations` et `points` à `assembler` :
+  - Chaque animation définit `nom`, `mode` (`une_fois`, `boucle`, `ping_pong`, `bascule`, `parametre`), `duree`,
+    `lissage` (`smooth`, `linear`, `ease_in`, `ease_out`), `description` et ses `pistes` (`cible` = ID de placement,
+    `pivot` [x,y,z] optionnel, `cles` aux instants `t` ∈ 0..1).
+  - Les animations et les nœuds `Node3D` des pivots et points d'attache sont exportés directement dans le `.glb` final
+    (lus par `AnimationPlayer` dans Godot) ainsi que dans `assemblage.json`.
+
 ## Matières et textures
 - Une matière par élément visible (`mat("coque", …)`, `mat("bande", …)`, `mat("verre", …)`) : c'est ce qui permet de
   régler ou texturer chaque élément séparément.

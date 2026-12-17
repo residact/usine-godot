@@ -58,6 +58,8 @@ const ICONS = {
   send: [P("M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z"), P("m21.854 2.147-10.94 10.939")],
   refresh: [P("M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"), P("M3 3v5h5")],
   trash: [P("M3 6h18"), P("M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"), P("M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2")],
+  film: [["rect", { x: 2, y: 3, width: 20, height: 18, rx: 2 }], P("M7 3v18"), P("M17 3v18"), P("M2 12h20"), P("M2 7h5"), P("M2 17h5"), P("M17 7h5"), P("M17 17h5")],
+  crosshair: [["circle", { cx: 12, cy: 12, r: 9 }], P("M22 12h-4"), P("M6 12H2"), P("M12 6V2"), P("M12 22v-4")],
 };
 
 /** Élément <svg> de l'icône `name` (taille en px, trait hérité de la couleur du texte). */

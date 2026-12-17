@@ -351,7 +351,10 @@ export function viewer3d({ label = "", onInfo, onPick, onTransform, onTransformM
   async function loadAssembly(parts, materiaux, texUrl, projection = null) {
     const sig = JSON.stringify(parts.map((p) => [p.id, p.url]));
     if (asm && asm.sig === sig && model) {
-      for (const p of parts) placeWrapper(asm.wrappers.get(p.id), p);
+      for (const p of parts) {
+        asm.restPoses.set(p.id, { position: [...p.position], rotation: [...p.rotation], echelle: [...p.echelle] });
+        if (asm.animTime === null) placeWrapper(asm.wrappers.get(p.id), p);
+      }
       await applyMaterials(materiaux, texUrl, projection);
       const valid = asm.sels.filter((id) => asm.wrappers.has(id));
       if (valid.length !== asm.sels.length) select(valid);
@@ -377,7 +380,11 @@ export function viewer3d({ label = "", onInfo, onPick, onTransform, onTransformM
       if (model) { scene.remove(model); disposeObject(model); }
       savedMaps.clear();
       model = new THREE.Group();
-      asm = { sig, wrappers: new Map(), mats: new Map(), sels: [], boxes: [], pivot: null, dragSnap: null, gizmo: null, ghost: null, onGhostChange: null };
+      asm = {
+        sig, wrappers: new Map(), mats: new Map(), restPoses: new Map(),
+        sels: [], boxes: [], pivot: null, dragSnap: null, gizmo: null,
+        ghost: null, onGhostChange: null, marker: null, onMarkerMove: null, ptMarkers: [], animTime: null,
+      };
       parts.forEach((p, i) => {
         const w = new THREE.Group();
         w.name = p.id;
@@ -399,8 +406,12 @@ export function viewer3d({ label = "", onInfo, onPick, onTransform, onTransformM
           });
           if (o.material.length === 1) o.material = o.material[0];
         });
+        inner.updateMatrixWorld(true);
+        const lb = new THREE.Box3().setFromObject(inner);
+        w.userData.localCenter = lb.isEmpty() ? new THREE.Vector3() : lb.getCenter(new THREE.Vector3());
         w.add(inner);
         placeWrapper(w, p);
+        asm.restPoses.set(p.id, { position: [...p.position], rotation: [...p.rotation], echelle: [...p.echelle] });
         asm.wrappers.set(p.id, w);
         model.add(w);
       });
@@ -632,12 +643,20 @@ export function viewer3d({ label = "", onInfo, onPick, onTransform, onTransformM
     if (!asm?.pivot || !L) return;
     const { THREE } = L;
     const c = new THREE.Vector3();
-    let n = 0;
-    for (const id of asm.sels) {
-      const w = asm.wrappers.get(id);
-      if (w) { c.add(w.position); n++; }
+    if (asm.sels.length === 1) {
+      const w = asm.wrappers.get(asm.sels[0]);
+      if (w) {
+        w.updateMatrixWorld(true);
+        c.copy(w.userData.localCenter || new THREE.Vector3()).applyMatrix4(w.matrixWorld);
+      }
+    } else if (asm.sels.length > 1) {
+      const box = new THREE.Box3();
+      for (const id of asm.sels) {
+        const w = asm.wrappers.get(id);
+        if (w) { w.updateMatrixWorld(true); box.expandByObject(w); }
+      }
+      if (!box.isEmpty()) box.getCenter(c);
     }
-    if (n) c.divideScalar(n);
     asm.pivot.position.copy(c);
     asm.pivot.rotation.set(0, 0, 0, "XYZ");
     asm.pivot.scale.set(1, 1, 1);
@@ -655,7 +674,7 @@ export function viewer3d({ label = "", onInfo, onPick, onTransform, onTransformM
     g.setSize(0.8);
     g.addEventListener("dragging-changed", (e) => {
       controls.enabled = !e.value;
-      if (e.value && asm?.pivot && g.object === asm.pivot && asm.sels.length > 1) {
+      if (e.value && asm?.pivot && g.object === asm.pivot && asm.sels.length >= 1) {
         asm.pivot.updateMatrixWorld(true);
         asm.dragSnap = {
           pivotInv: asm.pivot.matrixWorld.clone().invert(),
@@ -669,7 +688,7 @@ export function viewer3d({ label = "", onInfo, onPick, onTransform, onTransformM
         asm.dragSnap = null;
         centerPivot();
       }
-      if (!e.value && (!asm?.ghost || g.object !== asm.ghost)) onTransformEnd?.();
+      if (!e.value && (!asm?.ghost || g.object !== asm.ghost) && (!asm?.marker || g.object !== asm.marker)) onTransformEnd?.();
     });
     g.addEventListener("change", () => requestRender());
     g.addEventListener("objectChange", () => {
@@ -681,6 +700,10 @@ export function viewer3d({ label = "", onInfo, onPick, onTransform, onTransformM
         rotation: [obj.rotation.x * d, obj.rotation.y * d, obj.rotation.z * d].map((v) => Math.round(v * 10) / 10),
         echelle: obj.scale.toArray().map(r),
       });
+      if (asm.marker && o === asm.marker) {
+        asm.onMarkerMove?.(o.position.toArray().map(r));
+        return;
+      }
       if (asm.ghost && o === asm.ghost) {
         asm.onGhostChange?.(readTf(o));
         return;
@@ -701,8 +724,14 @@ export function viewer3d({ label = "", onInfo, onPick, onTransform, onTransformM
           updates[it.id] = readTf(it.w);
         }
         for (const b of asm.boxes) b.update();
-        if (onTransformMany) onTransformMany(updates);
-        else for (const [pid, tf] of Object.entries(updates)) onTransform?.(pid, tf);
+        if (asm.dragSnap.items.length === 1) {
+          const only = asm.dragSnap.items[0];
+          onTransform?.(only.id, updates[only.id]);
+        } else if (onTransformMany) {
+          onTransformMany(updates);
+        } else {
+          for (const [pid, tf] of Object.entries(updates)) onTransform?.(pid, tf);
+        }
         return;
       }
       for (const b of asm.boxes) b.update();
@@ -713,7 +742,7 @@ export function viewer3d({ label = "", onInfo, onPick, onTransform, onTransformM
     return g;
   }
 
-  /** Sélectionne un ou plusieurs placements (cadres + gizmo individuel ou pivot commun) ; null/[] : aucun. */
+  /** Sélectionne un ou plusieurs placements (cadres + gizmo centré sur la pièce ou la sélection) ; null/[] : aucun. */
   function select(ids, mode = asm?.gizmo?.mode ?? "translate") {
     if (!asm || !L) return;
     const { THREE } = L;
@@ -729,20 +758,58 @@ export function viewer3d({ label = "", onInfo, onPick, onTransform, onTransformM
       scene.add(b);
       asm.boxes.push(b);
     });
-    if (list.length > 1) {
+    if (list.length >= 1) {
       asm.pivot = new THREE.Group();
       scene.add(asm.pivot);
       centerPivot();
     }
     const g = (onTransform || onTransformMany || asm.gizmo) ? ensureGizmo() : null;
-    if (g && !asm.ghost) {
-      if (list.length === 1 && !texDrag) { g.attach(asm.wrappers.get(list[0])); g.setMode(mode); }
-      else if (list.length > 1 && !texDrag) { g.attach(asm.pivot); g.setMode(mode); }
+    if (g && !asm.ghost && !asm.marker) {
+      if (list.length >= 1 && !texDrag) { g.attach(asm.pivot); g.setMode(mode); }
       else g.detach();
     }
     requestRender();
   }
   function setGizmoMode(mode) { asm?.gizmo?.setMode(mode); requestRender(); }
+
+  /** Tourne ou redimensionne un placement sur place (son centre géométrique reste fixe dans l'espace). */
+  function setPlacementInPlace(pid, patch) {
+    if (!asm || !L) return null;
+    const w = asm.wrappers.get(pid);
+    if (!w) return null;
+    const { THREE } = L;
+    const d = Math.PI / 180, rad2deg = 180 / Math.PI, r = (v) => Math.round(v * 1000) / 1000;
+    const lc = w.userData.localCenter || new THREE.Vector3();
+    w.updateMatrixWorld(true);
+    const cBefore = lc.clone().applyMatrix4(w.matrixWorld);
+    if (patch.rotation) w.rotation.set(patch.rotation[0] * d, patch.rotation[1] * d, patch.rotation[2] * d, "XYZ");
+    if (patch.echelle) w.scale.set(...patch.echelle);
+    w.updateMatrixWorld(true);
+    const cAfter = lc.clone().applyMatrix4(w.matrixWorld);
+    w.position.add(cBefore.sub(cAfter));
+    w.updateMatrixWorld(true);
+    for (const b of asm.boxes) b.update();
+    if (asm.pivot && !asm.dragSnap) centerPivot();
+    requestRender();
+    return {
+      position: w.position.toArray().map(r),
+      rotation: [w.rotation.x * rad2deg, w.rotation.y * rad2deg, w.rotation.z * rad2deg].map((v) => Math.round(v * 10) / 10),
+      echelle: w.scale.toArray().map(r),
+    };
+  }
+
+  function placementBounds(pid) {
+    if (!asm || !L) return null;
+    const w = asm.wrappers.get(pid);
+    if (!w) return null;
+    const { THREE } = L;
+    w.updateMatrixWorld(true);
+    const box = new THREE.Box3().setFromObject(w);
+    if (box.isEmpty()) return null;
+    const r = (v) => Math.round(v * 1000) / 1000;
+    const c = box.getCenter(new THREE.Vector3());
+    return { center: c.toArray().map(r), min: box.min.toArray().map(r), max: box.max.toArray().map(r) };
+  }
 
   function buildGhostGeometry(spec) {
     const { THREE } = L;
@@ -842,12 +909,182 @@ export function viewer3d({ label = "", onInfo, onPick, onTransform, onTransformM
     return [c.x, c.y, c.z].map((v) => Math.round(v * 100) / 100);
   }
 
+  function makeCrosshair(hexColor, size = 0.22) {
+    const { THREE } = L;
+    const g = new THREE.Group();
+    const sphere = new THREE.Mesh(
+      new THREE.SphereGeometry(size * 0.24, 14, 10),
+      new THREE.MeshBasicMaterial({ color: hexColor, depthTest: false, transparent: true, opacity: 0.92 }),
+    );
+    sphere.renderOrder = 999;
+    const pts = [
+      new THREE.Vector3(-size, 0, 0), new THREE.Vector3(size, 0, 0),
+      new THREE.Vector3(0, -size, 0), new THREE.Vector3(0, size, 0),
+      new THREE.Vector3(0, 0, -size), new THREE.Vector3(0, 0, size),
+    ];
+    const lines = new THREE.LineSegments(
+      new THREE.BufferGeometry().setFromPoints(pts),
+      new THREE.LineBasicMaterial({ color: hexColor, depthTest: false, transparent: true, opacity: 0.92 }),
+    );
+    lines.renderOrder = 999;
+    g.add(sphere, lines);
+    return g;
+  }
+
+  /** Déplace au gizmo un marqueur 3D ponctuel (pivot d'animation ou point d'attache). */
+  function setMarkerGizmo(spec, onMove = null) {
+    if (!asm || !L) return;
+    if (!spec) {
+      if (asm.marker) {
+        if (asm.gizmo?.object === asm.marker) asm.gizmo.detach();
+        scene.remove(asm.marker);
+        disposeObject(asm.marker);
+        asm.marker = null;
+        asm.onMarkerMove = null;
+      }
+      if (!asm.ghost && asm.sels.length) select(asm.sels, asm.gizmo?.mode ?? "translate");
+      requestRender();
+      return;
+    }
+    if (!asm.marker) {
+      asm.marker = makeCrosshair(spec.color ?? 0xffd166, 0.28);
+      scene.add(asm.marker);
+    }
+    asm.onMarkerMove = onMove;
+    const pos = spec.position || [0, 0, 0];
+    if (!asm.gizmo?.dragging) asm.marker.position.set(pos[0], pos[1], pos[2]);
+    const g = ensureGizmo();
+    if (g && !texDrag && !asm.ghost) { g.attach(asm.marker); g.setMode("translate"); }
+    requestRender();
+  }
+
+  /** Affiche les points d'attache (sockets) sur l'assemblage. */
+  function setAttachmentMarkers(points, activeId = null) {
+    if (!asm || !L) return;
+    for (const m of asm.ptMarkers) { scene.remove(m); disposeObject(m); }
+    asm.ptMarkers = [];
+    for (const pt of points ?? []) {
+      const m = makeCrosshair(pt.id === activeId ? 0xff8997 : 0x7fd4ff, pt.id === activeId ? 0.2 : 0.14);
+      m.position.set(...(pt.position || [0, 0, 0]));
+      m.userData.pt = pt;
+      scene.add(m);
+      asm.ptMarkers.push(m);
+    }
+    requestRender();
+  }
+
+  function evalEasingJS(u, easing) {
+    const t = Math.max(0, Math.min(1, u));
+    if (easing === "linear") return t;
+    if (easing === "ease_in") return t * t;
+    if (easing === "ease_out") return 1 - (1 - t) * (1 - t);
+    return t * t * (3 - 2 * t);
+  }
+
+  function evalTrackAtJS(track, u, easing) {
+    const cles = [...(track.cles ?? [])].sort((a, b) => a.t - b.t);
+    if (!cles.length) return { position: [0, 0, 0], rotation: [0, 0, 0], echelle: [1, 1, 1], visible: true };
+    const c = Math.max(0, Math.min(1, u));
+    let a = cles[0], b = cles[cles.length - 1];
+    if (c <= a.t) b = a;
+    else if (c >= b.t) a = b;
+    else {
+      for (let i = 0; i < cles.length - 1; i++) {
+        if (c >= cles[i].t && c <= cles[i + 1].t) { a = cles[i]; b = cles[i + 1]; break; }
+      }
+    }
+    const span = b.t - a.t;
+    const k = evalEasingJS(span > 1e-6 ? (c - a.t) / span : 0, easing);
+    const lerp3 = (v0, v1, def) => {
+      const p0 = v0 ?? def, p1 = v1 ?? def;
+      return [p0[0] + (p1[0] - p0[0]) * k, p0[1] + (p1[1] - p0[1]) * k, p0[2] + (p1[2] - p0[2]) * k];
+    };
+    const visible =
+      a.visible === false && b.visible === false ? false
+        : a.visible === false && c <= a.t + 0.001 ? false
+          : b.visible === false && c >= b.t - 0.001 ? false
+            : true;
+    return {
+      position: lerp3(a.position, b.position, [0, 0, 0]),
+      rotation: lerp3(a.rotation, b.rotation, [0, 0, 0]),
+      echelle: lerp3(a.echelle, b.echelle, [1, 1, 1]),
+      visible,
+    };
+  }
+
+  /** Applique en direct la pose d'animation au temps `timeSec` sans modifier les placements au repos. */
+  function setAnimationPose(clip, timeSec, restPlacements) {
+    if (!asm || !L) return;
+    const { THREE } = L;
+    asm.animTime = timeSec;
+    const restMap = new Map();
+    for (const p of restPlacements ?? []) {
+      restMap.set(p.id, p);
+      const w = asm.wrappers.get(p.id);
+      if (w) { placeWrapper(w, p); w.visible = true; w.updateMatrixWorld(true); }
+    }
+    const dur = Math.max(0.05, Number(clip?.duree) || 1);
+    const u = clip?.mode === "ping_pong"
+      ? (timeSec <= dur ? timeSec / dur : Math.max(0, 2 - timeSec / dur))
+      : Math.max(0, Math.min(1, timeSec / dur));
+    const d = Math.PI / 180;
+    const deltas = new Map();
+    for (const tr of clip?.pistes ?? []) {
+      const w = asm.wrappers.get(tr.cible);
+      if (!w) continue;
+      const pv = tr.pivot?.length === 3 ? tr.pivot : (w.userData.localCenter ? w.userData.localCenter.clone().applyMatrix4(w.matrixWorld).toArray() : [0, 0, 0]);
+      const pose = evalTrackAtJS(tr, u, clip.lissage || "smooth");
+      const mP = new THREE.Matrix4().makeTranslation(pv[0] + pose.position[0], pv[1] + pose.position[1], pv[2] + pose.position[2]);
+      const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(pose.rotation[0] * d, pose.rotation[1] * d, pose.rotation[2] * d, "XYZ"));
+      const mRS = new THREE.Matrix4().compose(new THREE.Vector3(), q, new THREE.Vector3(...pose.echelle));
+      const mInvP = new THREE.Matrix4().makeTranslation(-pv[0], -pv[1], -pv[2]);
+      const mAnim = new THREE.Matrix4().multiplyMatrices(mP, mRS).multiply(mInvP);
+      deltas.set(tr.cible, mAnim);
+      const mFinal = new THREE.Matrix4().multiplyMatrices(mAnim, w.matrixWorld);
+      const pos = new THREE.Vector3(), qOut = new THREE.Quaternion(), scl = new THREE.Vector3();
+      mFinal.decompose(pos, qOut, scl);
+      w.position.copy(pos);
+      w.rotation.setFromQuaternion(qOut, "XYZ");
+      w.scale.copy(scl);
+      w.visible = pose.visible;
+      w.updateMatrixWorld(true);
+    }
+    for (const m of asm.ptMarkers) {
+      const pt = m.userData.pt;
+      if (!pt) continue;
+      const base = new THREE.Vector3(...(pt.position || [0, 0, 0]));
+      const mAnim = pt.parent ? deltas.get(pt.parent) : null;
+      if (mAnim) base.applyMatrix4(mAnim);
+      m.position.copy(base);
+    }
+    for (const b of asm.boxes) b.update();
+    requestRender();
+  }
+
+  function clearAnimationPose(restPlacements) {
+    if (!asm || !L) return;
+    asm.animTime = null;
+    for (const p of restPlacements ?? []) {
+      const w = asm.wrappers.get(p.id);
+      if (w) { placeWrapper(w, p); w.visible = true; w.updateMatrixWorld(true); }
+    }
+    for (const m of asm.ptMarkers) {
+      const pt = m.userData.pt;
+      if (pt) m.position.set(...(pt.position || [0, 0, 0]));
+    }
+    for (const b of asm.boxes) b.update();
+    if (asm.pivot && !asm.dragSnap) centerPivot();
+    requestRender();
+  }
+
   function clearAssembly() {
     if (!asm) return;
     if (asm.gizmo) { asm.gizmo.detach(); scene.remove(asm.gizmo.getHelper()); asm.gizmo.dispose(); }
     for (const b of asm.boxes) { scene.remove(b); b.geometry.dispose(); b.material.dispose(); }
     if (asm.pivot) scene.remove(asm.pivot);
     if (asm.ghost) { scene.remove(asm.ghost); disposeObject(asm.ghost); }
+    if (asm.marker) { scene.remove(asm.marker); disposeObject(asm.marker); }
+    for (const m of asm.ptMarkers ?? []) { scene.remove(m); disposeObject(m); }
     asm = null;
   }
 
@@ -875,6 +1112,7 @@ export function viewer3d({ label = "", onInfo, onPick, onTransform, onTransformM
     texGrab = null;
     if (controls) { controls.enableZoom = !opts; controls.enabled = true; }
     if (opts && asm?.gizmo) asm.gizmo.detach();
+    else if (!opts && asm?.marker && asm.gizmo) { asm.gizmo.attach(asm.marker); asm.gizmo.setMode("translate"); }
     else if (!opts && asm?.ghost && asm.gizmo) asm.gizmo.attach(asm.ghost);
     else if (!opts && asm?.sels?.length) select(asm.sels, asm.gizmo?.mode ?? "translate");
     host.style.cursor = opts ? "grab" : "";
@@ -967,6 +1205,7 @@ export function viewer3d({ label = "", onInfo, onPick, onTransform, onTransformM
 
   const api = {
     el, load, loadTexture, loadAssembly, materialsOf, allMaterials, highlight, pick, setTextureDrag, select, setGizmoMode,
+    setPlacementInPlace, placementBounds, setMarkerGizmo, setAttachmentMarkers, setAnimationPose, clearAnimationPose,
     setShapeGhost, updateShapeGhost, clearShapeGhost, selectionCenter, capture, destroy, fit, mode: "3d",
     get info() { return info; },
     setLabel(t) { labelEl.textContent = t; labelEl.hidden = !t; },

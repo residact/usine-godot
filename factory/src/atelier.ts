@@ -8,7 +8,10 @@ import { defineDoc, defineTool } from "@earendil-works/pi-durable";
 import { arr, bool, num, obj, opt, str } from "@earendil-works/pi-schema";
 import type { Context } from "@earendil-works/chord/context";
 import type { ToolExecutionApi } from "@earendil-works/pi-durable";
-import type { Reglage, Vec3 } from "./gltf.ts";
+import type {
+  AnimationClip, AnimEasing, AnimKeyframe, AnimMode, AnimTrack, PointAttache, Reglage, Vec3,
+} from "./gltf.ts";
+export type { AnimationClip, AnimEasing, AnimKeyframe, AnimMode, AnimTrack, PointAttache };
 
 const checkpointWhen = (_v: unknown, _o: readonly unknown[], info: { deltasSinceBase?: number }) => (info.deltasSinceBase ?? 0) >= 20;
 
@@ -39,6 +42,8 @@ export type Assemblage = {
   parHumain: boolean;                  // dernière modification faite par l'humain, pas encore signalée à l'agent
   boite?: { min: Vec3; max: Vec3 };    // boîte englobante de l'assemblage (projection des références, mêmes UV dans l'interface)
   colonnes?: Record<string, number[]>; // étendues verticales du modèle assemblé par colonne de chaque vue (calage de la projection)
+  animations?: AnimationClip[];        // animations génériques exportées dans le .glb (AnimationPlayer Godot)
+  points?: PointAttache[];             // points d'attache / sockets nommés dans le .glb
 };
 
 export type Atelier = {
@@ -76,7 +81,13 @@ export const AtelierDoc = defineDoc<{ items: Record<string, Atelier>; next: numb
 export type ProposeArgs = { fichier: string; piece?: string; source?: string; apercu?: string; note: string; pieces_separees?: boolean; continuer?: boolean };
 export type PlacementArgs = { piece: string; position?: number[]; rotation?: number[]; echelle?: number[] };
 export type MateriauArgs = { piece: string; materiau: string; couleur?: string; metal?: number; rugosite?: number; emission?: string; texture?: string; taille?: number; decalage?: number[]; angle?: number; projection?: boolean; effacer?: boolean };
-export type AssembleArgs = { placements?: PlacementArgs[]; materiaux?: MateriauArgs[]; versions?: { piece: string; version: number }[] };
+export type AssembleArgs = {
+  placements?: PlacementArgs[];
+  materiaux?: MateriauArgs[];
+  versions?: { piece: string; version: number }[];
+  animations?: unknown[];
+  points?: unknown[];
+};
 export type ToolOutput = ({ type: "text"; text: string } | { type: "image"; data: string; mimeType: string })[];
 
 export type ReferencesArgs = { references: { image: string; vue: string }[]; longueur: number };
@@ -153,6 +164,32 @@ export function atelierTools(host: AtelierHost) {
           effacer: opt(bool({ description: "true : repart du matériau d'origine de la pièce (les autres réglages du même élément s'appliquent ensuite)" })),
         }), { description: "Réglages de matière à changer (les autres sont gardés)" })),
         versions: opt(arr(obj({ piece: str(), version: num() }), { description: "Version à retenir pour une pièce (défaut : sa plus récente)" })),
+        animations: opt(arr(obj({
+          id: opt(str({ description: "Identifiant court (ex. deployer, tourner)" })),
+          nom: str({ description: "Nom du clip d'animation dans Godot (ex. deploiement, rotation)" }),
+          mode: opt(str({ description: "une_fois | boucle | ping_pong | bascule | parametre" })),
+          duree: opt(num({ description: "Durée en secondes (> 0.05)" })),
+          lissage: opt(str({ description: "linear | smooth | ease_in | ease_out" })),
+          description: opt(str({ description: "Quand / comment le jeu déclenche cette animation" })),
+          pistes: arr(obj({
+            cible: str({ description: "ID du placement animé (ex. aile-1, roue-2)" }),
+            pivot: opt(arr(num(), { description: "Pivot de rotation/échelle [x, y, z] en mètres (repère assemblage)" })),
+            cles: arr(obj({
+              t: num({ description: "Instant normalisé 0..1" }),
+              position: opt(arr(num(), { description: "Décalage [x, y, z] en mètres depuis le repos" })),
+              rotation: opt(arr(num(), { description: "Rotation [rx, ry, rz] en degrés autour du pivot" })),
+              echelle: opt(arr(num(), { description: "Échelle relative [sx, sy, sz]" })),
+              visible: opt(bool({ description: "false pour masquer la pièce à cet instant" })),
+            })),
+          })),
+        }), { description: "Liste complète des animations intégrées au .glb (remplace les animations existantes)" })),
+        points: opt(arr(obj({
+          id: str({ description: "Nom du nœud point d'attache dans Godot (ex. buse_1, point_camera)" }),
+          parent: opt(str({ description: "ID du placement parent si le point doit suivre son animation" })),
+          position: arr(num(), { description: "Position [x, y, z] en mètres (repère assemblage)" }),
+          rotation: opt(arr(num(), { description: "Rotation locale [rx, ry, rz] en degrés" })),
+          role: opt(str({ description: "Usage libre (effet, lumière, projectile, contact, caméra…)" })),
+        }), { description: "Liste complète des points d'attache / sockets nommés dans le .glb" })),
       }),
       execute: async (a, api: ToolExecutionApi, context: Context) => {
         const cwd = (await api.agent(context)).cwd ?? process.cwd();

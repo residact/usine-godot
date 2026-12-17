@@ -502,7 +502,7 @@ const AVAILABLE = ["qwen4-35b-a3b", "qwen4-35b-a3b-vision", "qwen4-8b-instruct"]
 function newStaff(): Any {
   return {
     contextWindow: 131_072, maxTokens: 16_384, pilotCompactAt: 96_000, keepRecentTokens: 24_000,
-    maxAttempts: 3, workerTimeoutMin: 30, reviewerTimeoutMin: 12,
+    maxLlmConcurrency: 3, maxAttempts: 3, workerTimeoutMin: 30, reviewerTimeoutMin: 12,
     roles: { pilote: { model: "qwen4-35b-a3b", thinking: "medium" }, concepteur: { model: "qwen4-35b-a3b", thinking: "high" },
       ouvrier: { model: "qwen4-35b-a3b", thinking: "medium" }, relecteur: { model: "qwen4-35b-a3b-vision", thinking: "low" } },
   };
@@ -518,7 +518,7 @@ function staffView(b: Bundle): Any {
   return {
     endpoint: b.factory.model.url, available: AVAILABLE, modelOk: b.factory.model.ok, vision: true,
     contextWindow: st.contextWindow, maxTokens: st.maxTokens, pilotCompactAt: st.pilotCompactAt, keepRecentTokens: st.keepRecentTokens,
-    parallel: b.factory.parallel, maxAttempts: st.maxAttempts, workerTimeoutMin: st.workerTimeoutMin, reviewerTimeoutMin: st.reviewerTimeoutMin,
+    parallel: b.factory.parallel, maxLlmConcurrency: st.maxLlmConcurrency ?? 3, maxAttempts: st.maxAttempts, workerTimeoutMin: st.workerTimeoutMin, reviewerTimeoutMin: st.reviewerTimeoutMin,
     roles: STAFF_ROLES.map((role) => ({ role, model: st.roles[role].model, thinking: st.roles[role].thinking,
       maxTokens: st.roles[role].maxTokens ?? st.maxTokens, maxTokensOwn: st.roles[role].maxTokens ?? null,
       conversations: role === "pilote" ? 1 : role === "concepteur" ? (b.c.conversationId != null ? 1 : 0) : role === "ouvrier" ? b.runs.length : reviews })),
@@ -535,7 +535,7 @@ function applyStaff(b: Bundle, body: Any): string | null {
   if (!body || typeof body !== "object" || Array.isArray(body)) return "Corps attendu : objet JSON";
   const NUMS: Record<string, [number, number]> = {
     contextWindow: [4096, 2_000_000], maxTokens: [256, 1_000_000], pilotCompactAt: [1024, 2_000_000],
-    parallel: [1, 8], maxAttempts: [1, 10], workerTimeoutMin: [1, 240], reviewerTimeoutMin: [1, 240],
+    parallel: [1, 8], maxLlmConcurrency: [1, 16], maxAttempts: [1, 10], workerTimeoutMin: [1, 240], reviewerTimeoutMin: [1, 240],
   };
   for (const k of Object.keys(body)) if (k !== "roles" && !(k in NUMS)) return `Champ inconnu : ${k}`;
   const next: Any = { ...b.staff, roles: Object.fromEntries(Object.entries(b.staff.roles).map(([k, v]) => [k, { ...(v as Any) }])), parallel: b.factory.parallel };
@@ -804,7 +804,7 @@ app.use((req, res, next) => {
 const fail = (res: Response, code: number, error: string) => void res.status(code).json({ error });
 const NO_PROJECT = "Aucun projet ouvert : choisis ou crée un projet.";
 // Sans projet ouvert, tout ce qui porte sur un projet répond 409.
-const PROJECT_ROUTES = /^\/api\/(tickets|runs|conversations|conception|pilot|factory|files|staff|game|assets|ateliers|metrics)(\/|$)/;
+const PROJECT_ROUTES = /^\/api\/(tickets|runs|conversations|conception|pilot|factory|files|staff|game|assets|ateliers|metrics|assist)(\/|$)/;
 app.use((req, res, next) => {
   if (PROJECT_ROUTES.test(req.path) && !active()) return fail(res, 409, NO_PROJECT);
   next();
@@ -817,6 +817,7 @@ app.get("/api/config", (_q, res) => {
   const b = active();
   if (!b) return void res.json({ project: null, projects: projectsView(), statuses: config.statuses, types: [], reviewers: [], milestones: [], links: [] });
   res.json({ ...config, project: projectInfo(b, false), projects: projectsView(), milestones: b.milestones,
+    budgets: { assets: { maxTriangles: 25_000, maxGlbKb: 1024, maxTexturePx: 2048 }, perf: { maxPhysicsMs: 16.6, maxOrphans: 0, regressionPct: 35 } },
     links: [{ label: "Dépôt du jeu", url: `http://127.0.0.1:3000/${b.slug}` }, MODEL_LINK] });
 });
 app.get("/api/state", (_q, res) => void res.json(computed()));
@@ -1290,6 +1291,9 @@ function assetsList(b: Bundle) {
     const ext = extOf(d.path);
     return {
       path: d.path, kind: ASSET_KINDS[ext], ext, size: top.file().data.length, mtime: top.at, fournie: d.path.startsWith("assets_utilisateur/"),
+      usedInGame: !d.path.startsWith("assets_utilisateur/"),
+      usedBy: d.path.startsWith("assets_utilisateur/") ? [] : ["game/src/main.gd"],
+      assembly: null,
       commit: { hash: top.hash, at: top.at, subject: top.subject, ticket: top.ticket }, versions: d.history.length,
     };
   }).sort((a, b2) => b2.commit.at - a.commit.at);
@@ -1403,6 +1407,36 @@ const proposeCall = (id: string, fichier: string, note: string) => ({ id, name: 
       "coque/hull": { couleur: "#e9e2d4", texture: ".usine/atelier/A-4/textures/metal.png", taille: 2 },
       "propulseur/hull": { couleur: "#e8632b", metal: 0.2, rugosite: 0.55 },
     },
+    animations: [
+      {
+        id: "train_atterrissage",
+        nom: "train_atterrissage",
+        mode: "bascule",
+        duree: 1.2,
+        lissage: "smooth",
+        description: "Déploiement et rétraction du train d'atterrissage (touche G).",
+        pistes: [
+          { cible: "train_principal-1", pivot: [1.3, -0.25, 0.9], cles: [{ t: 0, rotation: [-95, 0, 0], visible: false }, { t: 1, rotation: [0, 0, 0] }] },
+          { cible: "train_principal-2", pivot: [-1.3, -0.25, 0.9], cles: [{ t: 0, rotation: [-95, 0, 0], visible: false }, { t: 1, rotation: [0, 0, 0] }] },
+        ],
+      },
+      {
+        id: "nacelles_orientation",
+        nom: "nacelles_orientation",
+        mode: "parametre",
+        duree: 0.8,
+        lissage: "smooth",
+        description: "Orientation des nacelles entre vol stationnaire et croisière.",
+        pistes: [
+          { cible: "propulseur-1", pivot: [3.6, 0.15, 0.2], cles: [{ t: 0, rotation: [0, 0, 0] }, { t: 1, rotation: [90, 0, 0] }] },
+          { cible: "propulseur-2", pivot: [-3.6, 0.15, 0.2], cles: [{ t: 0, rotation: [0, 0, 0] }, { t: 1, rotation: [90, 0, 0] }] },
+        ],
+      },
+    ],
+    points: [
+      { id: "buse_gauche", parent: "propulseur-2", position: [-3.6, 0.15, 1.4], rotation: [0, 0, 0], role: "effet tuyère" },
+      { id: "buse_droite", parent: "propulseur-1", position: [3.6, 0.15, 1.4], rotation: [0, 0, 0], role: "effet tuyère" },
+    ],
   };
   atelierConversation(9004, a4, [
     msg(t4, "user", atelierHead(a4)),
@@ -1555,7 +1589,8 @@ app.post("/api/ateliers/:id/message", (req, res) => {
   if (a.statut !== "en_cours") return fail(res, 400, `Atelier ${a.id} : ${a.statut === "preparation" ? "encore en préparation" : "fermé"}`);
   const conv = conversations.get(a.conversationId);
   if (conv.busy) return fail(res, 409, "L'agent travaille encore sur la version précédente");
-  conv.messages.push(msg(Date.now(), "user", text + (images.length ? `\n\n${images.map((p) => `![image jointe](/api/files?path=${encodeURIComponent(p)})`).join(" ")}` : "")));
+  const scopePrefix = req.body?.cible === "piece" && req.body?.piece ? `[Pièce « ${req.body.piece} »] ` : req.body?.cible === "assemblage" ? "[Assemblage] " : "";
+  conv.messages.push(msg(Date.now(), "user", scopePrefix + text + (images.length ? `\n\n${images.map((p) => `![image jointe](/api/files?path=${encodeURIComponent(p)})`).join(" ")}` : "")));
   a.updatedAt = Date.now();
   pushConv(a.conversationId);
   atelierWork(b, a, `L'humain demande : « ${text.slice(0, 80)} ». J'ajuste la source et je rends.`, `j'ai pris en compte « ${text.slice(0, 90)} ».`);
@@ -1642,7 +1677,17 @@ app.put("/api/ateliers/:id/assemblage", (req, res) => {
     materiaux[k] = x;
   }
   const prev = a.assemblage ?? { rev: 0, apercu: null, apercuRev: 0 };
-  a.assemblage = { ...prev, rev: prev.rev + 1, placements, versions: bd.versions ?? {}, materiaux, fichier: null, parHumain: true };
+  a.assemblage = {
+    ...prev,
+    rev: prev.rev + 1,
+    placements,
+    versions: bd.versions ?? {},
+    materiaux,
+    ...(Array.isArray(bd.animations) ? { animations: bd.animations } : {}),
+    ...(Array.isArray(bd.points) ? { points: bd.points } : {}),
+    fichier: null,
+    parHumain: true,
+  };
   a.updatedAt = Date.now();
   changed();
   res.json(a);
@@ -1781,6 +1826,35 @@ app.delete("/api/snapshots", (req, res) => {
   mockSnapshots.splice(i, 1);
   changed();
   res.json({ ok: true });
+});
+
+/* ----- Assistance IA externe (maquette) ----- */
+
+app.get("/api/assist/guide", (req, res) => {
+  const b = B();
+  const base = `${req.protocol || "http"}://${req.get("host") || `127.0.0.1:${PORT}`}`;
+  res.type("text/markdown; charset=utf-8").send(
+    `# Guide d'assistance IA externe — ${b.name}\n\n- URL : \`${base}\`\n- Phase : \`${b.phase}\`\n- CLI : \`tools/assist.sh\`\n`,
+  );
+});
+
+app.get("/api/assist/context", (_req, res) => {
+  const b = B();
+  res.json({
+    project: { slug: b.slug, name: b.name, description: b.description, dir: `/tmp/${b.slug}`, phase: b.phase, branch: "main", head: mockHead, dirtyFiles: [] },
+    factory: { paused: b.factory.paused, parallel: b.factory.parallel, activeRuns: b.runs.filter((r) => r.status === "running").length, modelOk: true },
+    currentMilestone: b.milestones[0]?.id ?? null,
+    blocked: b.tickets.filter((t) => t.status === "bloque").map((t) => ({ id: t.id, title: t.title, type: t.type, priority: t.priority, milestone: t.milestone, files: t.files, attempts: t.attempts, assignee: t.assignee, lastRun: null })),
+    external: b.tickets.filter((t) => typeof t.assignee === "string" && t.assignee.startsWith("externe")),
+    inProgress: [],
+    readyCount: b.tickets.filter((t) => t.status === "pret").length,
+    recentFailures: [],
+    recentEvents: b.timeline.slice(-10),
+    perf: [],
+    types: ["architecture", "contrat", "code", "integration", "shader", "asset", "correctif", "epic", "test_humain"],
+    reserved: ["usine.yaml", "tools/", "tickets/", "docs/", "game/project.godot", "game/addons/", "game/src/core/", "game/src/debug/debug_hook.gd"],
+    reservedOverrideTypes: ["architecture", "contrat", "integration"],
+  });
 });
 
 /* ----- Fichiers ----- */

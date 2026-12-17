@@ -192,6 +192,16 @@
           "type": "integer",
           "minimum": 1
         },
+        "max_llm_concurrency": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16
+        },
+        "auto_snapshot_every": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100
+        },
         "auto_merge": {
           "type": "boolean"
         },
@@ -200,6 +210,27 @@
         },
         "commit_tickets": {
           "type": "boolean"
+        }
+      }
+    },
+    "budgets": {
+      "type": "object",
+      "properties": {
+        "assets": {
+          "type": "object",
+          "properties": {
+            "max_triangles": { "type": "integer", "minimum": 100 },
+            "max_glb_kb": { "type": "number", "minimum": 10 },
+            "max_texture_px": { "type": "integer", "minimum": 64 }
+          }
+        },
+        "perf": {
+          "type": "object",
+          "properties": {
+            "max_physics_ms": { "type": "number", "minimum": 1 },
+            "max_orphans": { "type": "integer", "minimum": 0 },
+            "regression_pct": { "type": "number", "minimum": 5 }
+          }
         }
       }
     },

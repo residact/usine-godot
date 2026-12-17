@@ -92,7 +92,12 @@ export const api = {
   ateliers: () => req("GET", "/api/ateliers"),
   atelier: (id) => req("GET", `/api/ateliers/${enc(id)}`),
   createAtelier: (body) => req("POST", "/api/ateliers", body),
-  atelierMessage: (id, text, images = []) => req("POST", `/api/ateliers/${enc(id)}/message`, images.length ? { text, images } : { text }),
+  atelierMessage: (id, text, images = [], scope = null) => req("POST", `/api/ateliers/${enc(id)}/message`, {
+    text,
+    ...(images.length ? { images } : {}),
+    ...(scope?.cible ? { cible: scope.cible } : {}),
+    ...(scope?.piece ? { piece: scope.piece } : {}),
+  }),
   validerAtelier: (id, version, note, simplifier = null) => req("POST", `/api/ateliers/${enc(id)}/valider`, {
     ...(version ? { version } : {}),
     ...(note ? { note } : {}),

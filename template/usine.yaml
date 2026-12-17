@@ -31,6 +31,8 @@ models:
 
 factory:
   parallel: 3
+  max_llm_concurrency: 3
+  auto_snapshot_every: 5
   worktrees: ../{{SLUG}}-wt
   data: .usine
   worker_timeout_min: 45
@@ -39,6 +41,16 @@ factory:
   auto_merge: true
   milestone_gate: true
   commit_tickets: true
+
+budgets:
+  assets:
+    max_triangles: 25000
+    max_glb_kb: 1024
+    max_texture_px: 2048
+  perf:
+    max_physics_ms: 16.6
+    max_orphans: 0
+    regression_pct: 35
 
 tickets:
   dir: tickets
@@ -75,6 +87,10 @@ workspace:
     - game/src/debug/debug_hook.gd
     - .gitignore
     - AGENTS.md
+    - CLAUDE.md
+    - GEMINI.md
+    - .agents/
+    - .claude/
   reserved_override_types: [architecture, contrat, integration]
 
 gates:
@@ -138,7 +154,7 @@ agents:
     - id: tests
       label: Tests significatifs
       prompt: prompts/relecteurs/tests.md
-      types: [architecture, code, correctif]
+      types: [architecture, code, integration, correctif]
     - id: visuel
       label: Rendu (vision)
       prompt: prompts/relecteurs/visuel.md

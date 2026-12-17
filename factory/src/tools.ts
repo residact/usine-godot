@@ -8,7 +8,7 @@ import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema"
 import type { Manifest } from "./manifest.ts";
 import type { AgentInfo, ReviewPoint, Run } from "./state.ts";
 import { FACTORY_STATUSES, TEMPLATE, type Ticket, type TicketStore } from "./tickets.ts";
-import { covered, run, tail } from "./util.ts";
+import { covered, run, type RunResult, searchUsagesInDir, tail } from "./util.ts";
 
 export interface WorkerReport { fait: string; hypotheses: string[]; incertain: string[]; bloque: string | null }
 export interface Verdict { verdict: "accepte" | "correction"; points: ReviewPoint[]; resume: string }
@@ -40,6 +40,8 @@ export interface ToolHost {
   /** Plafond de jetons de réponse du rôle de cette conversation (undefined : celui du modèle). */
   maxTokensFor?(conversationId: number): number | undefined;
   recordInference?(conversationId: number, ms: number, usage: { input?: number; output?: number; cacheRead?: number } | undefined, error: boolean): void;
+  runCachedCheck?(cwd: string, cmd: string, timeoutMs: number, logFile?: string): Promise<RunResult & { cached?: boolean }>;
+  hasWorktreeChanges?(conversationId: number, cwd: string): Promise<boolean>;
 }
 
 const text = (t: string) => ({ output: [{ type: "text" as const, text: t }] });
@@ -111,16 +113,19 @@ export function workerTools(host: ToolHost) {
       if (!check) return fail("Aucune vérification « check » n'est définie dans usine.yaml.");
       const cwd = await cwdOf(api, context);
       api.output(`$ ${check.run}\n`);
-      const r = await run(check.run, { cwd, timeoutMs: check.timeout_s * 1000 });
+      const r: RunResult & { cached?: boolean } = host.runCachedCheck
+        ? await host.runCachedCheck(cwd, check.run, check.timeout_s * 1000)
+        : await run(check.run, { cwd, timeoutMs: check.timeout_s * 1000 });
       if (r.timedOut) return fail(`Délai de ${check.timeout_s} s dépassé. Une boucle infinie dans un test ? Dernières lignes :\n${tail(r.out, 30)}`);
-      return r.code === 0 ? text(`OK (${Math.round(r.durationMs / 1000)} s)\n${tail(r.out, 8)}`) : fail(`ÉCHEC (code ${r.code})\n${tail(r.out, 60)}`);
+      const tag = r.cached ? " (en cache)" : "";
+      return r.code === 0 ? text(`OK (${Math.round(r.durationMs / 1000)} s)${tag}\n${tail(r.out, 8)}`) : fail(`ÉCHEC (code ${r.code})\n${tail(r.out, 60)}`);
     },
   });
 
   const rapport = defineTool({
     name: "rapport",
     description:
-      "Termine ton travail, en dernier. L'usine relance la vérification complète : le rapport est REFUSÉ tant qu'elle échoue (sauf si tu déclares « bloque »). Après un rapport accepté tu t'arrêtes.",
+      "Termine ton travail, en dernier. L'usine relance la vérification complète : le rapport est REFUSÉ tant qu'elle échoue ou si aucun fichier n'est modifié (sauf si tu déclares « bloque »). Après un rapport accepté tu t'arrêtes.",
     parameters: obj({
       fait: str({ description: "Ce que tu as fait, 2 à 6 phrases." }),
       hypotheses: arr(str(), { description: "Hypothèses prises faute d'information dans le ticket." }),
@@ -128,16 +133,25 @@ export function workerTools(host: ToolHost) {
       bloque: opt(str({ description: "Seulement si tu n'as pas pu finir : l'erreur exacte et ce que tu as essayé." })),
     }),
     execute: async (args, api, context) => {
-      // Le code décide : sans blocage déclaré, le rapport n'est accepté que si la vérification passe MAINTENANT.
-      if (!args.bloque && check) {
+      // Le code décide : sans blocage déclaré, il faut au moins un fichier modifié ET une vérification verte.
+      if (!args.bloque) {
         const cwd = await cwdOf(api, context);
-        api.output(`$ ${check.run}  (vérification avant d'accepter le rapport)\n`);
-        const r = await run(check.run, { cwd, timeoutMs: check.timeout_s * 1000 });
-        if (r.code !== 0)
+        if (host.hasWorktreeChanges && !(await host.hasWorktreeChanges(Number(api.conversationId), cwd)))
           return fail(
-            `Rapport REFUSÉ : la vérification échoue encore (code ${r.code}). Corrige, relance run_check, puis rappelle rapport.\n` +
-              `Si tu ne peux pas corriger, rappelle rapport avec « bloque » (l'erreur exacte et ce que tu as essayé).\n\n${tail(r.out, 50)}`,
+            "Rapport REFUSÉ : aucun fichier n'a été modifié dans ton worktree. Implémente le ticket (ou corrige les fichiers autorisés) puis relance run_check et rapport.\n" +
+              "Si c'est impossible dans le périmètre donné, rappelle rapport avec « bloque ».",
           );
+        if (check) {
+          api.output(`$ ${check.run}  (vérification avant d'accepter le rapport)\n`);
+          const r = host.runCachedCheck
+            ? await host.runCachedCheck(cwd, check.run, check.timeout_s * 1000)
+            : await run(check.run, { cwd, timeoutMs: check.timeout_s * 1000 });
+          if (r.code !== 0)
+            return fail(
+              `Rapport REFUSÉ : la vérification échoue encore (code ${r.code}). Corrige, relance run_check, puis rappelle rapport.\n` +
+                `Si tu ne peux pas corriger, rappelle rapport avec « bloque » (l'erreur exacte et ce que tu as essayé).\n\n${tail(r.out, 50)}`,
+            );
+        }
       }
       await host.recordReport(Number(api.conversationId), { ...args, bloque: args.bloque ?? null }, context);
       return { ...text("Rapport enregistré. Arrête-toi maintenant."), control: { terminate: true } };
@@ -420,5 +434,26 @@ export function pilotTools(host: ToolHost) {
     },
   });
 
-  return [lister, lire, creer, modifier, commenter, demander, fiche];
+  const chercherUsages = defineTool({
+    name: "chercher_usages",
+    description:
+      "Cherche toutes les références d'un symbole, constante ou méthode dans game/tests et game/src. " +
+      "Appelle-le AVANT de modifier un contrat ou une constante existante afin d'inclure les tests impactés dans « fichiers ».",
+    parameters: obj({
+      symbole: str({ description: "Nom exact du symbole, constante ou méthode (ex. REVEAL_END, Cfg.Planet.PLANETS)" }),
+      dossiers: opt(arr(str(), { description: "Dossiers relatifs au dépôt (défaut : game/tests, game/src)" })),
+    }),
+    replay: "safe",
+    execute: async (a) => {
+      const res = searchUsagesInDir(m.root, a.symbole, a.dossiers?.length ? a.dossiers : undefined);
+      if (!res.tests.length && !res.code.length) return text(`Aucune occurrence de « ${a.symbole} ».`);
+      return text(
+        `Usages de « ${a.symbole} »${res.truncated ? " (tronqué à 60 résultats)" : ""} :\n\n` +
+          `## Tests impactés (${res.tests.length})\n${res.tests.join("\n") || "(aucun)"}\n\n` +
+          `## Code impacté (${res.code.length})\n${res.code.join("\n") || "(aucun)"}`,
+      );
+    },
+  });
+
+  return [lister, lire, creer, modifier, commenter, demander, fiche, chercherUsages];
 }

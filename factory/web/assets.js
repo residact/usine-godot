@@ -26,9 +26,14 @@ const nf = (n) => Number(n).toLocaleString("fr-FR");
  * Widget réutilisable de simplification de maillage (.glb via gltfpack) : presets, curseur 10-100 %,
  * mode agressif, aperçu 3D A/B et compteur avant/après (triangles, sommets, taille).
  */
-export function createSimplifyWidget({ optional = false, defaultEnabled = !optional, initialRatio = 0.5, previewFn, sourceUrlFn } = {}) {
-  let enabled = defaultEnabled;
-  let ratio = initialRatio;
+export function createSimplifyWidget({ optional = false, defaultEnabled = !optional, initialRatio = 0.5, info = null, size = 0, previewFn, sourceUrlFn } = {}) {
+  const budget = store.config?.budgets?.assets;
+  const overTri = !!(info?.triangles && budget?.maxTriangles && info.triangles > budget.maxTriangles);
+  const overSize = !!(size && budget?.maxGlbKb && size > budget.maxGlbKb * 1024);
+  const overBudget = overTri || overSize;
+  const suggested = overTri ? Math.max(0.1, Math.min(0.9, Math.round((budget.maxTriangles / info.triangles) * 20) / 20)) : initialRatio;
+  let enabled = overBudget ? true : defaultEnabled;
+  let ratio = overBudget ? suggested : initialRatio;
   let agressif = false;
   let cmp = null;
 
@@ -70,10 +75,16 @@ export function createSimplifyWidget({ optional = false, defaultEnabled = !optio
     onchange: (e) => { enabled = e.target.checked; body.hidden = !enabled; },
   }) : null;
 
+  const budgetNote = overBudget ? h("div.error-box.small",
+    overTri ? `Dépassement budget : ${nf(info.triangles)} triangles (max ${nf(budget.maxTriangles)}). ` : "",
+    overSize ? `Poids ${fmtBytes(size)} (max ${nf(budget.maxGlbKb)} Ko). ` : "",
+    `Ratio conseillé : ${Math.round(suggested * 100)} %.`) : null;
+
   const el = h("div.simp-box",
     optional
       ? h("label.simp-head", enCheck, h("strong", "Simplifier le maillage pour les performances du jeu"), h("span.muted.small", "(gltfpack)"))
       : h("div.simp-head", h("strong", "Simplification du maillage"), h("span.muted.small", "réduit les triangles pour les performances du jeu")),
+    budgetNote,
     body);
 
   async function runPreview() {
@@ -115,10 +126,12 @@ export function createSimplifyWidget({ optional = false, defaultEnabled = !optio
 }
 
 /** Modale de simplification directe d'un .glb déjà dans le dépôt (assets_utilisateur/ ou game/). */
-export function openSimplifyAssetModal(path, onApplied) {
+export function openSimplifyAssetModal(path, onApplied, { info = null, size = 0 } = {}) {
   const widget = createSimplifyWidget({
     optional: false,
     initialRatio: 0.5,
+    info,
+    size,
     previewFn: (ratio, agressif) => api.simplifyAsset(path, ratio, agressif, true),
     sourceUrlFn: () => fileUrl(path),
   });
@@ -391,29 +404,40 @@ export function sliderCompare(ext, a, b) {
 export function mountAssets(root, { query = new URLSearchParams() } = {}) {
   const KEY = `usine-assets:${store.state?.project?.slug ?? "?"}`;
   const saved = (() => { try { return JSON.parse(localStorage.getItem(KEY)) || {}; } catch { return {}; } })();
-  const f = { kind: saved.kind || "", q: "", sort: saved.sort || "recent", layout: saved.layout || "grille", fournis: false };
+  const f = {
+    kind: saved.kind || "",
+    q: "",
+    sort: saved.sort || "recent",
+    layout: saved.layout || "grille",
+    usage: saved.usage || "tous",
+    atFilter: saved.atFilter || "tous",
+    atView: saved.atView || "compact",
+  };
   let data = null, selected = query.get("p") || null, dead = false, timer = 0, gridSig = "", ateliersSig = "";
+  const expandedAsm = new Set();
+  const expandedAt = new Set();
   let detail = null; // { path, stage: { destroy }, … }
-  const persist = () => localStorage.setItem(KEY, JSON.stringify({ kind: f.kind, sort: f.sort, layout: f.layout }));
+  const persist = () => localStorage.setItem(KEY, JSON.stringify({
+    kind: f.kind, sort: f.sort, layout: f.layout, usage: f.usage, atFilter: f.atFilter, atView: f.atView,
+  }));
 
   const chips = h("div.kind-chips");
+  const usageSeg = h("div.seg");
   const search = h("input.search", { type: "search", placeholder: "Chercher un asset…", oninput: (e) => { f.q = norm(e.target.value.trim()); renderGrid(); } });
   const sortSel = h("select", { title: "Tri", value: f.sort, onchange: (e) => { f.sort = e.target.value; persist(); renderGrid(); } },
     SORTS.map(([v, l]) => h("option", { value: v }, l)));
   const layoutBtns = h("div.seg",
     h("button", { type: "button", title: "Grille", onclick: () => setLayout("grille") }, icon("grid", 14)),
     h("button", { type: "button", title: "Liste", onclick: () => setLayout("liste") }, icon("list", 14)));
-  const fournisBox = h("input", { type: "checkbox", onchange: (e) => { f.fournis = e.target.checked; renderGrid(); } });
   const count = h("span.muted.small");
   const ateliersBox = h("section.at-strip");
-  const grid = h("div.agrid");
+  const grid = h("div.agrid-sections");
   const gallery = h("div.assets-main",
     h("div.view-head",
-      h("h2", "Assets"), h("span.sub", "Les modèles, textures et sons du jeu. Ouvre-en un pour le regarder et le faire évoluer avec un agent."), h("span.spacer"),
+      h("h2", "Assets"), h("span.sub", "Les modèles, textures et sons du jeu : classés par utilisation et par assemblage."), h("span.spacer"),
       h("button.btn.primary", { type: "button", onclick: () => openAtelierForm() }, icon("plus", 14), "Nouvel asset")),
     ateliersBox,
-    h("div.assets-tools", h("div.search-box", icon("search", 14), search), chips, h("span.spacer"),
-      h("label.check", fournisBox, "Fournis par toi"), sortSel, layoutBtns),
+    h("div.assets-tools", h("div.search-box", icon("search", 14), search), chips, usageSeg, h("span.spacer"), sortSel, layoutBtns),
     h("div.assets-count", count),
     grid);
   const page = h("div.adet", { hidden: true });
@@ -447,11 +471,14 @@ export function mountAssets(root, { query = new URLSearchParams() } = {}) {
 
   function renderAteliers() {
     const list = data.ateliers;
-    const sig = JSON.stringify(list.map((a) => [a.id, a.statut, a.versions.length, a.updatedAt, a.ticketId]));
+    const sig = JSON.stringify([
+      f.atFilter,
+      f.atView,
+      [...expandedAt],
+      list.map((a) => [a.id, a.statut, a.versions.length, a.updatedAt, a.ticketId, a.assemblage?.rev, a.assemblage?.fichier, a.assemblage?.placements?.length, a.assemblage?.animations?.length]),
+    ]);
     if (sig === ateliersSig) return;
     ateliersSig = sig;
-    const open = list.filter((a) => a.statut === "en_cours" || a.statut === "preparation");
-    const closed = list.filter((a) => !open.includes(a)).sort((x, y) => y.updatedAt - x.updatedAt).slice(0, 4);
     if (!list.length) {
       fill(ateliersBox, h("div.at-empty", h("span.at-empty-ico", icon("sparkles", 16)),
         h("div", h("strong", "Fais évoluer tes assets avec un agent"),
@@ -460,39 +487,154 @@ export function mountAssets(root, { query = new URLSearchParams() } = {}) {
         h("button.btn.small", { type: "button", onclick: () => openAtelierForm() }, icon("plus", 13), "Nouvel asset")));
       return;
     }
+    const openList = list.filter((a) => a.statut === "en_cours" || a.statut === "preparation");
+    const valList = list.filter((a) => a.statut === "valide");
+    const abList = list.filter((a) => a.statut === "abandonne");
+    const shown = f.atFilter === "en_cours" ? openList
+      : f.atFilter === "valide" ? valList
+        : f.atFilter === "abandonne" ? abList
+          : f.atFilter === "assemblages" ? list.filter((a) => a.assemblage?.placements?.length)
+            : [...openList, ...valList, ...abList];
+
+    const filterBtns = [
+      ["tous", `Tous`, list.length],
+      ["en_cours", `En cours`, openList.length],
+      ["valide", `Validés`, valList.length],
+      ["abandonne", `Abandonnés`, abList.length],
+      ["assemblages", `Assemblages`, list.filter((a) => a.assemblage?.placements?.length).length],
+    ].filter(([, , n]) => n > 0 || f.atFilter === "tous").map(([k, lbl, n]) =>
+      h("button.kchip" + (f.atFilter === k ? ".on" : ""), {
+        type: "button",
+        onclick: () => { f.atFilter = k; persist(); ateliersSig = ""; renderAteliers(); },
+      }, lbl, h("b", String(n))));
+
+    const viewSeg = h("div.seg",
+      [["compact", "Cartes", "grid"], ["assemblages", "Vue assemblages", "layers"]].map(([k, lbl, ico]) =>
+        h("button" + (f.atView === k ? ".on" : ""), {
+          type: "button",
+          onclick: () => { f.atView = k; persist(); ateliersSig = ""; renderAteliers(); },
+        }, icon(ico, 13), lbl)));
+
+    const cards = f.atView === "assemblages"
+      ? h("div.at-cards.asm-view", shown.map(atelierAssemblyCard))
+      : h("div.at-cards", shown.map(atelierCard));
+
     fill(ateliersBox,
-      h("div.section-head", h("h3", "Ateliers"),
-        h("span.muted.small", open.length ? `${open.length} en cours` : "aucun en cours"), h("span.spacer"),
-        list.length > open.length + closed.length ? h("span.muted.small", `${list.length} au total`) : null),
-      h("div.at-cards", [...open, ...closed].map(atelierCard)));
+      h("div.section-head",
+        h("h3", "Ateliers"),
+        h("div.at-filter-pills", filterBtns),
+        h("span.spacer"),
+        viewSeg),
+      shown.length ? cards : h("div.muted.small", "Aucun atelier dans ce filtre."));
+  }
+
+  function atelierThumb(a) {
+    // Préférer le .glb fusionné de l'assemblage, puis son rendu Godot, sinon la dernière version proposée.
+    if (a.assemblage?.placements?.length && a.assemblage.fichier) {
+      return assetThumb(fileUrl(a.assemblage.fichier), ".glb", a.kind, `${a.id}:asm-r${a.assemblage.rev}`);
+    }
+    if (a.assemblage?.apercu) {
+      return h("div.athumb", h("img", { src: fileUrl(a.assemblage.apercu), alt: a.titre, loading: "lazy" }));
+    }
+    const last = a.versions.at(-1);
+    if (last) return assetThumb(fileUrl(last.fichier), extOf(last.fichier), a.kind, `${a.id}:v${last.n}`);
+    return h("div.athumb", a.statut === "preparation" ? h("span.spinner") : h("span.athumb-ico", icon(KIND_ICON[a.kind] || "box", 22)));
   }
 
   function atelierCard(a) {
-    const last = a.versions.at(-1);
+    const pieceCount = a.assemblage?.placements?.length ? new Set(a.assemblage.placements.map((p) => p.piece)).size : 0;
+    const animCount = a.assemblage?.animations?.length ?? 0;
     return h("a.at-card.at-" + a.statut, { href: `#/atelier/${a.id}` },
-      last ? assetThumb(fileUrl(last.fichier), extOf(last.fichier), a.kind, `${a.id}:v${a.versions.length}`)
-        : h("div.athumb", a.statut === "preparation" ? h("span.spinner") : h("span.athumb-ico", icon(KIND_ICON[a.kind] || "box", 22))),
+      atelierThumb(a),
       h("div.at-card-body",
-        h("div.at-card-head", atelierPill(a.statut), h("span.mono.muted.small", a.id)),
+        h("div.at-card-head", atelierPill(a.statut), h("span.mono.muted.small", a.id),
+          pieceCount > 1 ? h("span.badge.asm", `${pieceCount} pièces`) : null,
+          animCount ? h("span.badge", `${animCount} anim.`) : null),
         h("strong.at-card-title", a.titre),
         h("div.muted.small", a.versions.length ? `${a.versions.length} version${a.versions.length > 1 ? "s" : ""}` : "première version en cours",
           ` · ${fmtAgo(a.updatedAt)}`, a.ticketId ? [" · ", h("span.mono", a.ticketId)] : null)));
   }
 
-  function filtered() {
-    const list = data.assets.filter((a) => (!f.kind || a.kind === f.kind) && (!f.fournis || a.fournie)
-      && (!f.q || norm(`${a.path} ${a.commit?.ticket || ""} ${a.commit?.subject || ""}`).includes(f.q)));
+  function atelierAssemblyCard(a) {
+    const pls = a.assemblage?.placements ?? [];
+    const pieces = [...new Set(pls.map((p) => p.piece))];
+    const animCount = a.assemblage?.animations?.length ?? 0;
+    const ptCount = a.assemblage?.points?.length ?? 0;
+    const openPieces = expandedAt.has(a.id);
+    return h("div.at-card.asm.at-" + a.statut,
+      h("a.at-asm-thumb-link", { href: `#/atelier/${a.id}` }, atelierThumb(a)),
+      h("div.at-card-body",
+        h("div.at-card-head",
+          atelierPill(a.statut),
+          h("span.mono.muted.small", a.id),
+          pieces.length ? h("span.badge.asm", `${pieces.length} pièce${pieces.length > 1 ? "s" : ""} · ${pls.length} plac.`) : null,
+          animCount ? h("span.badge", `${animCount} anim.`) : null,
+          ptCount ? h("span.badge", `${ptCount} pts`) : null,
+          h("span.spacer"),
+          a.ticketId ? h("a.tid.small", { href: `#/ticket/${a.ticketId}` }, a.ticketId) : null),
+        h("a.at-card-title", { href: `#/atelier/${a.id}` }, h("strong", a.titre)),
+        pieces.length ? h("div.at-card-pieces",
+          (openPieces ? pieces : pieces.slice(0, 6)).map((p) => {
+            const countOf = pls.filter((x) => x.piece === p).length;
+            return h("span.tag", countOf > 1 ? `${p} ×${countOf}` : p);
+          }),
+          pieces.length > 6 ? h("button.link-btn.small", {
+            type: "button",
+            onclick: () => { if (openPieces) expandedAt.delete(a.id); else expandedAt.add(a.id); ateliersSig = ""; renderAteliers(); },
+          }, openPieces ? "Réduire" : `+${pieces.length - 6} autres`) : null)
+          : h("div.muted.small", a.versions.length ? `${a.versions.length} version${a.versions.length > 1 ? "s" : ""}` : "En attente de version"),
+        h("div.at-card-head",
+          h("span.muted.small", fmtAgo(a.updatedAt)),
+          h("span.spacer"),
+          h("a.btn.small.ghost", { href: `#/atelier/${a.id}` }, "Ouvrir l'atelier →"))));
+  }
+
+  function buildHierarchy(assets) {
+    const byRoot = new Map();
+    const roots = [];
+    for (const a of assets) {
+      if (a.assembly?.role === "root") {
+        const g = { type: "assembly", root: a, children: [], usedInGame: !!a.usedInGame };
+        byRoot.set(a.path, g);
+        roots.push(g);
+      }
+    }
+    const standalone = [];
+    for (const a of assets) {
+      if (a.assembly?.role === "root") continue;
+      if (a.assembly?.root && byRoot.has(a.assembly.root)) {
+        const g = byRoot.get(a.assembly.root);
+        g.children.push(a);
+        if (a.usedInGame) g.usedInGame = true;
+      } else {
+        standalone.push(a);
+      }
+    }
+    return { assemblies: roots, standalone };
+  }
+
+  function matchesAsset(a) {
+    if (f.kind && a.kind !== f.kind) return false;
+    if (f.q && !norm(`${a.path} ${a.commit?.ticket || ""} ${a.commit?.subject || ""} ${a.usedBy?.join(" ") || ""}`).includes(f.q)) return false;
+    return true;
+  }
+
+  function sortEntries(list, getEntry) {
     const by = {
-      recent: (a, b) => (b.commit?.at ?? b.mtime) - (a.commit?.at ?? a.mtime),
-      nom: (a, b) => baseName(a.path).localeCompare(baseName(b.path), "fr"),
-      taille: (a, b) => b.size - a.size,
-      versions: (a, b) => b.versions - a.versions,
+      recent: (x, y) => {
+        const a = getEntry(x), b = getEntry(y);
+        return (b.commit?.at ?? b.mtime) - (a.commit?.at ?? a.mtime);
+      },
+      nom: (x, y) => baseName(getEntry(x).path).localeCompare(baseName(getEntry(y).path), "fr"),
+      taille: (x, y) => getEntry(y).size - getEntry(x).size,
+      versions: (x, y) => getEntry(y).versions - getEntry(x).versions,
     }[f.sort] ?? (() => 0);
     return list.sort(by);
   }
 
   function renderGrid() {
     if (!data) return;
+    const { assemblies, standalone } = buildHierarchy(data.assets);
     const counts = {};
     for (const a of data.assets) counts[a.kind] = (counts[a.kind] || 0) + 1;
     fill(chips,
@@ -500,33 +642,126 @@ export function mountAssets(root, { query = new URLSearchParams() } = {}) {
       KINDS.filter(([k]) => counts[k]).map(([k, label, ico]) => h("button.kchip" + (f.kind === k ? ".on" : ""), {
         type: "button", onclick: () => { f.kind = f.kind === k ? "" : k; persist(); renderGrid(); },
       }, icon(ico, 13), label, h("b", String(counts[k])))));
+
+    const usedTotal = assemblies.filter((g) => g.usedInGame).length + standalone.filter((a) => a.usedInGame).length;
+    const unusedTotal = assemblies.filter((g) => !g.usedInGame).length + standalone.filter((a) => !a.usedInGame).length;
+    fill(usageSeg,
+      [["tous", `Tous`, usedTotal + unusedTotal], ["used", `Dans le jeu`, usedTotal], ["unused", `Non utilisés`, unusedTotal]].map(([k, lbl, n]) =>
+        h("button" + (f.usage === k ? ".on" : ""), {
+          type: "button",
+          onclick: () => { f.usage = k; persist(); renderGrid(); },
+        }, lbl, h("span.muted.small", ` (${n})`))));
+
     for (const [i, b] of [...layoutBtns.children].entries()) b.classList.toggle("on", (i === 0) === (f.layout === "grille"));
-    const list = filtered();
-    count.textContent = `${list.length} asset${list.length > 1 ? "s" : ""}${f.kind || f.q || f.fournis ? ` sur ${data.assets.length}` : ""}`;
-    const sig = JSON.stringify([f, list.map((a) => [a.path, a.size, a.versions, a.commit?.hash])]);
+
+    const matchAsm = (g) => {
+      if (f.usage === "used" && !g.usedInGame) return false;
+      if (f.usage === "unused" && g.usedInGame) return false;
+      return matchesAsset(g.root) || g.children.some(matchesAsset);
+    };
+    const matchItem = (a) => {
+      if (f.usage === "used" && !a.usedInGame) return false;
+      if (f.usage === "unused" && a.usedInGame) return false;
+      return matchesAsset(a);
+    };
+
+    const visAsms = sortEntries(assemblies.filter(matchAsm), (g) => g.root);
+    const visItems = sortEntries(standalone.filter(matchItem), (a) => a);
+    const totalShown = visAsms.length + visItems.length;
+    const totalAll = assemblies.length + standalone.length;
+    count.textContent = `${totalShown} élément${totalShown > 1 ? "s" : ""}${totalShown !== totalAll ? ` sur ${totalAll}` : ""} (${assemblies.length} assemblage${assemblies.length > 1 ? "s" : ""})`;
+
+    const sig = JSON.stringify([f, [...expandedAsm], visAsms.map((g) => [g.root.path, g.children.length]), visItems.map((a) => [a.path, a.size, a.versions, a.usedInGame, a.commit?.hash])]);
     if (sig === gridSig) return;
     gridSig = sig;
-    grid.className = "agrid " + f.layout;
-    if (!list.length) {
+    if (!totalShown) {
       fill(grid, h("div.empty", data.assets.length ? "Aucun asset ne correspond." : "Pas encore d'asset dans le jeu : « Nouvel asset » en fait créer un par un agent."));
       return;
     }
-    fill(grid, list.map((a) => assetCard(a)));
+
+    const renderGroupSection = (title, isUsed, secAsms, secItems) => {
+      if (!secAsms.length && !secItems.length) return null;
+      return h("section.assets-sec",
+        h("div.assets-sec-head",
+          h("span.badge." + (isUsed ? "used" : "unused"), isUsed ? "Dans le jeu" : "Hors jeu / Réserve"),
+          h("h3", title),
+          h("span.muted.small", `${secAsms.length} assemblage${secAsms.length > 1 ? "s" : ""} · ${secItems.length} item${secItems.length > 1 ? "s" : ""} seul${secItems.length > 1 ? "s" : ""}`)),
+        secAsms.length ? [
+          h("div.assets-subhead.muted.small", "Assemblages"),
+          h("div.asm-list", secAsms.map(assemblyBlock)),
+        ] : null,
+        secItems.length ? [
+          secAsms.length ? h("div.assets-subhead.muted.small", "Items seuls") : null,
+          h("div.agrid." + f.layout, secItems.map((a) => assetCard(a))),
+        ] : null);
+    };
+
+    const usedAsms = visAsms.filter((g) => g.usedInGame);
+    const usedItems = visItems.filter((a) => a.usedInGame);
+    const unusedAsms = visAsms.filter((g) => !g.usedInGame);
+    const unusedItems = visItems.filter((a) => !a.usedInGame);
+
+    fill(grid,
+      renderGroupSection("Utilisés dans le jeu", true, usedAsms, usedItems),
+      renderGroupSection("Non utilisés dans le jeu", false, unusedAsms, unusedItems));
   }
 
-  function assetCard(a) {
+  function assemblyBlock(g) {
+    const a = g.root;
+    const childMatches = g.children.filter((c) => !f.q || matchesAsset(c));
+    const shownChildren = f.q ? childMatches : g.children;
+    const isOpen = expandedAsm.has(a.path) || (!!f.q && !matchesAsset(a) && childMatches.length > 0);
+    const origin = a.commit?.ticket
+      ? h("a.tid", { href: `#/ticket/${a.commit.ticket}`, onclick: (e) => e.stopPropagation() }, a.commit.ticket)
+      : a.commit ? h("span.muted.small.mono", a.commit.hash) : h("span.muted.small", "non commité");
+    const piecesOnly = g.children.filter((c) => c.assembly?.role === "piece");
+    const texOnly = g.children.filter((c) => c.assembly?.role === "texture");
+    return h("div.asm-group" + (isOpen ? ".open" : ""),
+      h("div.asm-head",
+        h("a.asm-main", {
+          href: `#/assets?p=${encodeURIComponent(a.path)}`,
+          onclick: (e) => { if (e.ctrlKey || e.metaKey) return; e.preventDefault(); select(a.path); },
+        },
+          assetThumb(fileUrl(a.path), a.ext, a.kind, thumbKey(a)),
+          h("div.asm-info",
+            h("div.acard-head",
+              h("span.badge.asm", "Assemblage"),
+              a.assembly?.atelier ? h("span.mono.muted.small", a.assembly.atelier) : null,
+              h("span.badge." + (g.usedInGame ? "used" : "unused"), g.usedInGame ? "en jeu" : "hors jeu"),
+              h("span.spacer"), origin,
+              a.commit ? h("span.muted.small", fmtAgo(a.commit.at)) : null),
+            h("strong.acard-title", baseName(a.path)),
+            h("div.acard-meta",
+              h("span", `${piecesOnly.length || a.assembly?.piecesCount || 0} pièce${(piecesOnly.length || a.assembly?.piecesCount || 0) > 1 ? "s" : ""}`),
+              texOnly.length ? h("span", `${texOnly.length} texture${texOnly.length > 1 ? "s" : ""}`) : null,
+              h("span", fmtBytes(a.size))))),
+        g.children.length ? h("button.btn.small.ghost.asm-toggle", {
+          type: "button",
+          onclick: () => { if (expandedAsm.has(a.path)) expandedAsm.delete(a.path); else expandedAsm.add(a.path); gridSig = ""; renderGrid(); },
+        }, icon(isOpen ? "collapse" : "expand", 13), isOpen ? "Masquer les sous-éléments" : `Voir les ${g.children.length} sous-éléments`) : null),
+      isOpen && shownChildren.length ? h("div.asm-children",
+        h("div.agrid." + f.layout, shownChildren.map((c) => assetCard(c, true)))) : null);
+  }
+
+  function assetCard(a, inAsm = false) {
     const url = fileUrl(a.path);
-    const meta = [h("span", KIND_LABEL[a.kind] || a.kind), h("span", fmtBytes(a.size)),
-      a.versions > 1 ? h("span", { title: "Commits qui ont touché ce fichier" }, `${a.versions} versions`) : null];
+    const meta = [
+      inAsm && a.assembly?.role ? h("span.akind", a.assembly.role === "piece" ? "Pièce" : a.assembly.role === "texture" ? "Texture" : a.assembly.role === "preview" ? "Rendu" : KIND_LABEL[a.kind]) : h("span", KIND_LABEL[a.kind] || a.kind),
+      h("span", fmtBytes(a.size)),
+      a.versions > 1 ? h("span", { title: "Commits qui ont touché ce fichier" }, `${a.versions} versions`) : null,
+    ];
     const origin = a.commit?.ticket
       ? h("a.tid", { href: `#/ticket/${a.commit.ticket}`, onclick: (e) => e.stopPropagation(), title: a.commit.subject }, a.commit.ticket)
       : a.commit ? h("span.muted.small.mono", { title: a.commit.subject }, a.commit.hash) : h("span.muted.small", "non commité");
+    const usageBadge = !inAsm ? h("span.badge." + (a.usedInGame ? "used" : "unused"), {
+      title: a.usedInGame ? `Utilisé dans : ${a.usedBy.join(", ")}` : "Aucune référence détectée dans game/",
+    }, a.usedInGame ? "en jeu" : "hors jeu") : null;
     const props = { href: `#/assets?p=${encodeURIComponent(a.path)}`, title: a.path, onclick: (e) => { if (e.ctrlKey || e.metaKey) return; e.preventDefault(); select(a.path); } };
     if (f.layout === "liste") {
       return h("a.acard.row", props,
         assetThumb(url, a.ext, a.kind, thumbKey(a)),
         h("span.acard-name", h("strong", baseName(a.path)), h("span.mono.muted.small", a.path)),
-        h("span.acard-meta", meta), origin, a.fournie ? h("span.badge.fourni", "fourni") : h("span"),
+        h("span.acard-meta", meta), origin, usageBadge || (a.fournie ? h("span.badge.fourni", "fourni") : h("span")),
         h("span.muted.small", a.commit ? fmtAgo(a.commit.at) : ""));
     }
     return h("a.acard", props,
@@ -535,7 +770,7 @@ export function mountAssets(root, { query = new URLSearchParams() } = {}) {
       h("div.acard-body",
         h("strong.acard-title", baseName(a.path)),
         h("div.acard-meta", meta),
-        h("div.acard-origin", origin, h("span.spacer"), h("span.muted.small", a.commit ? fmtAgo(a.commit.at) : ""))));
+        h("div.acard-origin", origin, usageBadge, h("span.spacer"), h("span.muted.small", a.commit ? fmtAgo(a.commit.at) : ""))));
   }
 
   function select(path) {
@@ -587,7 +822,7 @@ export function mountAssets(root, { query = new URLSearchParams() } = {}) {
           h("h2", baseName(path)),
           h("span.mono.muted.small", path)),
         h("span.spacer"),
-        a.ext === ".glb" ? h("button.btn.small.ghost", { type: "button", title: "Simplifier le maillage (.glb) pour les performances du jeu", onclick: () => openSimplifyAssetModal(path, () => { load(); loadHistory(); renderStage(); }) }, icon("gauge", 14), "Simplifier") : null,
+        a.ext === ".glb" ? h("button.btn.small.ghost", { type: "button", title: "Simplifier le maillage (.glb) pour les performances du jeu", onclick: () => openSimplifyAssetModal(path, () => { load(); loadHistory(); renderStage(); }, { info: d.info, size: a.size }) }, icon("gauge", 14), "Simplifier") : null,
         a.ext === ".glb" ? h("button.btn.small.ghost", { type: "button", title: "Enregistrer la vue en PNG", onclick: () => captureView() }, icon("camera", 14), "Capture") : null,
         h("a.btn.small.ghost", { href: fileUrl(path), download: baseName(path) }, icon("download", 14), "Télécharger")),
       h("div.adet-body",
@@ -676,6 +911,10 @@ export function mountAssets(root, { query = new URLSearchParams() } = {}) {
       info ? row("Dimensions", h("span.mono", `${fmtMeters(info.size.x)} × ${fmtMeters(info.size.y)} × ${fmtMeters(info.size.z)}`)) : null,
       info ? row("Matériaux", h("span.mono", String(info.materials))) : null,
       d.imgDims ? row("Image", h("span.mono", d.imgDims)) : null,
+      row("Utilisation", h("span.badge." + (a.usedInGame ? "used" : "unused"), a.usedInGame ? "Utilisé dans le jeu" : "Non utilisé dans le jeu"),
+        a.usedBy?.length ? h("span.mono.small.muted", a.usedBy.join(", ")) : null),
+      a.assembly && a.assembly.role !== "root" ? row("Assemblage",
+        h("a.link", { href: `#/assets?p=${encodeURIComponent(a.assembly.root)}`, onclick: (e) => { e.preventDefault(); select(a.assembly.root); } }, baseName(a.assembly.root))) : null,
       row("Origine", a.commit?.ticket ? h("a.tid", { href: `#/ticket/${a.commit.ticket}` }, a.commit.ticket) : null,
         a.commit ? h("span.muted", " ", fmtAgo(a.commit.at)) : h("span.muted", "pas encore commité")),
       row("Chemin", h("span.mono.small.adet-path", a.path)));
@@ -690,9 +929,18 @@ export function mountAssets(root, { query = new URLSearchParams() } = {}) {
     const d = detail;
     if (!d || !data) return;
     const list = data.ateliers.filter((x) => x.cible === d.path);
-    fill(d.els.linkedBox, list.length ? h("section.adet-sec", h("h3", "Ateliers sur cet asset"),
-      h("div.adet-atlist", list.map((x) => h("a.adet-at", { href: `#/atelier/${x.id}` },
-        atelierPill(x.statut), h("span.adet-at-title", x.titre), h("span.mono.muted.small", x.id))))) : null);
+    const asmChildren = d.a.assembly?.role === "root"
+      ? data.assets.filter((x) => x.assembly?.root === d.path && x.assembly.role !== "root")
+      : [];
+    fill(d.els.linkedBox,
+      asmChildren.length ? h("section.adet-sec", h("h3", `Éléments de cet assemblage (${asmChildren.length})`),
+        h("div.adet-atlist", asmChildren.map((c) => h("a.adet-at", {
+          href: `#/assets?p=${encodeURIComponent(c.path)}`,
+          onclick: (e) => { e.preventDefault(); select(c.path); },
+        }, h("span.badge", c.assembly?.role || c.kind), h("span.adet-at-title", baseName(c.path)), h("span.muted.small", fmtBytes(c.size)))))) : null,
+      list.length ? h("section.adet-sec", h("h3", "Ateliers sur cet asset"),
+        h("div.adet-atlist", list.map((x) => h("a.adet-at", { href: `#/atelier/${x.id}` },
+          atelierPill(x.statut), h("span.adet-at-title", x.titre), h("span.mono.muted.small", x.id))))) : null);
   }
 
   async function loadHistory() {

@@ -5,19 +5,40 @@
 set -uo pipefail
 . "$(dirname "$0")/lib.sh"
 cd "$ROOT"
-LOG="$ROOT/.cache/check"; mkdir -p "$LOG"; rm -f "$LOG"/*.log
+FULL=0
+[ "${1:-}" = "--full" ] && FULL=1
+LOG="$ROOT/.cache/check"; mkdir -p "$LOG"
+STAMP="$LOG/import.stamp"
+rm -f "$LOG"/*.log
 FAIL=0
 step() { printf '%s %-28s %s\n' "$1" "$2" "$3"; }
 now() { date +%s; }
 
-# 1. Import (ressources, .uid, cache des class_name)
-t=$(now)
-timeout 300 "$GODOT" --headless --path game --import >"$LOG/import.log" 2>&1
-code=$?
-errs=$(errors_of "$LOG/import.log" 30)
-if [ $code -eq 124 ]; then step "✘" "import" "délai dépassé (300 s)"; FAIL=1
-elif [ -n "$errs" ]; then step "✘" "import" "($(( $(now) - t )) s)"; echo "$errs"; FAIL=1
-else step "✔" "import" "($(( $(now) - t )) s)"; fi
+# 1. Import (ressources, .uid, cache des class_name) — sauté si game/.godot et les ressources/class_name n'ont pas changé.
+need_import=$FULL
+[ -d "$ROOT/game/.godot" ] || need_import=1
+[ -f "$STAMP" ] || need_import=1
+if [ "$need_import" -eq 0 ]; then
+  if [ "$ROOT/game/project.godot" -nt "$STAMP" ]; then
+    need_import=1
+  elif [ -n "$(find "$ROOT/game" -path "$ROOT/game/.godot" -prune -o -path "$ROOT/game/addons" -prune -o -newer "$STAMP" \( -name '*.tscn' -o -name '*.tres' -o -name '*.glb' -o -name '*.gltf' -o -name '*.png' -o -name '*.jpg' -o -name '*.ogg' -o -name '*.wav' -o -name '*.import' -o -name '*.gdshader' -o -name '*.efkefc' \) -print -quit 2>/dev/null)" ]; then
+    need_import=1
+  elif [ -n "$(find "$ROOT/game/src" -name '*.gd' -newer "$STAMP" -exec grep -l '^class_name ' {} + 2>/dev/null | head -n 1)" ]; then
+    need_import=1
+  fi
+fi
+
+if [ "$need_import" -eq 1 ]; then
+  t=$(now)
+  timeout 300 "$GODOT" --headless --path game --import >"$LOG/import.log" 2>&1
+  code=$?
+  errs=$(errors_of "$LOG/import.log" 30)
+  if [ $code -eq 124 ]; then step "✘" "import" "délai dépassé (300 s)"; FAIL=1
+  elif [ -n "$errs" ]; then step "✘" "import" "($(( $(now) - t )) s)"; echo "$errs"; FAIL=1
+  else touch "$STAMP"; step "✔" "import" "($(( $(now) - t )) s)"; fi
+else
+  step "✔" "import" "(en cache)"
+fi
 
 # 2. Chargement de chaque script et scène (erreurs d'analyse, avertissements réglés en erreur)
 t=$(now)
