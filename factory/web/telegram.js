@@ -10,6 +10,11 @@ const NOTIFY = [
   ["bloque", "Tickets bloqués", "Un ticket a épuisé ses tentatives."],
 ];
 
+/** Le QR code (SVG produit par le serveur) en image : jamais injecté comme HTML. */
+function qrImage(svg) {
+  return h("img.tg-qr", { src: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`, alt: "QR code d'appairage Telegram", width: "184", height: "184" });
+}
+
 export function mountTelegram(root) {
   let tg = null, busy = false, alive = true, tokenDraft = "", urlDraft = null, err = null;
   const box = h("section.panel.tg");
@@ -82,10 +87,17 @@ export function mountTelegram(root) {
               h("button.btn.ghost", { type: "button", disabled: busy, onclick: () => act(() => api.telegramUnlink(), "Chat délié") }, "Délier"))
             : pairing
               ? h("div.tg-pair",
-                h("div", "Envoie à ", h("b", tg.bot ?? "ton bot"), " le message :"),
-                h("div.tg-code", h("code", `/start ${pairing.code}`),
-                  h("button.btn.small", { type: "button", onclick: () => { navigator.clipboard?.writeText(`/start ${pairing.code}`); toast("Copié", "ok"); } }, "Copier")),
-                h("div.muted.small", `En attente… (expire dans ${Math.floor(left / 60)} min ${String(left % 60).padStart(2, "0")} s)`))
+                pairing.qr ? h("div.tg-qr-wrap",
+                  qrImage(pairing.qr),
+                  h("div.tg-qr-text",
+                    h("strong", "Scanne avec ton téléphone"),
+                    h("div.small", "L'appareil photo ouvre ", h("b", tg.bot), " dans Telegram : appuie sur ", h("b", "Démarrer"), ", c'est relié."),
+                    pairing.link ? h("a.link.small", { href: pairing.link, target: "_blank", rel: "noopener" }, "ou ouvre le lien sur cet ordinateur") : null,
+                    h("div.muted.small.tg-manual", "Sinon, envoie au bot : ", h("code", `/start ${pairing.code}`),
+                      h("button.btn.small.ghost", { type: "button", onclick: () => { navigator.clipboard?.writeText(`/start ${pairing.code}`); toast("Copié", "ok"); } }, "Copier"))))
+                  : h("div.tg-code", h("span", "Envoie à ", h("b", tg.bot ?? "ton bot"), " :"), h("code", `/start ${pairing.code}`),
+                    h("button.btn.small", { type: "button", onclick: () => { navigator.clipboard?.writeText(`/start ${pairing.code}`); toast("Copié", "ok"); } }, "Copier")),
+                h("div.muted.small", h("span.tg-wait"), `En attente du scan… (expire dans ${Math.floor(left / 60)} min ${String(left % 60).padStart(2, "0")} s)`))
               : h("div.tg-row",
                 h("button.btn.primary", { type: "button", disabled: busy || !tg.enabled || !!tg.error, onclick: () => act(() => api.telegramPair()) }, "Relier mon chat"),
                 h("span.muted.small", tg.enabled ? "Un code à envoyer au bot ; seul ce chat sera accepté." : "Active le bot d'abord."))),

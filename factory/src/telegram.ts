@@ -2,6 +2,7 @@
 // Réglages hors des dépôts (le jeton est un secret) : .usine/telegram.json de l'usine, en 0600.
 // Un seul chat est autorisé : il s'appaire en envoyant au bot « /start <code> », le code étant affiché dans la web UI.
 import { randomInt } from "node:crypto";
+import QRCode from "qrcode";
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { Hub } from "./hub.ts";
@@ -29,7 +30,7 @@ export class TelegramBridge {
   private cfg: Config;
   private bot: string | null = null;
   private error: string | null = null;
-  private pair: { code: string; until: number } | null = null;
+  private pair: { code: string; until: number; link: string | null; qr: string | null } | null = null;
   private poller: AbortController | null = null;
   private watcher: NodeJS.Timeout | null = null;
   private known: Map<string, Set<string>> | null = null; // projet → clés déjà signalées
@@ -56,7 +57,10 @@ export class TelegramBridge {
       bot: this.bot,
       error: this.error,
       chat: this.cfg.chatId ? { id: this.cfg.chatId, name: this.cfg.chatName } : null,
-      pairing: this.pair && this.pair.until > Date.now() ? { code: this.pair.code, until: new Date(this.pair.until).toISOString() } : null,
+      // link : lien direct qui ouvre le bot et envoie « /start CODE » ; qr : ce lien en QR code (SVG), à scanner avec le téléphone.
+      pairing: this.pair && this.pair.until > Date.now()
+        ? { code: this.pair.code, until: new Date(this.pair.until).toISOString(), link: this.pair.link, qr: this.pair.qr }
+        : null,
       uiUrl: this.cfg.uiUrl,
       notify: this.cfg.notify,
     };
@@ -82,9 +86,12 @@ export class TelegramBridge {
   }
 
   /** Nouveau code d'appairage, valable 10 minutes. */
-  startPairing() {
+  async startPairing() {
     if (!this.cfg.token || !this.cfg.enabled) throw new Error("Active d'abord le bot (jeton + activé).");
-    this.pair = { code: String(randomInt(100000, 1000000)), until: Date.now() + 10 * 60_000 };
+    const code = String(randomInt(100000, 1000000));
+    const link = this.bot?.startsWith("@") ? `https://t.me/${this.bot.slice(1)}?start=${code}` : null;
+    const qr = link ? await QRCode.toString(link, { type: "svg", margin: 1, errorCorrectionLevel: "M", color: { dark: "#151010", light: "#ffffff" } }) : null;
+    this.pair = { code, until: Date.now() + 10 * 60_000, link, qr };
     return this.view();
   }
 

@@ -1332,3 +1332,11 @@ main.view-assets, main.view-atelier { overflow: hidden; }
 .switch input { accent-color: var(--accent); width: 16px; height: 16px; }
 .tg-help { color: var(--muted); border-top: 1px solid var(--border); padding-top: 10px; }
 .tg-help code { background: var(--panel3); padding: 1px 6px; border-radius: 4px; color: var(--text2); }
+.tg-qr-wrap { display: flex; gap: 18px; align-items: center; }
+.tg-qr { width: 184px; height: 184px; border-radius: 10px; background: #fff; padding: 6px; flex: none; box-shadow: 0 6px 24px #0006; image-rendering: pixelated; }
+.tg-qr-text { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.tg-qr-text strong { font-size: 14px; }
+.tg-manual { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.tg-manual code { background: var(--panel3); padding: 1px 6px; border-radius: 4px; color: var(--text2); }
+.tg-wait { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); margin-right: 7px; animation: tgpulse 1.2s ease-in-out infinite; }
+@keyframes tgpulse { 0%, 100% { opacity: .3; } 50% { opacity: 1; } }
