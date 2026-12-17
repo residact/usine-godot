@@ -2,12 +2,13 @@
 // usine.yaml) et ses consignes (fichier de prompt). Une conversation pi-durable par agent ; un ouvrier ou un relecteur
 // a une conversation neuve à chaque tentative (contexte court = petit modèle plus fiable).
 import { readFileSync } from "node:fs";
-import { type CompactionSettings, configure, createRegistry, defineExtension, type Extension, section, type Registry, type ToolRegistration, type Tx } from "@earendil-works/pi-durable";
+import { type CompactionSettings, configure, createRegistry, defineExtension, type Extension, GenerationTask, hook, section, type Registry, type ToolRegistration, type Tx } from "@earendil-works/pi-durable";
 import { createFitImagesExtension } from "@earendil-works/pi-durable/images/fit";
 import { createNodePiImages } from "@earendil-works/pi-durable/images/pi-images/node";
 import { createBashTool, createCodingTools } from "@earendil-works/pi-durable/tools";
 import { PROVIDER } from "./llm.ts";
 import { conceptionTools, type ConceptionHost } from "./conception.ts";
+import { atelierTools } from "./atelier.ts";
 import { type Manifest, resolveAsset, type ReviewerDef, type Role, type Thinking } from "./manifest.ts";
 import { Skills } from "./skills.ts";
 import { godotTools } from "./toolpacks/godot.ts";
@@ -15,7 +16,7 @@ import { McpBridge } from "./toolpacks/mcp.ts";
 import { guardExtension, pilotTools, shellReadTool, type ToolHost, verdictTool, workerTools } from "./tools.ts";
 
 /** Ce qui précise un agent au-delà de son rôle : le relecteur, ou le type du ticket (spécialité de l'ouvrier). */
-export interface AgentSpec { reviewer?: ReviewerDef; type?: string }
+export interface AgentSpec { reviewer?: ReviewerDef; type?: string; /** Agent de l'atelier d'assets (conversation avec l'humain). */ atelier?: boolean }
 
 export interface AgentKit {
   registry: Registry;
@@ -55,6 +56,12 @@ export async function createAgentKit(m: Manifest, host: ToolHost, chost: Concept
   const conception = conceptionTools(chost);
   const own: ToolRegistration[] = [
     runCheck, rapport, verdictTool(host), shellReadTool(), ...pilotTools(host), skills.tool(), ...conception,
+    ...atelierTools({
+      proposeVersion: (cid, a, cwd) => {
+        if (!host.proposeVersion) throw new Error("atelier indisponible");
+        return host.proposeVersion(cid, a, cwd);
+      },
+    }),
   ] as unknown as ToolRegistration[];
   let apiSize = 0;
   if (m.toolpacks.godot) {
@@ -73,7 +80,29 @@ export async function createAgentKit(m: Manifest, host: ToolHost, chost: Concept
     name: "usine-tableau",
     sections: [section("tableau_de_bord", (input) => host.pilotBoard?.(input.conversationId as unknown as number))],
   });
-  const extensions = [{ ...coding, tools: codingTools }, fit, garde, outils, tableau] as Extension[];
+  // Mesure du temps d'inférence : du départ de la requête au modèle jusqu'à sa réponse finale (par tâche de génération).
+  const started = new Map<string, number>();
+  const mesures = defineExtension({
+    name: "usine-mesures",
+    hooks: [
+      hook(GenerationTask, {
+        beforeProviderRequest: (_req, api) => {
+          if (!started.has(String(api.taskId))) started.set(String(api.taskId), Date.now());
+          return undefined;
+        },
+        afterResponse: (msg, api) => {
+          const key = String(api.taskId);
+          const t0 = started.get(key);
+          started.delete(key);
+          if (t0 === undefined) return;
+          const u = (msg as { usage?: { input?: number; output?: number; cacheRead?: number } }).usage;
+          const error = (msg as { stopReason?: string }).stopReason === "error" || (msg as { stopReason?: string }).stopReason === "aborted";
+          host.recordInference?.(api.conversationId as unknown as number, Date.now() - t0, u, error);
+        },
+      }),
+    ],
+  });
+  const extensions = [{ ...coding, tools: codingTools }, fit, garde, outils, tableau, mesures] as Extension[];
   const registry = createRegistry();
   for (const e of extensions) registry.install(e);
 
@@ -96,6 +125,8 @@ export async function createAgentKit(m: Manifest, host: ToolHost, chost: Concept
   const toolsFor = (role: Role, spec: AgentSpec = {}) => {
     if (role === "concepteur") return expand(m.agents.concepteur.tools);
     if (role === "pilote") return expand(m.agents.pilote.tools);
+    if (spec.atelier)
+      return expand([...m.agents.ouvrier.tools.filter((t) => t !== "rapport" && t !== "run_check"), ...(m.agents.specialites.asset?.tools ?? ["godot_asset"]), "proposer_version"]);
     if (role === "ouvrier") return expand([...m.agents.ouvrier.tools, ...(spec.type ? (m.agents.specialites[spec.type]?.tools ?? []) : [])]);
     return expand(["read", "bash_lecture", "verdict", ...(spec.reviewer?.tools ?? [])]);
   };
@@ -118,6 +149,10 @@ export async function createAgentKit(m: Manifest, host: ToolHost, chost: Concept
         .replaceAll("{skills}", skills.catalog() || "(aucun)");
     if (role === "concepteur") return vars(prompt(m.agents.concepteur.prompt));
     if (role === "pilote") return vars(prompt(m.agents.pilote.prompt));
+    if (spec.atelier) {
+      const sp = m.agents.specialites.asset;
+      return vars(sp?.prompt ? `${prompt("prompts/atelier.md")}\n\n${prompt(sp.prompt)}` : prompt("prompts/atelier.md"));
+    }
     if (role === "ouvrier") {
       const sp = spec.type ? m.agents.specialites[spec.type] : undefined;
       return vars(sp?.prompt ? `${prompt(m.agents.ouvrier.prompt)}\n\n${prompt(sp.prompt)}` : prompt(m.agents.ouvrier.prompt));

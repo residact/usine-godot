@@ -25,6 +25,10 @@ export interface ToolHost {
   currentMilestone?(): string | null;
   /** Tableau de bord du pilote, recalculé par le code avant chaque requête (undefined pour les autres agents). */
   pilotBoard?(conversationId: number): string | undefined;
+  /** Une requête au modèle s'est terminée : durée et jetons (mesures de l'usine). */
+  /** Atelier d'assets : une version proposée par l'agent (voir atelier.ts). */
+  proposeVersion?(conversationId: number, a: { fichier: string; source?: string; apercu?: string; note: string }, cwd: string): Promise<string>;
+  recordInference?(conversationId: number, ms: number, usage: { input?: number; output?: number; cacheRead?: number } | undefined, error: boolean): void;
 }
 
 const text = (t: string) => ({ output: [{ type: "text" as const, text: t }] });

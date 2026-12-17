@@ -2,7 +2,8 @@
 // font le travail ouvert (écrire le code, relire, planifier). Chaque run avance par phases enregistrées dans la base
 // durable : un redémarrage reprend chaque run à sa phase, et retrouve ses conversations par requestId.
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { type Atelier, AtelierDoc, type AtelierVersion } from "./atelier.ts";
 import { basename, extname, join, relative, resolve } from "node:path";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { Harness, type Conversation, type ConversationId, type UserInput } from "@earendil-works/pi-durable";
@@ -18,7 +19,7 @@ import type { MutableModels } from "@earendil-works/pi-ai/models";
 import YAML from "yaml";
 import type { Manifest, ReviewerDef, Role, Thinking } from "./manifest.ts";
 import {
-  type AgentInfo, Agents, FactorySettings, type MilestoneGate, Milestones, type ReviewResult, type Run, type RunPhase, Runs,
+  type AgentInfo, Agents, FactorySettings, type InferenceStat, type Metrics, MetricsDoc, type MilestoneGate, Milestones, type ReviewResult, type Run, type RunPhase, Runs,
   type Settings, Timeline, type TimelineEvent,
 } from "./state.ts";
 import { FACTORY_STATUSES, type Ticket, type TicketStore } from "./tickets.ts";
@@ -46,6 +47,10 @@ export class Factory extends EventEmitter {
   private runs = new Map<string, Run>();
   private agents = new Map<number, AgentInfo>();
   private localModels!: MutableModels;
+  private metrics: Metrics = { since: Date.now(), byRole: {}, byDay: {} };
+  private ateliers = new Map<string, Atelier>();
+  private atelierNext = 1;
+  private metricsTimer?: NodeJS.Timeout;
   private reports = new Map<number, WorkerReport>();
   private timeline: TimelineEvent[] = [];
   private settings!: Settings;
@@ -81,6 +86,8 @@ export class Factory extends EventEmitter {
       event: (t, k, l, msg) => this.event(t, k, l, msg),
       currentMilestone: () => this.currentMilestone() ?? this.m.tickets.milestones.find((x) => this.milestones.get(x.id)?.status !== "valide")?.id ?? null,
       pilotBoard: (cid) => (cid === this.settings.pilotConversationId ? this.pilotBoard() : undefined),
+      recordInference: (cid, ms, usage, error) => this.recordInference(cid, ms, usage, error),
+      proposeVersion: (cid, a, cwd) => this.proposeVersion(cid, a, cwd),
     };
     const chost: ConceptionHost = {
       m: this.m,
@@ -111,11 +118,29 @@ export class Factory extends EventEmitter {
     for (const g of Object.values((await this.harness.snapshot(Milestones, ctx))?.items ?? {})) this.milestones.set(g.id, clone(g));
     this.timeline = clone((await this.harness.snapshot(Timeline, ctx))?.items ?? []);
     this.project = { ...initialProject(), ...clone((await this.harness.snapshot(ProjectDoc, ctx)) ?? {}) };
+    this.metrics = clone((await this.harness.snapshot(MetricsDoc, ctx)) ?? { since: Date.now(), byRole: {}, byDay: {} });
+    const at = await this.harness.snapshot(AtelierDoc, ctx);
+    for (const a of Object.values(at?.items ?? {})) this.ateliers.set(a.id, clone(a));
+    this.atelierNext = at?.next ?? 1;
+    // Un atelier resté en préparation (arrêt pendant le worktree) n'a pas d'agent : il est fermé.
+    for (const a of this.ateliers.values()) if (a.statut === "preparation") { a.statut = "abandonne"; await this.saveAtelier(a); }
     await this.ensurePilot();
     if (this.phase === "conception" || this.phase === "validation_conception") await this.ensureConcepteur();
     if (this.phase === "production") this.needsKickoff = true; // requestId fixe : sans effet si déjà fait
     this.harness.resume();
     this.model = await probeModels(this.m);
+
+    // Un run dont la copie de travail n'est pas sous le dossier de worktrees de CE projet vient d'une autre installation
+    // (base copiée, projet déplacé) : le reprendre agirait sur les fichiers d'une autre usine. Il est arrêté, jamais repris.
+    const wtRoot = resolve(this.m.factory.worktrees) + "/";
+    for (const r of this.runs.values()) {
+      if (r.status !== "running" || !r.worktree || resolve(r.worktree).startsWith(wtRoot)) continue;
+      r.status = "aborted";
+      r.phase = "echec";
+      r.endedAt = Date.now();
+      await this.saveRun(r);
+      this.event(r.ticketId, "run", "warn", `${r.id} non repris : sa copie de travail (${r.worktree}) n'appartient pas à ce projet`);
+    }
 
     // Tickets restés « dans l'usine » sans run actif (arrêt brutal pendant une transition) : retour à « prêt ».
     for (const t of this.tickets.list())
@@ -270,6 +295,108 @@ export class Factory extends EventEmitter {
     return this.staffView();
   }
 
+  // ================================================================ mesures
+
+  private recordInference(cid: number, ms: number, usage: { input?: number; output?: number; cacheRead?: number } | undefined, error: boolean) {
+    const role = this.agents.get(cid)?.role ?? (cid === this.settings.pilotConversationId ? "pilote" : "autre");
+    const day = new Date().toISOString().slice(0, 10);
+    const add = (o: Record<string, InferenceStat>, k: string) => {
+      const x = (o[k] ??= { requests: 0, ms: 0, input: 0, output: 0, cacheRead: 0, errors: 0 });
+      x.requests++;
+      x.ms += ms;
+      x.input += usage?.input ?? 0;
+      x.output += usage?.output ?? 0;
+      x.cacheRead += usage?.cacheRead ?? 0;
+      if (error) x.errors++;
+    };
+    add(this.metrics.byRole, role);
+    add(this.metrics.byDay, day);
+    // Écrit au plus toutes les 5 s (une génération rapide en rafale ne doit pas multiplier les commits).
+    this.metricsTimer ??= setTimeout(() => {
+      this.metricsTimer = undefined;
+      void this.harness.commit(async (tx) => Object.assign(await tx.doc(MetricsDoc), clone(this.metrics)), ctx).catch(() => {});
+    }, 5000);
+  }
+
+  /** Toutes les mesures de l'usine : inférence (temps, jetons, débit), runs (phases, types, réussite), débit par jour. */
+  metricsView() {
+    const sum = (xs: InferenceStat[]) => xs.reduce((a, x) => ({
+      requests: a.requests + x.requests, ms: a.ms + x.ms, input: a.input + x.input, output: a.output + x.output, cacheRead: a.cacheRead + x.cacheRead, errors: a.errors + x.errors,
+    }), { requests: 0, ms: 0, input: 0, output: 0, cacheRead: 0, errors: 0 });
+    const withRates = (x: InferenceStat) => ({
+      ...x,
+      avgMs: x.requests ? Math.round(x.ms / x.requests) : null,
+      outputPerSec: x.ms ? +(x.output / (x.ms / 1000)).toFixed(1) : null,
+      cacheRate: x.input ? +(x.cacheRead / x.input).toFixed(3) : null,
+    });
+    const med = (xs: number[]) => {
+      if (!xs.length) return null;
+      const s = [...xs].sort((a, b) => a - b);
+      const i = Math.floor(s.length / 2);
+      return s.length % 2 ? s[i] : (s[i - 1] + s[i]) / 2;
+    };
+    const runs = this.allRuns();
+    const finished = runs.filter((r) => r.status === "ok" || r.status === "ko");
+    const PHASES = ["preparation", "travail", "controles", "relecture", "integration"] as const;
+    const phaseMs: Record<string, number[]> = {};
+    for (const r of finished) {
+      const t = r.phaseTimes as Record<string, number | undefined>;
+      const seq = [...PHASES.map((p) => [p, t[p]] as const), ["fin", r.endedAt ?? undefined] as const].filter(([, v]) => typeof v === "number") as [string, number][];
+      for (let i = 0; i < seq.length - 1; i++) (phaseMs[seq[i][0]] ??= []).push(seq[i + 1][1] - seq[i][1]);
+    }
+    const byType: Record<string, { ok: number; ko: number; minutes: number[]; attempts: number[] }> = {};
+    for (const r of finished) {
+      const type = this.tickets.get(r.ticketId)?.type ?? "?";
+      const x = (byType[type] ??= { ok: 0, ko: 0, minutes: [], attempts: [] });
+      if (r.status === "ok") { x.ok++; x.attempts.push(r.attempt); } else x.ko++;
+      if (r.endedAt) x.minutes.push((r.endedAt - r.startedAt) / 60000);
+    }
+    const days: Record<string, { ok: number; ko: number; runMinutes: number }> = {};
+    for (const r of finished) {
+      if (!r.endedAt) continue;
+      const d = new Date(r.endedAt).toISOString().slice(0, 10);
+      const x = (days[d] ??= { ok: 0, ko: 0, runMinutes: 0 });
+      if (r.status === "ok") x.ok++; else x.ko++;
+      x.runMinutes += (r.endedAt - r.startedAt) / 60000;
+    }
+    const gates: Record<string, { runs: number; fails: number; ms: number[] }> = {};
+    for (const r of runs) for (const g of r.gates ?? []) {
+      const x = (gates[g.name] ??= { runs: 0, fails: 0, ms: [] });
+      x.runs++;
+      if (!g.ok) x.fails++;
+      x.ms.push(g.durationMs);
+    }
+    const work = this.tickets.list().filter((t) => !NOT_WORK.includes(t.type));
+    const first = runs.reduce((a, r) => Math.min(a, r.startedAt), Date.now());
+    return {
+      since: this.metrics.since,
+      inference: {
+        total: withRates(sum(Object.values(this.metrics.byRole))),
+        byRole: Object.fromEntries(Object.entries(this.metrics.byRole).map(([k, v]) => [k, withRates(v)])),
+        byDay: Object.entries(this.metrics.byDay).sort(([a], [b]) => a.localeCompare(b)).map(([day, v]) => ({ day, ...withRates(v) })),
+      },
+      runs: {
+        total: runs.length,
+        running: runs.filter((r) => r.status === "running").length,
+        ok: runs.filter((r) => r.status === "ok").length,
+        ko: runs.filter((r) => r.status === "ko").length,
+        tokens: runs.reduce((a, r) => ({ input: a.input + r.tokens.input, output: a.output + r.tokens.output }), { input: 0, output: 0 }),
+        wallHours: runs.length ? +((Date.now() - first) / 3_600_000).toFixed(1) : 0,
+        workerHours: +(finished.reduce((a, r) => a + ((r.endedAt ?? r.startedAt) - r.startedAt), 0) / 3_600_000).toFixed(1),
+        phases: Object.fromEntries(PHASES.map((p) => [p, { medianMs: med(phaseMs[p] ?? []), totalMs: (phaseMs[p] ?? []).reduce((a, b) => a + b, 0) }])),
+        byType: Object.fromEntries(Object.entries(byType).map(([k, x]) => [k, {
+          ok: x.ok, ko: x.ko, medianMinutes: med(x.minutes), firstTryRate: x.attempts.length ? +(x.attempts.filter((a) => a === 1).length / x.attempts.length).toFixed(2) : null,
+        }])),
+        byDay: Object.entries(days).sort(([a], [b]) => a.localeCompare(b)).map(([day, x]) => ({ day, ...x, runMinutes: Math.round(x.runMinutes) })),
+        gates: Object.fromEntries(Object.entries(gates).map(([k, x]) => [k, { runs: x.runs, fails: x.fails, medianMs: med(x.ms) }])),
+      },
+      tickets: {
+        byStatus: Object.fromEntries([...new Set(work.map((t) => t.status))].map((st) => [st, work.filter((t) => t.status === st).length])),
+        total: work.length,
+      },
+    };
+  }
+
   private changedTimer?: NodeJS.Timeout;
   emitChanged() {
     this.changedTimer ??= setTimeout(() => {
@@ -338,16 +465,16 @@ export class Factory extends EventEmitter {
   /** Crée une conversation d'agent exactement une fois : son id est enregistré par `attach` dans le même commit. */
   private async newConversation(o: {
     role: Role; title: string; ticketId: string | null; cwd: string; spec?: AgentSpec; thinking?: Ticket["thinking"];
-    attach: (cid: number) => void;
+    attach: (cid: number) => void; infoRole?: AgentInfo["role"];
   }): Promise<number> {
     const cid = await this.harness.commit(async (tx) => {
       const c = await tx.createConversation({ ownership: { kind: "ownerless" } });
       await this.kit.configureNew(tx, Number(c.id), { role: o.role, spec: o.spec, cwd: o.cwd, thinking: o.thinking, title: o.title });
-      const info: AgentInfo = { conversationId: Number(c.id), role: o.role, title: o.title, ticketId: o.ticketId };
+      const info: AgentInfo = { conversationId: Number(c.id), role: o.infoRole ?? o.role, title: o.title, ticketId: o.ticketId };
       (await tx.doc(Agents)).items[String(c.id)] = info;
       return Number(c.id);
     }, ctx);
-    this.agents.set(cid, { conversationId: cid, role: o.role, title: o.title, ticketId: o.ticketId });
+    this.agents.set(cid, { conversationId: cid, role: o.infoRole ?? o.role, title: o.title, ticketId: o.ticketId });
     o.attach(cid);
     return cid;
   }
@@ -485,7 +612,11 @@ export class Factory extends EventEmitter {
 
   private async ensureConcepteur() {
     const cid = this.project.conceptionConversationId;
-    if (cid && (await this.harness.conversation(cid as ConversationId, ctx))) return;
+    const existing = cid ? await this.harness.conversation(cid as ConversationId, ctx) : null;
+    if (existing) {
+      await existing.configure({ extensions: this.kit.extensions }, ctx); // extensions ajoutées depuis (mesures…)
+      return;
+    }
     let created = 0;
     await this.newConversation({
       role: "concepteur", title: "Concepteur", ticketId: null, cwd: this.m.root,
@@ -1389,8 +1520,13 @@ export class Factory extends EventEmitter {
 
   /** Message libre de l'humain ; ses images (chemins du dépôt, sous assets_utilisateur/) sont jointes au message. */
   async humanMessage(text: string, images: string[] = []) {
-    const MIME: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif" };
     const head = `Message de l'humain : ${text}`;
+    await this.tellPilot(`humain:${Date.now()}`, images.length ? this.withImages(head, images) : head);
+  }
+
+  /** Un message avec des images jointes (envoyées par l'humain : assets_utilisateur/ ou pièces jointes), pour un agent qui voit. */
+  private withImages(head: string, images: string[]): UserInput {
+    const MIME: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif" };
     const parts: UserInput = [{ type: "text", text: head }];
     for (const rel of images.slice(0, 8)) {
       const abs = resolve(this.m.root, rel);
@@ -1400,7 +1536,185 @@ export class Factory extends EventEmitter {
       if (statSync(abs).size > 15 * 1024 * 1024) throw new Error(`Image trop lourde (15 Mo max) : ${rel}`);
       parts.push({ type: "image", data: readFileSync(abs).toString("base64"), mimeType: mime });
     }
-    await this.tellPilot(`humain:${Date.now()}`, images.length ? parts : head);
+    return parts;
+  }
+
+  // ================================================================ atelier d'assets
+
+  listAteliers(): Atelier[] {
+    return [...this.ateliers.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
+  getAtelier(id: string): Atelier {
+    const a = this.ateliers.get(id);
+    if (!a) throw new Error(`Atelier introuvable : ${id}`);
+    return a;
+  }
+
+  private async saveAtelier(a: Atelier) {
+    a.updatedAt = Date.now();
+    this.ateliers.set(a.id, a);
+    await this.harness.commit(async (tx) => {
+      const d = await tx.doc(AtelierDoc);
+      d.items[a.id] = clone(a);
+      d.next = Math.max(d.next, this.atelierNext);
+    }, ctx);
+    this.emitChanged();
+  }
+
+  /** Ouvre un atelier : copie de travail du jeu, agent « asset » en conversation avec l'humain, premier message. */
+  async createAtelier(o: { titre: string; description: string; kind: string; cible?: string | null; usage?: string; images?: string[] }) {
+    if (!o.titre.trim() || !o.description.trim()) throw new Error("Titre et description obligatoires");
+    if (o.cible && !existsSync(join(this.m.root, o.cible))) throw new Error(`Asset introuvable : ${o.cible}`);
+    const id = `A-${this.atelierNext++}`;
+    const now = Date.now();
+    const a: Atelier = {
+      id, titre: o.titre.trim(), description: o.description.trim(), kind: o.kind || "modele", cible: o.cible ?? null, usage: (o.usage ?? "").trim(),
+      statut: "preparation", conversationId: 0, worktree: "", versions: [], ticketId: null, createdAt: now, updatedAt: now,
+    };
+    await this.saveAtelier(a);
+    this.event(null, "atelier", "info", `atelier ${id} ouvert : ${a.titre} (préparation de la copie de travail)`);
+    // La préparation (worktree + import Godot) prend du temps : en arrière-plan.
+    void (async () => {
+      try {
+        a.worktree = await this.git.prepareWorktree(id, await this.git.head(), true);
+        await this.newConversation({
+          role: "ouvrier", infoRole: "atelier", spec: { type: "asset", atelier: true }, title: `Atelier ${id} : ${a.titre}`, ticketId: null, cwd: a.worktree,
+          attach: (cid) => (a.conversationId = cid),
+        });
+        a.statut = "en_cours";
+        await this.saveAtelier(a);
+        const src = a.cible ? this.sourceOf(a.cible) : null;
+        const head =
+          `Atelier ${id} — ${a.cible ? `MODIFIER l'asset existant ${a.cible}${src ? ` (source : ${src})` : ""}` : `CRÉER un nouvel asset (${a.kind})`} : « ${a.titre} ».\n\n` +
+          `Demande de l'humain :\n${a.description}\n\n` +
+          (a.usage ? `Usage dans le jeu : ${a.usage}\n\n` : "") +
+          `Tu es dans une copie du jeu (${a.worktree}) : rien n'y est fusionné. Produis une première version, regarde-la, puis proposer_version.`;
+        const c = await this.conversation(a.conversationId);
+        await c.submit({ type: "input", content: o.images?.length ? this.withImages(head, o.images) : head, requestId: `atelier:${id}:debut`, whenBusy: "followUp" }, ctx);
+      } catch (e) {
+        a.statut = "abandonne";
+        await this.saveAtelier(a);
+        this.event(null, "atelier", "error", `atelier ${id} : ${e instanceof Error ? e.message : String(e)}`);
+      }
+    })();
+    return a;
+  }
+
+  /** Source probable d'un asset (ex. game/assets/models/x.glb → game/assets/sculta/x.sculta). */
+  private sourceOf(path: string): string | null {
+    const name = basename(path).replace(/\.[^.]+$/, "");
+    for (const cand of [`game/assets/sculta/${name}.sculta`, path.replace(/\.[^.]+$/, ".sculta")]) if (existsSync(join(this.m.root, cand))) return cand;
+    return null;
+  }
+
+  async messageAtelier(id: string, text: string, images: string[] = []) {
+    const a = this.getAtelier(id);
+    if (a.statut !== "en_cours") throw new Error(`Atelier ${id} : ${a.statut === "preparation" ? "encore en préparation" : "fermé"}`);
+    const head = `Retour de l'humain : ${text || "(voir les images)"}`;
+    const c = await this.conversation(a.conversationId);
+    await c.submit({ type: "input", content: images.length ? this.withImages(head, images) : head, requestId: `atelier:${id}:${Date.now()}`, whenBusy: "followUp" }, ctx);
+    a.updatedAt = Date.now();
+    this.emitChanged();
+  }
+
+  /** Appelé par l'outil proposer_version : fige une copie de la version (fichier, source, aperçu) hors de la copie de travail. */
+  async proposeVersion(cid: number, p: { fichier: string; source?: string; apercu?: string; note: string }, cwd: string): Promise<string> {
+    const a = [...this.ateliers.values()].find((x) => x.conversationId === cid);
+    if (!a) throw new Error("Cette conversation n'est pas un atelier.");
+    const inside = (rel: string) => {
+      const abs = resolve(cwd, rel);
+      if (!abs.startsWith(cwd + "/") || !existsSync(abs) || !statSync(abs).isFile()) throw new Error(`Fichier introuvable dans ton dossier : ${rel}`);
+      return abs;
+    };
+    const file = inside(p.fichier);
+    const n = a.versions.length + 1;
+    const dir = join(this.m.factory.data, "atelier", a.id, `v${n}`);
+    mkdirSync(dir, { recursive: true });
+    const keep = (abs: string) => {
+      const dest = join(dir, basename(abs));
+      copyFileSync(abs, dest);
+      return relative(this.m.root, dest);
+    };
+    let apercu: string | null = null;
+    const guess = p.apercu ?? (/\.(glb|gltf)$/i.test(file) ? `.cache/assets/${basename(file).replace(/\.[^.]+$/, "")}.png` : null);
+    if (guess && existsSync(resolve(cwd, guess))) apercu = keep(inside(guess));
+    else if (/\.(png|jpe?g|webp)$/i.test(file)) apercu = null;
+    const v: AtelierVersion = { n, fichier: keep(file), source: p.source ? keep(inside(p.source)) : null, apercu, note: p.note.trim(), at: Date.now() };
+    a.versions.push(v);
+    await this.saveAtelier(a);
+    this.event(null, "atelier", "ok", `atelier ${a.id} : version ${n} proposée`);
+    return `Version ${n} montrée à l'humain. Attends son retour.`;
+  }
+
+  /** L'humain valide une version : elle est commitée dans assets_utilisateur/atelier/, puis un ticket l'intègre au jeu. */
+  async validerAtelier(id: string, n: number | null, note: string | null) {
+    const a = this.getAtelier(id);
+    if (a.statut !== "en_cours") throw new Error(`Atelier ${id} : ${a.statut}`);
+    const v = n ? a.versions.find((x) => x.n === n) : a.versions.at(-1);
+    if (!v) throw new Error("Aucune version à valider.");
+    const slug = a.titre.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40) || "asset";
+    const destDir = join(this.m.root, "assets_utilisateur", "atelier", `${a.id}-${slug}`);
+    mkdirSync(destDir, { recursive: true });
+    const copies: string[] = [];
+    for (const f of [v.fichier, v.source, v.apercu]) {
+      if (!f) continue;
+      const dest = join(destDir, basename(f));
+      copyFileSync(join(this.m.root, f), dest);
+      copies.push(relative(this.m.root, dest));
+    }
+    await this.mainLock.lock(() => this.git.commitPaths(copies, `atelier ${a.id} : ${a.titre} (version ${v.n} validée)`));
+    const fichier = copies[0];
+    const source = v.source ? copies[1] : null;
+    const t = this.tickets.create(
+      {
+        title: `${a.cible ? "Remplacer" : "Intégrer"} l'asset « ${a.titre} » (atelier ${a.id})`,
+        type: this.m.tickets.types.some((x) => x.id === "asset") ? "asset" : "integration",
+        status: "brouillon",
+        priority: 2,
+        milestone: null,
+        labels: ["atelier"],
+        files: a.cible ? [a.cible, ...(this.sourceOf(a.cible) ? [this.sourceOf(a.cible)!] : [])] : [],
+        body: renderBody({
+          contexte:
+            `L'humain a validé dans l'atelier ${a.id} la version ${v.n} de « ${a.titre} » (${a.kind}) : ${fichier}${source ? ` (source : ${source})` : ""}.\n` +
+            `Demande d'origine : ${a.description}` + (a.usage ? `\nUsage dans le jeu : ${a.usage}` : "") + (note ? `\nNote de l'humain à la validation : ${note}` : ""),
+          contrats: a.cible ? `Le fichier ${a.cible} garde son chemin et son nom : tout ce qui l'utilise continue de marcher.` : "À préciser par le pilote : chemin final dans game/assets/ et code ou scène qui l'utilise.",
+          comportement: a.cible
+            ? [
+                `Remplace ${a.cible} par ${fichier}${source && this.sourceOf(a.cible) ? ` ; mets aussi la source ${source} à la place de ${this.sourceOf(a.cible)} et recompile avec godot_asset` : ""}.`,
+                "Vérifie l'import Godot et l'aspect dans le jeu (capture d'un scénario où l'asset est visible).",
+              ]
+            : [
+                `Copie ${fichier} dans le bon dossier de game/assets/${source ? ` (et sa source ${source} à côté des autres sources)` : ""}.`,
+                a.usage ? `Branche-le dans le jeu : ${a.usage}.` : "Branche-le là où la conception le prévoit.",
+                "Vérifie l'import et l'aspect dans le jeu (capture).",
+              ],
+          contraintes: ["Ne modifie pas l'asset validé : c'est la version choisie par l'humain."],
+          criteres: ["tools/check.sh passe", "l'asset validé apparaît dans le jeu (capture)"],
+          tests: ["capture d'un scénario où l'asset est visible"],
+          pieces_jointes: copies,
+        }),
+      },
+      "humain",
+    );
+    a.statut = "valide";
+    a.ticketId = t.id;
+    await this.saveAtelier(a);
+    await this.git.removeWorktree(a.id, true).catch(() => {});
+    this.event(t.id, "atelier", "ok", `atelier ${a.id} validé (version ${v.n}) : ticket ${t.id}`);
+    return a;
+  }
+
+  async abandonnerAtelier(id: string) {
+    const a = this.getAtelier(id);
+    if (a.statut === "valide") throw new Error("Atelier déjà validé.");
+    if (a.conversationId) await (await this.conversation(a.conversationId)).abort(ctx).catch(() => {});
+    a.statut = "abandonne";
+    await this.saveAtelier(a);
+    await this.git.removeWorktree(a.id, true).catch(() => {});
+    this.event(null, "atelier", "warn", `atelier ${a.id} abandonné`);
+    return a;
   }
 
   /** Attente active de la fin de tous les runs (utilisé par le test de bout en bout). */

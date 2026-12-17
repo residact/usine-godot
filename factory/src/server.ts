@@ -7,6 +7,7 @@ import express, { type NextFunction, type Request, type Response } from "express
 import type { Factory } from "./factory.ts";
 import type { Hub } from "./hub.ts";
 import { playGame } from "./play.ts";
+import { assetAt, assetHistory, listAssets } from "./assets.ts";
 import type { Run } from "./state.ts";
 import { FACTORY_STATUSES, STATUSES, type Ticket, type TicketPatch } from "./tickets.ts";
 import { readView, watchView } from "./views.ts";
@@ -233,6 +234,62 @@ export function createServer(hub: Hub) {
     streams.add(send);
     req.on("close", () => streams.delete(send));
   });
+
+  // --------------------------------------------------------------- mesures
+  app.get("/api/metrics", wrap(() => F().metricsView()));
+
+  // --------------------------------------------------------------- assets du jeu (lecture)
+  app.get("/api/assets", wrap(() => ({ assets: listAssets(F().m, F().m.tickets.prefix), ateliers: F().listAteliers() })));
+  app.get(
+    "/api/assets/history",
+    wrap((req) => ({ history: assetHistory(F().m, String(req.query.path ?? ""), F().m.tickets.prefix) })),
+  );
+  app.get(
+    "/api/assets/file",
+    wrap((req, res) => {
+      const path = String(req.query.path ?? "");
+      const data = assetAt(F().m, path, String(req.query.rev ?? ""));
+      const type = TYPES[extname(path).toLowerCase()] ?? "application/octet-stream";
+      res.type(type).send(data);
+    }),
+  );
+
+  // --------------------------------------------------------------- atelier d'assets
+  app.get("/api/ateliers", wrap(() => ({ ateliers: F().listAteliers() })));
+  app.get("/api/ateliers/:id", wrap((req) => F().getAtelier(String(req.params.id))));
+  app.post(
+    "/api/ateliers",
+    wrap(async (req, res) => {
+      const b = body(req);
+      const str = (v: unknown) => (typeof v === "string" ? v : "");
+      const a = await F().createAtelier({
+        titre: str(b.titre), description: str(b.description), kind: str(b.kind) || "modele",
+        cible: str(b.cible) || null, usage: str(b.usage),
+        images: Array.isArray(b.images) ? b.images.filter((x): x is string => typeof x === "string") : [],
+      });
+      res.status(201);
+      return a;
+    }),
+  );
+  app.post(
+    "/api/ateliers/:id/message",
+    wrap(async (req) => {
+      const b = body(req);
+      const images = Array.isArray(b.images) ? b.images.filter((x): x is string => typeof x === "string") : [];
+      const text = typeof b.text === "string" ? b.text.trim() : "";
+      if (!text && !images.length) throw new HttpError(400, "Message vide");
+      await F().messageAtelier(String(req.params.id), text, images);
+      return F().getAtelier(String(req.params.id));
+    }),
+  );
+  app.post(
+    "/api/ateliers/:id/valider",
+    wrap(async (req) => {
+      const b = body(req);
+      return F().validerAtelier(String(req.params.id), typeof b.version === "number" ? b.version : null, typeof b.note === "string" && b.note.trim() ? b.note.trim() : null);
+    }),
+  );
+  app.post("/api/ateliers/:id/abandonner", wrap(async (req) => F().abandonnerAtelier(String(req.params.id))));
 
   // --------------------------------------------------------------- personnel (modèles, réflexion, limites)
   app.get("/api/staff", wrap(() => F().staffView()));
@@ -497,11 +554,11 @@ export function createServer(hub: Hub) {
 
   // --------------------------------------------------------------- fichiers
   const roots = () =>
-    ["docs", "assets_utilisateur", ".cache/shots", ".cache/assets", F().m.factory.data, F().m.factory.worktrees]
+    ["docs", "assets_utilisateur", "game", ".cache/shots", ".cache/assets", F().m.factory.data, F().m.factory.worktrees]
       .map((p) => resolve(F().m.root, p))
       .filter(existsSync)
       .map((p) => realpathSync(p));
-  const TYPES: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif", ".svg": "image/svg+xml", ".glb": "model/gltf-binary", ".ogg": "audio/ogg", ".wav": "audio/wav", ".mp3": "audio/mpeg", ".log": "text/plain; charset=utf-8", ".md": "text/markdown; charset=utf-8", ".txt": "text/plain; charset=utf-8", ".json": "application/json" };
+  const TYPES: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif", ".svg": "image/svg+xml", ".glb": "model/gltf-binary", ".ogg": "audio/ogg", ".wav": "audio/wav", ".mp3": "audio/mpeg", ".log": "text/plain; charset=utf-8", ".md": "text/markdown; charset=utf-8", ".txt": "text/plain; charset=utf-8", ".json": "application/json", ".gltf": "model/gltf+json", ".gdshader": "text/plain; charset=utf-8", ".sculta": "text/plain; charset=utf-8", ".tres": "text/plain; charset=utf-8" };
 
   app.get(
     "/api/files",

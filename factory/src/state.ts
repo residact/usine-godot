@@ -85,7 +85,7 @@ export const Milestones = defineDoc<{ items: Record<string, MilestoneGate> }>({
 });
 
 /** Conversations d'agents connues de l'usine, pour l'affichage (rôle, titre, ticket). */
-export type AgentInfo = { conversationId: number; role: "concepteur" | "pilote" | "ouvrier" | "relecteur"; title: string; ticketId: string | null };
+export type AgentInfo = { conversationId: number; role: "concepteur" | "pilote" | "ouvrier" | "relecteur" | "atelier"; title: string; ticketId: string | null };
 
 export const Agents = defineDoc<{ items: Record<string, AgentInfo> }>({
   kind: "usine.agents",
@@ -93,4 +93,16 @@ export const Agents = defineDoc<{ items: Record<string, AgentInfo> }>({
   scope: "session",
   checkpointWhen,
   initial: () => ({ items: {} }),
+});
+
+/** Mesures d'inférence par rôle (durée des requêtes au modèle et jetons), accumulées par un hook de génération. */
+export type InferenceStat = { requests: number; ms: number; input: number; output: number; cacheRead: number; errors: number };
+export type Metrics = { since: number; byRole: Record<string, InferenceStat>; byDay: Record<string, InferenceStat> };
+
+export const MetricsDoc = defineDoc<Metrics>({
+  kind: "usine.mesures",
+  version: 1,
+  scope: "session",
+  checkpointWhen,
+  initial: () => ({ since: Date.now(), byRole: {}, byDay: {} }),
 });
