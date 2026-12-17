@@ -17,12 +17,13 @@ import { Git } from "./git.ts";
 import { applyLocalModels, createLocalModels, type ModelStatus, PROVIDER, probeModels } from "./llm.ts";
 import type { MutableModels } from "@earendil-works/pi-ai/models";
 import YAML from "yaml";
-import type { Manifest, ReviewerDef, Role, Thinking } from "./manifest.ts";
+import { type Manifest, type MilestoneDef, type ReviewerDef, type Role, roleMaxTokens, type Thinking } from "./manifest.ts";
 import {
   type AgentInfo, Agents, FactorySettings, type InferenceStat, type Metrics, MetricsDoc, type MilestoneGate, Milestones, type ReviewResult, type Run, type RunPhase, Runs,
   type Settings, Timeline, type TimelineEvent,
 } from "./state.ts";
 import { FACTORY_STATUSES, type Ticket, type TicketStore } from "./tickets.ts";
+import { pendingHumanChecks, renderSheet, replaceSheet, type Scenario, sheetItems, sheetProblems, uncovered } from "./fiche.ts";
 import { readinessProblems, renderBody, type ToolHost, type Verdict, type WorkerReport } from "./tools.ts";
 import { fill, minutes, run, sleep, tail } from "./util.ts";
 import { sumUsage } from "./views.ts";
@@ -55,6 +56,7 @@ export class Factory extends EventEmitter {
   private timeline: TimelineEvent[] = [];
   private settings!: Settings;
   private milestones = new Map<string, MilestoneGate>();
+  private sheetAsked = new Set<string>();
   private driving = new Set<string>();
   private mainLock = new Mutex();
   private timer?: NodeJS.Timeout;
@@ -87,6 +89,11 @@ export class Factory extends EventEmitter {
       currentMilestone: () => this.currentMilestone() ?? this.m.tickets.milestones.find((x) => this.milestones.get(x.id)?.status !== "valide")?.id ?? null,
       pilotBoard: (cid) => (cid === this.settings.pilotConversationId ? this.pilotBoard() : undefined),
       recordInference: (cid, ms, usage, error) => this.recordInference(cid, ms, usage, error),
+      writeMilestoneSheet: (jalon, scenarios) => this.writeMilestoneSheet(jalon, scenarios),
+      maxTokensFor: (cid) => {
+        const r = this.roleOf(cid);
+        return r ? roleMaxTokens(this.m, r) : undefined;
+      },
       proposeVersion: (cid, a, cwd) => this.proposeVersion(cid, a, cwd),
     };
     const chost: ConceptionHost = {
@@ -253,6 +260,8 @@ export class Factory extends EventEmitter {
         role,
         model: m.models.roles[role].model,
         thinking: m.models.roles[role].thinking,
+        maxTokens: roleMaxTokens(m, role),
+        maxTokensOwn: m.models.roles[role].maxTokens ?? null,
         conversations: count(role),
       })),
       specialites: Object.entries(m.agents.specialites).map(([type, sp]) => ({ type, thinking: sp.thinking ?? null })),
@@ -271,7 +280,7 @@ export class Factory extends EventEmitter {
    * durables (pilote, concepteur). Les ouvriers et relecteurs prennent le réglage à leur prochaine conversation.
    */
   async updateStaff(p: {
-    roles?: Partial<Record<Role, { model?: string; thinking?: Thinking }>>;
+    roles?: Partial<Record<Role, { model?: string; thinking?: Thinking; maxTokens?: number | null }>>;
     contextWindow?: number; maxTokens?: number; pilotCompactAt?: number;
     parallel?: number; maxAttempts?: number; workerTimeoutMin?: number; reviewerTimeoutMin?: number;
   }) {
@@ -283,7 +292,7 @@ export class Factory extends EventEmitter {
       return n;
     };
     // Tout est vérifié avant d'appliquer quoi que ce soit : une valeur refusée ne laisse rien à moitié changé.
-    const roles = Object.entries(p.roles ?? {}) as [Role, { model?: string; thinking?: Thinking }][];
+    const roles = Object.entries(p.roles ?? {}) as [Role, { model?: string; thinking?: Thinking; maxTokens?: number | null }][];
     for (const [role, r] of roles) {
       if (!m.models.roles[role]) throw new Error(`Rôle inconnu : ${role}`);
       if (r.model !== undefined && !String(r.model).trim()) throw new Error(`${role} : modèle vide`);
@@ -292,6 +301,16 @@ export class Factory extends EventEmitter {
     const win = p.contextWindow !== undefined ? int(p.contextWindow, 8192, 4_194_304, "fenêtre de contexte") : m.models.contextWindow;
     const out = p.maxTokens !== undefined ? int(p.maxTokens, 1024, 262_144, "jetons de réponse") : m.models.maxTokens;
     if (out * 2 > win) throw new Error("Les jetons de réponse doivent tenir au moins deux fois dans la fenêtre de contexte.");
+    // Plafond par rôle : un nombre le fixe, null le rend au réglage global.
+    const roleMax = new Map<Role, number | null>();
+    for (const [role, r] of roles) {
+      if (r.maxTokens === undefined) continue;
+      roleMax.set(role, r.maxTokens === null ? null : int(r.maxTokens, 1024, 262_144, `jetons de réponse (${role})`));
+    }
+    for (const role of Object.keys(m.models.roles) as Role[]) {
+      const own = roleMax.has(role) ? roleMax.get(role) : m.models.roles[role].maxTokens;
+      if (own != null && own * 2 > win) throw new Error(`${role} : les jetons de réponse doivent tenir au moins deux fois dans la fenêtre de contexte.`);
+    }
     const compactAt = p.pilotCompactAt !== undefined ? int(p.pilotCompactAt, 16_384, 4_194_304, "seuil de résumé du pilote") : undefined;
     const attempts = p.maxAttempts !== undefined ? int(p.maxAttempts, 1, 10, "tentatives") : undefined;
     const wTimeout = p.workerTimeoutMin !== undefined ? int(p.workerTimeoutMin, 5, 480, "délai ouvrier") : undefined;
@@ -300,8 +319,17 @@ export class Factory extends EventEmitter {
 
     const doc = YAML.parseDocument(readFileSync(m.file, "utf8"));
     for (const [role, r] of roles) {
+      // Un rôle absent du fichier (concepteur qui reprend le pilote) doit garder un modèle une fois écrit.
+      if (!doc.hasIn(["models", "roles", role])) doc.setIn(["models", "roles", role, "model"], m.models.roles[role].model);
       if (r.model !== undefined) doc.setIn(["models", "roles", role, "model"], (m.models.roles[role].model = r.model.trim()));
       if (r.thinking !== undefined) doc.setIn(["models", "roles", role, "thinking"], (m.models.roles[role].thinking = r.thinking));
+      if (roleMax.has(role)) {
+        const v = roleMax.get(role)!;
+        if (v === null) {
+          doc.deleteIn(["models", "roles", role, "max_tokens"]);
+          delete m.models.roles[role].maxTokens;
+        } else doc.setIn(["models", "roles", role, "max_tokens"], (m.models.roles[role].maxTokens = v));
+      }
     }
     if (p.contextWindow !== undefined) doc.setIn(["models", "context_window"], (m.models.contextWindow = win));
     if (p.maxTokens !== undefined) doc.setIn(["models", "max_tokens"], (m.models.maxTokens = out));
@@ -331,6 +359,14 @@ export class Factory extends EventEmitter {
   }
 
   // ================================================================ mesures
+
+  /** Rôle de modèle d'une conversation : l'atelier travaille avec le réglage des ouvriers. */
+  private roleOf(cid: number): Role | undefined {
+    if (cid === this.settings.pilotConversationId) return "pilote";
+    if (cid === this.project.conceptionConversationId) return "concepteur";
+    const r = this.agents.get(cid)?.role;
+    return r === "atelier" ? "ouvrier" : (r as Role | undefined);
+  }
 
   private recordInference(cid: number, ms: number, usage: { input?: number; output?: number; cacheRead?: number } | undefined, error: boolean) {
     const role = this.agents.get(cid)?.role ?? (cid === this.settings.pilotConversationId ? "pilote" : "autre");
@@ -1084,6 +1120,15 @@ export class Factory extends EventEmitter {
           await this.saveMilestone({ ...gate, status: "valide" });
           this.event(null, "jalon", "ok", `jalon ${ms.id} validé par l'humain`);
           await this.askPlan(ms.id);
+        } else if (t) {
+          // La fiche suit le jalon : un correctif livré pendant le test devient un point, et le pilote le couvre.
+          this.refreshSheet(ms, gate);
+          const { criteres, livres } = sheetItems(ms, this.tickets.list());
+          if (!gate.sheet) await this.askSheet(ms.id, t.id, null);
+          else {
+            const missing = uncovered([...criteres, ...livres], gate.sheet.scenarios).map((x) => x.id);
+            if (missing.length) await this.askSheet(ms.id, t.id, missing);
+          }
         }
         continue;
       }
@@ -1100,21 +1145,123 @@ export class Factory extends EventEmitter {
       const t = this.tickets.create(
         {
           title: `Test humain ${ms.id} : ${ms.title}`, type: "test_humain", status: "test_humain", milestone: ms.id, assignee: "humain",
-          body: `## À tester\nLe pilote complète le journal : résumé du jalon en 5 lignes et liste de choses précises à essayer.\n\n## Objectif\n${ms.objectif ?? ms.title}\n\n## Critères de sortie\n${(ms.sortie ?? []).map((c) => `- [ ] ${c}`).join("\n") || "- [ ] voir docs/conception/11-jalons.md"}\n`,
+          body: renderSheet(ms, this.tickets.list(), this.validatedBefore(ms.id), undefined),  // ticket pas encore créé : aucun à exclure
         },
         "usine",
       );
       await this.saveMilestone({ ...gate, status: "test_humain", ticketId: t.id });
       this.event(t.id, "jalon", "ok", `jalon ${ms.id} terminé : test humain ${t.id}`);
-      await this.tellPilot(
-        `jalon:${ms.id}`,
-        `Le jalon ${ms.id} (${ms.title}) est terminé : ${work.length} tickets. Fais la vérification de fin de jalon :\n` +
-          `1. Relis les critères de sortie de ${ms.id} (docs/conception/11-jalons.md) : pour chacun, dis comment il est vérifié (test, capture, ou à essayer par l'humain).\n` +
-          `2. Regarde les captures des scénarios standard (read sur les PNG de .cache/shots/, ou demande-les dans un ticket si un scénario manque).\n` +
-          `3. Ajoute au journal de ${t.id} (commenter_ticket) un résumé du jalon en 5 lignes, puis la liste des choses précises que l'humain doit essayer (touches, endroits, valeurs attendues).\n` +
-          `4. Si un défaut est visible, crée un ticket correctif du jalon ${ms.id}.`,
+      await this.askSheet(ms.id, t.id, null);
+    }
+  }
+
+  /** Jalons validés avant celui-ci (dans l'ordre de usine.yaml) : leurs critères entrent dans la non-régression. */
+  private validatedBefore(id: string) {
+    const order = this.m.tickets.milestones;
+    return order.slice(0, Math.max(0, order.findIndex((x) => x.id === id))).filter((x) => this.milestones.get(x.id)?.status === "valide");
+  }
+
+  /** Demande au pilote la fiche de test d'un jalon (ou de la compléter : missing liste ce qui n'a pas de scénario). */
+  private async askSheet(msId: string, ticketId: string, missing: string[] | null) {
+    const ms = this.m.tickets.milestones.find((x) => x.id === msId)!;
+    const { criteres, livres } = sheetItems(ms, this.tickets.list());
+    // Appelé à chaque tour de l'ordonnanceur : une demande n'est envoyée qu'une fois (le requestId la rend aussi idempotente).
+    const rid = missing ? `fiche:${msId}:${missing.join(",")}` : `fiche:${msId}:initiale`;
+    if (this.sheetAsked.has(rid)) return;
+    this.sheetAsked.add(rid);
+    if (missing) {
+      return this.tellPilot(
+        rid,
+        `La fiche de test de ${msId} (${ticketId}) n'est plus complète : ${missing.join(", ")} n'ont pas de scénario (nouveaux tickets livrés). ` +
+          `Lis ces tickets, puis réécris la fiche entière avec rediger_fiche_test (garde les scénarios existants, ajoute ceux qui manquent).`,
       );
     }
+    return this.tellPilot(
+      rid,
+      `Le jalon ${msId} (${ms.title}) est terminé. L'humain le validera avec la fiche de test de ${ticketId}, qui doit être exhaustive :\n` +
+        `1. Lis les critères de sortie (docs/conception/11-jalons.md) et les ${livres.length} tickets livrés visibles en jeu (lister_tickets jalon=${msId}, lire_ticket).\n` +
+        `2. Regarde les captures des scénarios standard (read sur les PNG de .cache/shots/). Si un défaut est visible, crée un correctif du jalon ${msId}.\n` +
+        `3. Écris la fiche avec rediger_fiche_test : des scénarios à jouer, chacun avec ses étapes précises (touches, endroit, ordre des gestes), ` +
+        `le résultat attendu (ce qu'on voit, valeurs de l'ATH) et les éléments qu'il couvre. Les ${criteres.length} critères (${criteres.map((c) => c.id).join(", ") || "aucun"}) ` +
+        `et les ${livres.length} tickets (${livres.map((l) => l.id).join(", ") || "aucun"}) doivent tous être couverts : l'outil refuse sinon et dit ce qui manque.\n` +
+        `4. Ajoute au journal de ${ticketId} (commenter_ticket) un résumé du jalon en 5 lignes.`,
+    );
+  }
+
+  /** Outil du pilote : vérifie la couverture puis publie la fiche dans le ticket de test du jalon. */
+  private async writeMilestoneSheet(jalon: string, scenarios: Scenario[]): Promise<string> {
+    const ms = this.m.tickets.milestones.find((x) => x.id === jalon);
+    if (!ms) throw new Error(`Jalon inconnu : ${jalon}`);
+    const gate = this.milestones.get(jalon);
+    if (gate?.status !== "test_humain" || !gate.ticketId) throw new Error(`Le jalon ${jalon} n'attend pas de test humain (statut ${gate?.status ?? "a_venir"}).`);
+    const { criteres, livres } = sheetItems(ms, this.tickets.list());
+    const clean = scenarios.map((s) => ({ couvre: [...new Set(s.couvre.map((c) => c.trim().toUpperCase()))], etapes: s.etapes.trim(), attendu: s.attendu.trim() }));
+    const problems = sheetProblems([...criteres, ...livres], clean);
+    if (problems.length) throw new Error(`Fiche refusée, rien n'est publié :\n- ${problems.join("\n- ")}`);
+    const next = { ...gate, sheet: { scenarios: clean, at: new Date().toISOString() } };
+    await this.saveMilestone(next);
+    this.refreshSheet(ms, next);
+    this.event(gate.ticketId, "jalon", "ok", `fiche de test ${jalon} : ${clean.length} scénarios, ${criteres.length} critères, ${livres.length} tickets`);
+    return `Fiche publiée dans ${gate.ticketId} : ${clean.length} scénarios couvrant ${criteres.length} critères et ${livres.length} tickets livrés.`;
+  }
+
+  /** Réécrit la fiche du ticket de test si son contenu a changé (nouveau ticket livré, scénarios réécrits). */
+  private refreshSheet(ms: MilestoneDef, gate: MilestoneGate) {
+    const t = gate.ticketId ? this.tickets.get(gate.ticketId) : undefined;
+    if (!t || t.status === "termine") return;
+    const body = replaceSheet(t.body, renderSheet(ms, this.tickets.list(), this.validatedBefore(ms.id), gate.sheet, t.id));
+    if (body !== t.body) this.tickets.update(t.id, { body }, "usine");
+  }
+
+  /** Validation d'un jalon : les validations humaines qu'il englobe passent avec lui. */
+  private async validateFolded(t: Ticket) {
+    const gate = t.milestone ? this.milestones.get(t.milestone) : undefined;
+    if (!gate || gate.ticketId !== t.id) return;
+    for (const x of pendingHumanChecks(gate.id, this.tickets.list(), t.id)) {
+      await this.action(x.id, "valider", `validé avec le jalon ${gate.id} (${t.id})`);
+    }
+  }
+
+  /** État de la validation d'un jalon pour l'interface : ticket de test, fiche, ce qui bloque le bouton. */
+  milestoneValidation(id: string) {
+    const gate = this.milestones.get(id);
+    if (gate?.status !== "test_humain" || !gate.ticketId) return null;
+    const t = this.tickets.get(gate.ticketId);
+    let blocker: string | null = null;
+    try { if (t) this.checkMilestoneValidation(t); } catch (e) { blocker = e instanceof Error ? e.message : String(e); }
+    const ms = this.m.tickets.milestones.find((x) => x.id === id)!;
+    const { criteres, livres } = sheetItems(ms, this.tickets.list());
+    return {
+      ticketId: gate.ticketId,
+      sheet: gate.sheet ? { scenarios: gate.sheet.scenarios.length, at: gate.sheet.at } : null,
+      criteres: criteres.length,
+      livres: livres.length,
+      missing: gate.sheet ? uncovered([...criteres, ...livres], gate.sheet.scenarios).map((x) => x.id) : null,
+      folded: pendingHumanChecks(id, this.tickets.list(), gate.ticketId).map((x) => x.id),
+      canValidate: !blocker,
+      blocker,
+    };
+  }
+
+  /** Bouton « Valider le jalon » (arbre, ticket) : valide le ticket de test du jalon. */
+  async validateMilestone(id: string, note?: string) {
+    const gate = this.milestones.get(id);
+    if (gate?.status !== "test_humain" || !gate.ticketId) throw new Error(`Le jalon ${id} n'attend pas de validation (statut ${gate?.status ?? "a_venir"}).`);
+    await this.action(gate.ticketId, "valider", note ?? `jalon ${id} validé`);
+    return this.milestones.get(id);
+  }
+
+  /** Un jalon ne passe que sur une fiche complète, et sans travail en cours dans le jalon. */
+  private checkMilestoneValidation(t: Ticket) {
+    const gate = t.milestone ? this.milestones.get(t.milestone) : undefined;
+    if (!gate || gate.ticketId !== t.id) return;
+    const ms = this.m.tickets.milestones.find((x) => x.id === gate.id)!;
+    const open = this.tickets.list().filter((x) => x.milestone === ms.id && !NOT_WORK.includes(x.type) && !["termine", "abandonne", "brouillon"].includes(x.status));
+    if (open.length) throw new Error(`Jalon ${ms.id} : ${open.length} ticket(s) encore en cours (${open.map((x) => x.id).join(", ")}). Valide quand ils sont livrés et couverts par la fiche.`);
+    if (!gate.sheet) throw new Error(`Jalon ${ms.id} : la fiche de test n'est pas encore rédigée par le pilote.`);
+    const { criteres, livres } = sheetItems(ms, this.tickets.list());
+    const missing = uncovered([...criteres, ...livres], gate.sheet.scenarios);
+    if (missing.length) throw new Error(`Jalon ${ms.id} : la fiche ne couvre pas encore ${missing.map((x) => x.id).join(", ")}.`);
   }
 
   /** Après la validation d'un jalon : le pilote planifie le suivant (une seule fois par jalon). */
@@ -1577,7 +1724,9 @@ export class Factory extends EventEmitter {
         return;
       case "valider":
         if (t.status !== "test_humain") throw new Error("Seul un ticket « test humain » se valide.");
+        this.checkMilestoneValidation(t);
         this.tickets.update(t.id, { status: "termine", assignee: null }, "humain", note ?? "validé");
+        await this.validateFolded(t);
         if (t.type !== "test_humain" && this.m.factory.autoMerge === false) {
           await this.mainLock.lock(async () => {
             await this.git.commitTickets(`tickets : ${t.id} validé`);

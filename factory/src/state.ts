@@ -78,7 +78,11 @@ export const FactorySettings = defineDoc<Settings>({
   initial: () => ({ paused: false, parallel: null, pilotConversationId: null, controlConversationId: null }),
 });
 
-export type MilestoneGate = { id: string; status: "a_venir" | "en_cours" | "test_humain" | "valide"; ticketId: string | null };
+export type MilestoneGate = {
+  id: string; status: "a_venir" | "en_cours" | "test_humain" | "valide"; ticketId: string | null;
+  /** Scénarios de la fiche de test, écrits par le pilote (rediger_fiche_test) et vérifiés par le code. */
+  sheet?: { scenarios: { couvre: string[]; etapes: string; attendu: string }[]; at: string };
+};
 
 export const Milestones = defineDoc<{ items: Record<string, MilestoneGate> }>({
   kind: "usine.milestones",

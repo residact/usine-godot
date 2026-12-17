@@ -12,7 +12,11 @@ export const ROLES: Role[] = ["concepteur", "pilote", "ouvrier", "relecteur"];
 /** Dossier de l'usine (le dépôt qui contient factory/, template/, vendor/, .bin/…). */
 export const USINE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 
-export interface RoleModel { model: string; thinking: Thinking }
+/** maxTokens : plafond de jetons de réponse propre au rôle ; absent, celui de models.max_tokens. */
+export interface RoleModel { model: string; thinking: Thinking; maxTokens?: number }
+
+/** Jetons de réponse d'un rôle : son réglage, sinon le réglage global. */
+export const roleMaxTokens = (m: Manifest, role: Role) => m.models.roles[role].maxTokens ?? m.models.maxTokens;
 export interface TicketType { id: string; label: string; description: string }
 export interface MilestoneDef { id: string; title: string; objectif?: string; sortie?: string[] }
 export interface GateDef { id: string; label: string; run: string; timeout_s: number; when?: "captures"; produces?: string }
@@ -97,7 +101,9 @@ export function loadManifest(file: string, usine = USINE_ROOT): Manifest {
     need(r, `models.roles.${role}`);
     const thinking = (r.thinking ?? "medium") as Thinking;
     if (!THINKING.includes(thinking)) throw new ManifestError(`usine.yaml : réflexion inconnue pour ${role} : ${thinking}`);
-    return { model: need(r.model, `models.roles.${role}.model`), thinking };
+    const max = r.max_tokens !== undefined ? Number(r.max_tokens) : undefined;
+    if (max !== undefined && (!Number.isInteger(max) || max < 1024)) throw new ManifestError(`usine.yaml : models.roles.${role}.max_tokens invalide`);
+    return { model: need(r.model, `models.roles.${role}.model`), thinking, ...(max !== undefined ? { maxTokens: max } : {}) };
   };
 
   const reviewers: ReviewerDef[] = arr<Record<string, unknown>>(raw.agents?.relecteurs, "agents.relecteurs").map((r, i) => ({

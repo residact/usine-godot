@@ -33,6 +33,8 @@ export function createLocalModels(m: Manifest): MutableModels {
 /** (Re)déclare les modèles d'après le manifeste : appelé aussi quand l'humain change le personnel (modèles, limites). */
 export function applyLocalModels(models: MutableModels, m: Manifest) {
   const ids = [...new Set(Object.values(m.models.roles).map((r) => r.model))];
+  // Le plafond déclaré est le plus grand des rôles : chaque requête est ensuite réduite au plafond de son rôle (hook).
+  const maxTokens = Math.max(m.models.maxTokens, ...Object.values(m.models.roles).map((r) => r.maxTokens ?? 0));
   const chat: Model<"openai-completions">[] = ids.map((id) => ({
     id,
     name: `${id} (local)`,
@@ -43,7 +45,7 @@ export function applyLocalModels(models: MutableModels, m: Manifest) {
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     reasoning: true,
     contextWindow: m.models.contextWindow,
-    maxTokens: m.models.maxTokens,
+    maxTokens,
     compat: {
       supportsStore: false,
       supportsDeveloperRole: false,

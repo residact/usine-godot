@@ -28,6 +28,10 @@ export interface ToolHost {
   /** Une requête au modèle s'est terminée : durée et jetons (mesures de l'usine). */
   /** Atelier d'assets : une version proposée par l'agent (voir atelier.ts). */
   proposeVersion?(conversationId: number, a: { fichier: string; source?: string; apercu?: string; note: string }, cwd: string): Promise<string>;
+  /** Fiche de test de fin de jalon : le code vérifie qu'elle couvre tout, puis la publie dans le ticket de test. */
+  writeMilestoneSheet?(jalon: string, scenarios: { couvre: string[]; etapes: string; attendu: string }[]): Promise<string>;
+  /** Plafond de jetons de réponse du rôle de cette conversation (undefined : celui du modèle). */
+  maxTokensFor?(conversationId: number): number | undefined;
   recordInference?(conversationId: number, ms: number, usage: { input?: number; output?: number; cacheRead?: number } | undefined, error: boolean): void;
 }
 
@@ -389,5 +393,25 @@ export function pilotTools(host: ToolHost) {
     },
   });
 
-  return [lister, lire, creer, modifier, commenter, demander];
+  const fiche = defineTool({
+    name: "rediger_fiche_test",
+    description:
+      "Écrit (ou réécrit en entier) la fiche de test d'un jalon terminé. Chaque scénario dit quoi faire en jeu (touches, endroit, ordre des gestes) " +
+      "et ce qu'on doit voir (valeurs de l'ATH, effets) ; « couvre » liste les éléments de la fiche qu'il vérifie : critères de sortie (C1, C2…) " +
+      "et tickets livrés (T-xxxx). Refusée tant qu'un élément n'est couvert par aucun scénario : la réponse dit lesquels.",
+    parameters: obj({
+      jalon: str(),
+      scenarios: arr(obj({ couvre: arr(str()), etapes: str(), attendu: str() })),
+    }),
+    execute: async (a) => {
+      if (!host.writeMilestoneSheet) return fail("Fiche de test indisponible.");
+      try {
+        return text(await host.writeMilestoneSheet(a.jalon, a.scenarios));
+      } catch (e) {
+        return fail(e instanceof Error ? e.message : String(e));
+      }
+    },
+  });
+
+  return [lister, lire, creer, modifier, commenter, demander, fiche];
 }

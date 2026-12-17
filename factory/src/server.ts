@@ -116,7 +116,7 @@ export function createServer(hub: Hub) {
       const gate = F().milestoneGates().get(ms.id);
       const done = work.filter((t) => t.status === "termine").length;
       const status = gate?.status ?? (work.length && done === work.length ? "valide" : work.some((t) => t.status !== "brouillon") ? "en_cours" : "a_venir");
-      return { id: ms.id, title: ms.title, total: work.length, done, status };
+      return { id: ms.id, title: ms.title, total: work.length, done, status, validation: F().milestoneValidation(ms.id) };
     });
   };
 
@@ -480,6 +480,20 @@ export function createServer(hub: Hub) {
       const b = body(req);
       await F().action(String(req.params.id), String(b.action ?? ""), typeof b.note === "string" && b.note.trim() ? b.note.trim() : null);
       return ticketDto(F().tickets.require(String(req.params.id)));
+    }),
+  );
+
+  // Bouton « Valider le jalon » : valide son ticket de test et les validations humaines qu'il englobe.
+  app.post(
+    "/api/milestones/:id/valider",
+    wrap(async (req) => {
+      const b = body(req);
+      try {
+        await F().validateMilestone(String(req.params.id), typeof b.note === "string" && b.note.trim() ? b.note.trim() : undefined);
+      } catch (e) {
+        throw new HttpError(409, e instanceof Error ? e.message : String(e));
+      }
+      return milestones().find((x) => x.id === req.params.id);
     }),
   );
 

@@ -82,7 +82,17 @@ interface ReviewResult {
   summary: string | null;
 }
 
-interface Milestone { id: string; title: string; total: number; done: number; status: "a_venir" | "en_cours" | "test_humain" | "valide" }
+interface Milestone {
+  id: string; title: string; total: number; done: number; status: "a_venir" | "en_cours" | "test_humain" | "valide";
+  // Seulement en test humain : fiche de test exhaustive (critères de sortie Cn, tickets livrés visibles, non-régression,
+  // scénarios du pilote vérifiés par le code) et ce qui empêche de valider.
+  validation: null | {
+    ticketId: string; sheet: { scenarios: number; at: string } | null; criteres: number; livres: number;
+    missing: string[] | null;   // éléments sans scénario (null : fiche pas encore rédigée)
+    folded: string[];           // autres tickets test_humain du jalon, validés avec lui
+    canValidate: boolean; blocker: string | null;
+  };
+}
 
 interface FactoryState {
   paused: boolean;
@@ -190,8 +200,9 @@ interface ConversationMessage {
 | POST | `/api/ateliers/:id/message` | `{ text, images?: string[] }` | `Atelier`. Retour de l'humain à l'agent (images jointes au message du modèle) |
 | POST | `/api/ateliers/:id/valider` | `{ version?: number (défaut : la dernière), note? }` | `Atelier` (statut `valide`, `ticketId`). La version est commitée dans `assets_utilisateur/atelier/<id>-<nom>/` et un ticket « asset » (brouillon, label `atelier`) part au pilote pour l'intégrer au jeu |
 | POST | `/api/ateliers/:id/abandonner` | — | `Atelier` (statut `abandonne`) |
-| GET | `/api/staff` | — | `Staff` : `{ endpoint, available: string[] (modèles servis), modelOk, vision, contextWindow, maxTokens, pilotCompactAt, keepRecentTokens, parallel, maxAttempts, workerTimeoutMin, reviewerTimeoutMin, roles: { role: "pilote"\|"concepteur"\|"ouvrier"\|"relecteur", model, thinking, conversations }[], specialites: { type, thinking }[], reviewers: { id, label }[], usage: { pilote: {input,output}, concepteur: {input,output}, ouvriers: {input,output} (ouvriers + relecteurs, somme des runs), runs } }` |
-| PUT | `/api/staff` | sous-ensemble de `{ roles: { [role]: { model?, thinking? } }, contextWindow?, maxTokens?, pilotCompactAt?, parallel?, maxAttempts?, workerTimeoutMin?, reviewerTimeoutMin? }` | `Staff`. Tout est validé avant d'appliquer (400 sinon) ; écrit `usine.yaml` (commentaires gardés) et le commite ; reconfigure pilote et concepteur tout de suite, ouvriers et relecteurs à leur prochaine conversation. `thinking` ∈ off, minimal, low, medium, high, xhigh ; `maxTokens × 2 ≤ contextWindow` |
+| GET | `/api/staff` | — | `Staff` : `{ endpoint, available: string[] (modèles servis), modelOk, vision, contextWindow, maxTokens, pilotCompactAt, keepRecentTokens, parallel, maxAttempts, workerTimeoutMin, reviewerTimeoutMin, roles: { role: "pilote"\|"concepteur"\|"ouvrier"\|"relecteur", model, thinking, maxTokens (plafond de réponse effectif), maxTokensOwn (réglage propre au rôle, null : le global), conversations }[], specialites: { type, thinking }[], reviewers: { id, label }[], usage: { pilote: {input,output}, concepteur: {input,output}, ouvriers: {input,output} (ouvriers + relecteurs, somme des runs), runs } }` |
+| PUT | `/api/staff` | sous-ensemble de `{ roles: { [role]: { model?, thinking?, maxTokens?: number \| null } }, contextWindow?, maxTokens?, pilotCompactAt?, parallel?, maxAttempts?, workerTimeoutMin?, reviewerTimeoutMin? }` | `Staff`. Tout est validé avant d'appliquer (400 sinon) ; écrit `usine.yaml` (commentaires gardés) et le commite ; reconfigure pilote et concepteur tout de suite, ouvriers et relecteurs à leur prochaine conversation. `thinking` ∈ off, minimal, low, medium, high, xhigh ; `maxTokens × 2 ≤ contextWindow` (global et par rôle) ; `roles[r].maxTokens: null` rend le rôle au réglage global. Le plafond du rôle est appliqué à chaque requête au modèle (pilote, concepteur, ouvrier — atelier compris —, relecteur) |
+| POST | `/api/milestones/:id/valider` | `{ note? }` | Le jalon (comme dans `state.milestones`). Valide le ticket de test du jalon et les validations humaines qu'il englobe ; 409 `{ error }` si la fiche n'est pas complète ou si un ticket du jalon est encore en cours |
 | GET | `/api/config` | — | sans projet ouvert : `{ project: null, projects: Projects, … listes vides }` ; sinon `{ project: { slug, name, description, phase }, projects, statuses: {id,label,color}[], types: {id,label}[], reviewers: {id,label,description}[], milestones: {id,title}[], links: {label,url}[] }` |
 | GET | `/api/state` | — | `{ project: { slug, name, description, dir, phase } \| null, projects: Projects, conception: ConceptionView \| null, factory: FactoryState \| null, tickets: Ticket[], runs: RunSummary[], milestones: Milestone[], timeline: TimelineEvent[] }` (runs : actifs + 50 derniers ; timeline : 200 derniers) |
 | GET | `/api/stream` | — | SSE. `event: state` → même objet que `/api/state` (au plus toutes les 500 ms quand quelque chose change, et toutes les 15 s sinon) ; `event: timeline` → un `TimelineEvent` |

@@ -9,7 +9,7 @@ import { createBashTool, createCodingTools } from "@earendil-works/pi-durable/to
 import { PROVIDER } from "./llm.ts";
 import { conceptionTools, type ConceptionHost } from "./conception.ts";
 import { atelierTools } from "./atelier.ts";
-import { type Manifest, resolveAsset, type ReviewerDef, type Role, type Thinking } from "./manifest.ts";
+import { type Manifest, resolveAsset, type ReviewerDef, type Role, roleMaxTokens, type Thinking } from "./manifest.ts";
 import { Skills } from "./skills.ts";
 import { godotTools } from "./toolpacks/godot.ts";
 import { McpBridge } from "./toolpacks/mcp.ts";
@@ -86,9 +86,14 @@ export async function createAgentKit(m: Manifest, host: ToolHost, chost: Concept
     name: "usine-mesures",
     hooks: [
       hook(GenerationTask, {
-        beforeProviderRequest: (_req, api) => {
+        beforeProviderRequest: (req, api) => {
           if (!started.has(String(api.taskId))) started.set(String(api.taskId), Date.now());
-          return undefined;
+          // Plafond de réponse du rôle de la conversation (pilote, concepteur, ouvrier, relecteur).
+          const max = host.maxTokensFor?.(api.conversationId as unknown as number);
+          const body = req.payload as Record<string, unknown> | null;
+          if (!max || req.model.api !== "openai-completions" || !body || typeof body !== "object") return undefined;
+          const field = "max_completion_tokens" in body ? "max_completion_tokens" : "max_tokens";
+          return { payload: { ...body, [field]: max } };
         },
         afterResponse: (msg, api) => {
           const key = String(api.taskId);
@@ -106,7 +111,7 @@ export async function createAgentKit(m: Manifest, host: ToolHost, chost: Concept
   const registry = createRegistry();
   for (const e of extensions) registry.install(e);
 
-  const PILOT_TICKET_TOOLS = ["lister_tickets", "lire_ticket", "creer_ticket", "modifier_ticket", "commenter_ticket", "demander_humain"];
+  const PILOT_TICKET_TOOLS = ["lister_tickets", "lire_ticket", "creer_ticket", "modifier_ticket", "commenter_ticket", "demander_humain", "rediger_fiche_test"];
   /** Traduit les noms de usine.yaml en outils réels. */
   const expand = (names: string[]): ToolRegistration[] => {
     const out = new Set<string>();
@@ -167,7 +172,7 @@ export async function createAgentKit(m: Manifest, host: ToolHost, chost: Concept
     const limit = Math.min(m.models.pilotCompactAt ?? 131_072, Math.floor(win * 0.85));
     return {
       enabled: true,
-      reserveTokens: Math.max(win - limit, m.models.maxTokens + 8192),
+      reserveTokens: Math.max(win - limit, roleMaxTokens(m, "pilote") + 8192),
       keepRecentTokens: Math.min(40_000, Math.floor(limit / 3)),
       backgroundTokens: Math.min(24_576, Math.floor(limit / 5)),
     };
