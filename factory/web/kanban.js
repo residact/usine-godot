@@ -2,6 +2,7 @@
 import { api, store } from "./api.js";
 import { h, clear, fill, toast, phaseBar, typeLabel, phaseNotice, PHASE_LABELS, IN_FACTORY } from "./ui.js";
 import { openNewTicket } from "./ticketform.js";
+import { icon } from "./icons.js";
 
 export function mountKanban(root, { query }) {
   const cfg = store.config;
@@ -18,6 +19,7 @@ export function mountKanban(root, { query }) {
     options.map(([v, l]) => h("option", { value: v }, l)));
 
   const toolbar = h("div.toolbar",
+    h("h2", { style: { marginRight: "6px" } }, "Tickets"),
     h("div.filters",
       select("Jalon", "m", [["", "Tous les jalons"], ...cfg.milestones.map((m) => [m.id, `${m.id} · ${m.title}`])]),
       select("Type", "t", [["", "Tous les types"], ...cfg.types.map((t) => [t.id, t.label])]),
@@ -29,7 +31,7 @@ export function mountKanban(root, { query }) {
     ),
     count,
     h("span.spacer"),
-    h("button.btn.primary", { onclick: () => openNewTicket() }, "Nouveau ticket"),
+    h("button.btn.primary", { onclick: () => openNewTicket() }, icon("plus", 14), "Nouveau ticket"),
   );
   const notice = h("div.kanban-notice");
   let noticePhase;
@@ -38,7 +40,7 @@ export function mountKanban(root, { query }) {
   function renderNotice() {
     if (store.phase === noticePhase) return;
     noticePhase = store.phase;
-    fill(notice, phaseNotice(noticePhase));
+    fill(notice, phaseNotice(noticePhase, store.state.conception?.cycle ?? 1));
   }
 
   function setF(k, v) {

@@ -3,6 +3,7 @@ import { api, store } from "./api.js";
 import { h, clear, fill, md, toast, modal, confirmBox, statusPill, fmtAgo, fmtDateTime, splitList, splitLines, splitComma, IN_FACTORY } from "./ui.js";
 import { renderRuns, renderDiff, renderAgents, renderHistory } from "./runs.js";
 import { mountTestSheet } from "./testsheet.js";
+import { icon } from "./icons.js";
 
 const TABS = [["runs", "Runs"], ["diff", "Diff"], ["agents", "Agents"], ["history", "Historique"]];
 
@@ -32,7 +33,7 @@ export function mountTicket(root, id, onClose) {
   load();
 
   function closeBtn() {
-    return h("button.btn.ghost", { onclick: onClose, title: "Fermer (Échap)" }, "Fermer");
+    return h("button.icon-btn", { type: "button", onclick: onClose, title: "Fermer (Échap)" }, icon("x", 18));
   }
 
   async function load() {

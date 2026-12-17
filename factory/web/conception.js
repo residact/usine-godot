@@ -2,7 +2,9 @@
 // document de conception (sections, jalons, ce qui manque), validation humaine.
 import { api, store, fileUrl } from "./api.js";
 import { conversationComponent } from "./conversation.js";
-import { h, clear, fill, md, toast, det, confirmBox, lightbox, fmtDateTime, projectPhaseBadge, IN_DESIGN } from "./ui.js";
+import { h, clear, fill, md, toast, det, confirmBox, lightbox, fmtDateTime, projectPhaseBadge, gatePill, IN_DESIGN } from "./ui.js";
+import { continueCard, cyclesList, cycleOf } from "./continue.js";
+import { icon } from "./icons.js";
 
 const CATEGORIES = {
   modele_3d: "Modèle 3D", texture: "Texture", materiau: "Matériau", effet: "Effet", son: "Son", musique: "Musique",
@@ -86,12 +88,12 @@ export function mountConception(root) {
   function render() {
     const c = cv();
     if (!c) { fill(banner, h("div.empty", "Pas de conception pour ce projet.")); return; }
-    zone("head", [store.state.project?.name, c.phase], renderHead);
-    zone("banner", [c.phase, c.rejections, c.submittedAt, c.approvedAt, c.architectureTicket], renderBanner);
+    zone("head", [store.state.project?.name, c.phase, c.cycle], renderHead);
+    zone("banner", [c.phase, c.rejections, c.submittedAt, c.approvedAt, c.architectureTicket, c.cycle, c.cycles], renderBanner);
     zone("questions", [c.phase, c.questions?.askedAt ?? null], renderQuestions);
     zone("assets", [c.phase, c.assets], () => renderAssets());
     zone("composer", [editable(), c.phase], renderComposer);
-    zone("doc", [c.phase, c.sections, c.jalons, c.problemes, c.references, c.fichiers], renderDoc);
+    zone("doc", [c.phase, c.sections, c.jalons, c.problemes, c.references, c.fichiers, c.lockedMilestones, c.cycle, store.state.milestones], renderDoc);
     if (c.conversationId !== convId) mountConv(c.conversationId);
   }
 
@@ -99,9 +101,12 @@ export function mountConception(root) {
 
   function renderHead() {
     const c = cv();
+    const cyc = cycleOf(c);
     fill(head, h("h2", "Conception"), projectPhaseBadge(c.phase),
+      cyc > 1 || c.cycles?.length ? h("span.badge.accent", icon("cycle", 12), `cycle ${cyc}`) : null,
       h("span.muted", editable()
-        ? "Le concepteur t'interroge et écrit le document de conception section par section."
+        ? cyc > 1 ? "Le concepteur prépare la suite du jeu ; la production continue sur les jalons ouverts."
+          : "Le concepteur t'interroge et écrit le document de conception section par section."
         : "Conception approuvée : consultation seule."));
   }
 
@@ -134,7 +139,7 @@ export function mountConception(root) {
           approve.disabled = reject.disabled = false;
         }
       }
-      fill(banner, h("section.cc-approval",
+      fill(banner, cycleNote(c), h("section.cc-approval",
         h("div.cc-approval-head", h("strong", "La conception est prête à être relue"),
           c.submittedAt ? h("span.muted.small", `soumise le ${fmtDateTime(c.submittedAt)}`) : null),
         h("p.muted", "Relis les sections du document à droite, puis approuve-la ou refuse-la avec une note. Écrire au concepteur la repasse aussi en conception."),
@@ -144,14 +149,28 @@ export function mountConception(root) {
       return;
     }
     if (c.phase === "conception") {
-      fill(banner, c.rejections.length ? h("div.cc-info", rejectionsList(c, "Refus précédents, que le concepteur doit corriger")) : null);
+      fill(banner, cycleNote(c), c.rejections.length ? h("div.cc-info", rejectionsList(c, "Refus précédents, que le concepteur doit corriger")) : null);
       return;
     }
     fill(banner, h("div.note.cc-readonly",
-      `Conception approuvée${c.approvedAt ? ` le ${fmtDateTime(c.approvedAt)}` : ""}. `,
+      `Conception${cycleOf(c) > 1 ? ` du cycle ${cycleOf(c)}` : ""} approuvée${c.approvedAt ? ` le ${fmtDateTime(c.approvedAt)}` : ""}. `,
       c.phase === "architecture" ? "L'architecture est en cours. " : "Le jeu est en production. ",
       c.architectureTicket ? ["Ticket d'architecture : ", h("a.link", { href: `#/ticket/${c.architectureTicket}` }, c.architectureTicket)] : null,
-      c.rejections.length ? rejectionsList(c) : null));
+      c.rejections.length ? rejectionsList(c) : null),
+      c.phase === "production" ? continueCard() : null);
+  }
+
+  /** Bandeau d'un cycle de suite : l'intention de l'humain et ce qui est figé. */
+  function cycleNote(c) {
+    const cyc = cycleOf(c);
+    if (cyc < 2) return null;
+    const cur = (c.cycles || []).find((x) => x.n === cyc);
+    const locked = c.lockedMilestones || [];
+    return h("div.note.cc-cycle-note",
+      h("strong", `Cycle ${cyc} : suite du jeu. `),
+      cur?.intent ? ["Ton intention : « ", cur.intent, " ». "] : null,
+      locked.length ? `Jalons figés (déjà commencés ou validés) : ${locked.join(", ")}. ` : "",
+      "La production continue pendant ce temps.");
   }
 
   /* ----- Formulaire de questions ----- */
@@ -429,13 +448,8 @@ export function mountConception(root) {
         c.problemes.length
           ? h("ul.cc-problems", c.problemes.map((p) => h("li", p)))
           : h("div.muted.small", "Rien : le concepteur peut soumettre la conception.")) : null,
-      h("section.cc-doc-block",
-        h("h3", "Jalons ", h("span.muted", String(c.jalons.length))),
-        c.jalons.length ? h("div.cc-jalons", c.jalons.map((j) => h("div.cc-jalon",
-          h("div.ms-head", h("strong", j.id), h("span", j.title)),
-          j.objectif ? h("div.small", j.objectif) : null,
-          j.sortie?.length ? h("ul.cc-sortie", j.sortie.map((x) => h("li", x))) : h("div.small.warn-text", "Critères de sortie manquants"))))
-          : h("div.muted.small", "Pas encore de jalons.")),
+      jalonsBlock(c),
+      c.cycles?.length ? h("section.cc-doc-block", h("h3", "Cycles de conception ", h("span.muted", String(c.cycles.length))), cyclesList(c)) : null,
       h("section.cc-doc-block",
         h("h3", "Documents de référence ", h("span.muted", String(c.references.length))),
         c.references.length ? h("ul.cc-links", c.references.map((f) => {
@@ -446,6 +460,26 @@ export function mountConception(root) {
         h("h3", "Fichiers fournis ", h("span.muted", String(c.fichiers.length))),
         c.fichiers.length ? filesList(c.fichiers.map((f) => under("assets_utilisateur", f)), null) : h("div.muted.small", "Aucun fichier envoyé.")));
     renderViewer();
+  }
+
+  function jalonsBlock(c) {
+    const locked = new Set(c.lockedMilestones || []);
+    const cyc = cycleOf(c);
+    const gates = new Map((store.state.milestones || []).map((m) => [m.id, m.status]));
+    return h("section.cc-doc-block",
+      h("h3", "Jalons ", h("span.muted", String(c.jalons.length)),
+        cyc > 1 && locked.size ? h("span.muted", `· ${locked.size} figé${locked.size > 1 ? "s" : ""}`) : null),
+      cyc > 1 && locked.size ? h("div.muted.small", "Les jalons figés sont déjà commencés ou validés : le concepteur ne peut plus les modifier, seulement ajouter la suite.") : null,
+      c.jalons.length ? h("div.cc-jalons", c.jalons.map((j) => {
+        const isLocked = locked.has(j.id);
+        const fresh = cyc > 1 && !isLocked && IN_DESIGN.includes(c.phase);
+        return h("div.cc-jalon" + (isLocked ? ".locked" : "") + (fresh ? ".fresh" : ""),
+          h("div.ms-head", h("strong", j.id), h("span.ms-title", j.title), h("span.spacer"),
+            isLocked ? h("span.badge.locked", icon("lock", 11), "figé") : fresh ? h("span.badge.accent", `cycle ${cyc}`) : null,
+            gates.has(j.id) ? gatePill(gates.get(j.id)) : null),
+          j.objectif ? h("div.small", j.objectif) : null,
+          j.sortie?.length ? h("ul.cc-sortie", j.sortie.map((x) => h("li", x))) : h("div.small.warn-text", "Critères de sortie manquants"));
+      })) : h("div.muted.small", "Pas encore de jalons."));
   }
 
   function select(id) {

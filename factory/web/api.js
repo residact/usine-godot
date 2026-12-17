@@ -1,6 +1,12 @@
 // Accès à l'API de l'usine et flux temps réel (SSE).
 
-export class ApiError extends Error {}
+export class ApiError extends Error {
+  constructor(message, status = 0) { super(message); this.status = status; }
+}
+
+/** Route absente du serveur (usine lancée avant cette version de l'interface). */
+export const isMissingRoute = (e) => e instanceof ApiError && e.status === 404 && (e.message === "Erreur 404" || /route/i.test(e.message));
+export const RESTART_HINT = "disponible après le redémarrage de l'usine";
 
 async function req(method, path, body) {
   const opts = { method, headers: {} };
@@ -17,7 +23,7 @@ async function req(method, path, body) {
   }
   const ct = res.headers.get("content-type") || "";
   const data = ct.includes("json") ? await res.json().catch(() => null) : await res.text();
-  if (!res.ok) throw new ApiError((data && data.error) || `Erreur ${res.status}`);
+  if (!res.ok) throw new ApiError((data && data.error) || `Erreur ${res.status}`, res.status);
   return data;
 }
 
@@ -41,7 +47,7 @@ export const api = {
     try {
       return await req("POST", "/api/game/play");
     } catch (e) {
-      if (!(e instanceof ApiError) || e.message !== "Erreur 404") throw e;
+      if (!isMissingRoute(e)) throw e;
       return req("POST", "http://127.0.0.1:4801/play");
     }
   },
@@ -54,6 +60,11 @@ export const api = {
   conceptionMessage: (text) => req("POST", "/api/conception/message", { text }),
   approveConception: (note) => req("POST", "/api/conception/approve", note ? { note } : {}),
   rejectConception: (note) => req("POST", "/api/conception/reject", { note }),
+  /** Ouvre un nouveau cycle de conception (seulement en production). */
+  continueConception: (intent) => req("POST", "/api/conception/continue", { intent }),
+  /** Personnel : modèles, réflexion, limites. PUT n'envoie que ce qui change. */
+  staff: () => req("GET", "/api/staff"),
+  putStaff: (patch) => req("PUT", "/api/staff", patch),
   /** Envoie un fichier brut (corps = le fichier) ; renvoie { path } relatif au dépôt du jeu. */
   /** kind : « asset » (fichier du jeu, commité) ou « piece » (pièce jointe de retour, hors git). */
   upload: async (file, kind = "asset") => {
@@ -66,7 +77,7 @@ export const api = {
       throw new ApiError("Serveur injoignable");
     }
     const data = await res.json().catch(() => null);
-    if (!res.ok) throw new ApiError((data && data.error) || `Erreur ${res.status}`);
+    if (!res.ok) throw new ApiError((data && data.error) || `Erreur ${res.status}`, res.status);
     return data;
   },
   /** Texte d'un fichier du projet (Markdown d'une section…). */
@@ -75,7 +86,7 @@ export const api = {
     try { res = await fetch(fileUrl(path)); } catch { throw new ApiError("Serveur injoignable"); }
     if (!res.ok) {
       const data = await res.json().catch(() => null);
-      throw new ApiError((data && data.error) || `Erreur ${res.status}`);
+      throw new ApiError((data && data.error) || `Erreur ${res.status}`, res.status);
     }
     return res.text();
   },

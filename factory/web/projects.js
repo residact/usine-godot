@@ -148,6 +148,7 @@ export function mountWelcome(root) {
   let sig = "";
   root.append(h("div.welcome",
     h("div.welcome-head",
+      h("div.eyebrow", "Usine à jeux"),
       h("h2", "Aucun jeu ouvert"),
       h("p.muted", "L'usine travaille sur un jeu à la fois. Ouvre un jeu existant ou crée-en un : la conception commence par un entretien avec le concepteur.")),
     h("div.welcome-grid",

@@ -81,7 +81,7 @@ Aucune.
 
 type Any = any; // maquette : on reste souple
 
-let seq = 15;
+let seq = 21;
 const T = (n: number, title: string, status: string, type: string, ms: string | null, labels: string[], extra: Partial<Any> = {}): Any => ({
   id: `T-${String(n).padStart(4, "0")}`, title, status, type, priority: 2, milestone: ms, labels, depends: [], files: [],
   parent: null, thinking: null, captures: [], attempts: 0, assignee: null,
@@ -99,18 +99,27 @@ const tickets: Any[] = [
     body: "## Contexte\n\nFin du jalon J1. Lancer le jeu et survoler la planète.\n\n## Critères d'acceptation\n\n- [ ] Le relief est continu entre les faces du cube.\n- [ ] L'atmosphère est visible depuis l'orbite.\n- [ ] 60 images/s au sol.\n" }),
   T(6, "Shader d'atmosphère : diffusion de Rayleigh", "revue", "shader", "J1", ["rendu", "atmosphère"], { attempts: 1, priority: 1, thinking: "high",
     files: ["game/shaders/atmosphere.gdshader", "game/scripts/planet/atmosphere.gd", "game/tests/planet/test_atmosphere.gd"], captures: ["tools/capture/atmo_orbite.json"] }),
-  T(7, "Vol newtonien : poussée, inertie et gravité de la planète", "en_cours", "code", "J2", ["physique", "vol"], { attempts: 1, priority: 1, depends: ["T-0002"],
+  T(7, "Vol newtonien : poussée, inertie et gravité de la planète", "en_cours", "code", "J2", ["physique", "vol"], { attempts: 1, priority: 1, depends: ["T-0002"], parent: "T-0016",
     files: ["game/scripts/flight/ship_controller.gd", "game/scripts/flight/thrusters.gd", "game/tests/flight/"],
     body: body("Le vaisseau doit obéir à la mécanique newtonienne : aucune friction dans le vide, la gravité de `PlanetBody` s'applique.",
       "- `Z`/`S` : poussée avant/arrière, `Q`/`D` : latéral, `Espace`/`Ctrl` : vertical.\n- Sans poussée, la vitesse est conservée (au frottement atmosphérique près).\n- La gravité suit `gravity_at()` à chaque pas physique.") }),
-  T(8, "Freinage assisté selon le vecteur vitesse", "pret", "code", "J2", ["vol"], { depends: ["T-0007"], files: ["game/scripts/flight/brake_assist.gd"] }),
-  T(9, "HUD de vol : vitesse, altitude, vitesse verticale", "pret", "code", "J2", ["hud"], { priority: 3, files: ["game/ui/hud/"] }),
+  T(8, "Freinage assisté selon le vecteur vitesse", "pret", "code", "J2", ["vol"], { depends: ["T-0007"], parent: "T-0016", files: ["game/scripts/flight/brake_assist.gd"] }),
+  T(9, "HUD de vol : vitesse, altitude, vitesse verticale", "pret", "code", "J2", ["hud"], { priority: 3, parent: "T-0016", files: ["game/ui/hud/"] }),
   T(10, "Caméra orbitale lissée autour du vaisseau", "bloque", "code", "J3", ["caméra"], { attempts: 3, files: ["game/scripts/camera/orbit_camera.gd", "game/tests/camera/"] }),
   T(11, "Transition caméra cockpit / troisième personne", "brouillon", "code", "J3", ["caméra"], { depends: ["T-0010"] }),
   T(12, "Placer les trois planètes et leurs orbites", "brouillon", "code", "J4", ["système solaire"], { priority: 3 }),
   T(13, "Matériau de roche procédural (Material Maker)", "termine", "asset", "J1", ["matériaux"], { attempts: 1, files: ["game/materials/rock/"] }),
   T(14, "Planètes en voxels (Voxel Tools)", "abandonne", "code", "J1", ["relief"], { body: "Remplacé par Terrain3D (décision D-004)." }),
   T(15, "Drones de surface : comportement (LimboAI) et navigation (Recast)", "pret", "epic", "J4", ["ia", "drones"], { depends: ["T-0012"] }),
+  T(16, "Epic : vol newtonien complet (poussée, freinage, HUD)", "pret", "epic", "J2", ["vol"], { priority: 1,
+    body: "## Contexte\n\nRegroupe le vol du jalon J2 : contrôleur newtonien, freinage assisté, HUD.\n\n## Critères d'acceptation\n\n- [ ] Les trois tickets enfants sont terminés.\n" }),
+  T(17, "Arbre de comportement des drones (LimboAI)", "brouillon", "code", "J4", ["ia", "drones"], { parent: "T-0015" }),
+  T(18, "Navigation Recast sur le relief planétaire", "brouillon", "code", "J4", ["ia", "navigation"], { parent: "T-0015", depends: ["T-0017"] }),
+  T(19, "Architecture du jeu : fondations, contrats, plan", "termine", "architecture", null, ["architecture"], { attempts: 1, priority: 1, thinking: "high",
+    files: ["game/", "docs/architecture.md", "docs/plan.md"] }),
+  T(20, "Correctif : couture visible au pôle nord", "pret", "correctif", "J1", ["correctif", "relief"], { parent: "T-0005", priority: 1,
+    files: ["game/scripts/planet/terrain.gd", "game/tests/planet/test_terrain.gd"] }),
+  T(21, "Mettre à jour docs/plan.md après J1", "brouillon", "integration", null, ["docs"], { priority: 3 }),
 ];
 const byId = (id: string) => tickets.find((t) => t.id === id);
 
@@ -256,18 +265,22 @@ function computeTickets(b: Bundle) {
   }
 }
 
-function computed(): Any {
-  const b = active();
-  if (!b) return { project: null, projects: projectsView(), conception: null, factory: null, tickets: [], runs: [], milestones: [], timeline: [] };
-  computeTickets(b);
-  const { tickets, runs, factory, timeline } = b;
-  const milestones = b.milestones.map((m) => {
-    const ts = tickets.filter((t) => t.milestone === m.id && t.status !== "abandonne");
+function milestonesOf(b: Bundle) {
+  return b.milestones.map((m) => {
+    const ts = b.tickets.filter((t) => t.milestone === m.id && t.status !== "abandonne");
     const done = ts.filter((t) => t.status === "termine").length;
     const status = ts.length && done === ts.length ? "valide" : ts.some((t) => t.status === "test_humain") ? "test_humain"
       : ts.some((t) => t.status !== "brouillon" && t.status !== "pret") ? "en_cours" : "a_venir";
     return { ...m, total: ts.length, done, status };
   });
+}
+
+function computed(): Any {
+  const b = active();
+  if (!b) return { project: null, projects: projectsView(), conception: null, factory: null, tickets: [], runs: [], milestones: [], timeline: [] };
+  computeTickets(b);
+  const { tickets, runs, factory, timeline } = b;
+  const milestones = milestonesOf(b);
   return {
     project: projectInfo(b, true), projects: projectsView(), conception: conceptionView(b),
     factory, tickets, runs: runs.slice(-50), milestones, timeline: timeline.slice(-200),
@@ -392,7 +405,10 @@ type Bundle = {
   c: {
     conversationId: number | null; questions: Any | null; assets: Any[]; submittedAt: number | null; approvedAt: number | null;
     rejections: string[]; architectureTicket: string | null; jalons: Any[]; references: string[];
+    cycle: number; cycles: { n: number; intent: string; startedAt: number; approvedAt: number | null }[]; lockedMilestones: string[];
   };
+  /** Personnel (extrait de usine.yaml) : rôles, limites. */
+  staff: Any;
   /** Fichiers texte du dépôt (sections de conception, références) et fichiers envoyés (assets_utilisateur/). */
   files: Map<string, string>;
   uploads: Map<string, { type: string; data: Buffer }>;
@@ -438,7 +454,77 @@ function conceptionView(b: Bundle) {
     assets: b.c.assets, problemes: problemsOf(b), submittedAt: b.c.submittedAt, approvedAt: b.c.approvedAt, rejections: b.c.rejections,
     architectureTicket: b.c.architectureTicket, references: b.c.references,
     fichiers: stripDir("assets_utilisateur/", [...b.uploads.keys()]),
+    cycle: b.c.cycle, cycles: b.c.cycles, lockedMilestones: b.c.lockedMilestones,
   };
+}
+
+/* ---------- Personnel (GET/PUT /api/staff) ---------- */
+
+const THINKING = ["off", "minimal", "low", "medium", "high", "xhigh"];
+const STAFF_ROLES = ["pilote", "concepteur", "ouvrier", "relecteur"];
+const AVAILABLE = ["qwen4-35b-a3b", "qwen4-35b-a3b-vision", "qwen4-8b-instruct"];
+function newStaff(): Any {
+  return {
+    contextWindow: 131_072, maxTokens: 16_384, pilotCompactAt: 96_000, keepRecentTokens: 24_000,
+    maxAttempts: 3, workerTimeoutMin: 30, reviewerTimeoutMin: 12,
+    roles: { pilote: { model: "qwen4-35b-a3b", thinking: "medium" }, concepteur: { model: "qwen4-35b-a3b", thinking: "high" },
+      ouvrier: { model: "qwen4-35b-a3b", thinking: "medium" }, relecteur: { model: "qwen4-35b-a3b-vision", thinking: "low" } },
+  };
+}
+function staffView(b: Bundle): Any {
+  const st = b.staff;
+  const conv = (cid: number | null) => (cid != null ? conversations.get(cid) : null);
+  const pilot = conv(b.factory.pilot.conversationId);
+  const concepteur = conv(b.c.conversationId);
+  const runsIn = b.runs.reduce((a, r) => a + (r.tokens?.input || 0), 0);
+  const runsOut = b.runs.reduce((a, r) => a + (r.tokens?.output || 0), 0);
+  const reviews = b.runs.reduce((a, r) => a + (r.reviews?.length || 0), 0);
+  return {
+    endpoint: b.factory.model.url, available: AVAILABLE, modelOk: b.factory.model.ok, vision: true,
+    contextWindow: st.contextWindow, maxTokens: st.maxTokens, pilotCompactAt: st.pilotCompactAt, keepRecentTokens: st.keepRecentTokens,
+    parallel: b.factory.parallel, maxAttempts: st.maxAttempts, workerTimeoutMin: st.workerTimeoutMin, reviewerTimeoutMin: st.reviewerTimeoutMin,
+    roles: STAFF_ROLES.map((role) => ({ role, ...st.roles[role],
+      conversations: role === "pilote" ? 1 : role === "concepteur" ? (b.c.conversationId != null ? 1 : 0) : role === "ouvrier" ? b.runs.length : reviews })),
+    specialites: [{ type: "contrat", thinking: "high" }, { type: "shader", thinking: "high" }, { type: "asset", thinking: "low" }, { type: "correctif", thinking: "medium" }],
+    reviewers: config.reviewers.map((r) => ({ id: r.id, label: r.label })),
+    usage: {
+      pilote: pilot?.usage ?? { input: 0, output: 0 }, concepteur: concepteur?.usage ?? { input: 0, output: 0 },
+      ouvriers: { input: runsIn, output: runsOut }, runs: b.runs.length,
+    },
+  };
+}
+/** Valide tout le corps avant d'appliquer (comme le vrai serveur) ; renvoie un message d'erreur ou null. */
+function applyStaff(b: Bundle, body: Any): string | null {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return "Corps attendu : objet JSON";
+  const NUMS: Record<string, [number, number]> = {
+    contextWindow: [4096, 2_000_000], maxTokens: [256, 1_000_000], pilotCompactAt: [1024, 2_000_000],
+    parallel: [1, 8], maxAttempts: [1, 10], workerTimeoutMin: [1, 240], reviewerTimeoutMin: [1, 240],
+  };
+  for (const k of Object.keys(body)) if (k !== "roles" && !(k in NUMS)) return `Champ inconnu : ${k}`;
+  const next: Any = { ...b.staff, roles: Object.fromEntries(Object.entries(b.staff.roles).map(([k, v]) => [k, { ...(v as Any) }])), parallel: b.factory.parallel };
+  for (const [k, [lo, hi]] of Object.entries(NUMS)) {
+    if (!(k in body)) continue;
+    const v = body[k];
+    if (!Number.isInteger(v) || v < lo || v > hi) return `${k} : entier entre ${lo} et ${hi} attendu (reçu ${JSON.stringify(v)})`;
+    next[k] = v;
+  }
+  if (body.roles !== undefined) {
+    if (!body.roles || typeof body.roles !== "object") return "roles : objet { rôle: { model?, thinking? } } attendu";
+    for (const [role, v] of Object.entries(body.roles as Any)) {
+      if (!STAFF_ROLES.includes(role)) return `Rôle inconnu : ${role}`;
+      const x = v as Any;
+      if ("model" in x && (typeof x.model !== "string" || !x.model.trim())) return `${role} : modèle vide`;
+      if ("thinking" in x && !THINKING.includes(x.thinking)) return `${role} : réflexion « ${x.thinking} » inconnue (${THINKING.join(", ")})`;
+      Object.assign(next.roles[role], "model" in x ? { model: x.model.trim() } : {}, "thinking" in x ? { thinking: x.thinking } : {});
+    }
+  }
+  if (next.maxTokens * 2 > next.contextWindow) return `maxTokens × 2 (${next.maxTokens * 2}) doit rester ≤ contextWindow (${next.contextWindow})`;
+  if (next.pilotCompactAt > next.contextWindow - next.maxTokens) return `pilotCompactAt (${next.pilotCompactAt}) doit rester ≤ contextWindow − maxTokens (${next.contextWindow - next.maxTokens})`;
+  if (next.pilotCompactAt <= next.keepRecentTokens) return `pilotCompactAt doit dépasser keepRecentTokens (${next.keepRecentTokens})`;
+  b.factory.parallel = next.parallel;
+  delete next.parallel;
+  b.staff = next;
+  return null;
 }
 
 let nextCid = 500;
@@ -471,8 +557,9 @@ function newBundle(o: { slug: string; name: string; description: string; dir: st
   return {
     ...o, createdAt: o.createdAt ?? Date.now(), present: o.present ?? true,
     tickets: [], runs: [], factory: newFactory(pilot), timeline: [], milestones: [],
-    c: { conversationId: null, questions: null, assets: [], submittedAt: null, approvedAt: null, rejections: [], architectureTicket: null, jalons: [], references: [] },
-    files: new Map(), uploads: new Map(),
+    c: { conversationId: null, questions: null, assets: [], submittedAt: null, approvedAt: null, rejections: [], architectureTicket: null, jalons: [], references: [],
+      cycle: 1, cycles: [{ n: 1, intent: o.description || "Création du jeu", startedAt: o.createdAt ?? Date.now(), approvedAt: null }], lockedMilestones: [] },
+    files: new Map(), uploads: new Map(), staff: newStaff(),
   };
 }
 
@@ -483,12 +570,15 @@ const tp: Bundle = {
   tickets, runs, factory, timeline, milestones: TP_MILESTONES,
   c: {
     conversationId: 40, questions: null, submittedAt: NOW - 29 * 24 * 60 * MIN, approvedAt: NOW - 29 * 24 * 60 * MIN + 40 * MIN,
-    rejections: ["Le vol doit être newtonien dès J2, pas « arcade » : reprends la section Gameplay."], architectureTicket: "T-0001",
+    rejections: ["Le vol doit être newtonien dès J2, pas « arcade » : reprends la section Gameplay."], architectureTicket: "T-0019",
+    cycle: 1, lockedMilestones: [],
+    cycles: [{ n: 1, intent: "Création du jeu : exploration spatiale newtonienne de trois planètes.", startedAt: NOW - 30 * 24 * 60 * MIN, approvedAt: NOW - 29 * 24 * 60 * MIN + 40 * MIN }],
     jalons: TP_MILESTONES.map((m) => ({ ...m, objectif: `Livrer « ${m.title} » jouable.`, sortie: ["Scène de démonstration jouable", "Tests headless au vert"] })),
     references: ["notes-vision.md"],
     assets: [{ id: "vaisseau", categorie: "modele_3d", description: "Vaisseau du joueur, 12 m, silhouette massive", usage: "Vue troisième personne et cockpit", obligatoire: true, decision: "generer", fichiers: [], note: "Style industriel, pas de chrome" }],
   },
   files: new Map(), uploads: new Map([["assets_utilisateur/planete-ref.png", placeholderUpload("planete-ref.png")]]),
+  staff: newStaff(),
 };
 for (const [id, titre] of SECTIONS) tp.files.set(sectionPath(id), sectionText(tp, id, titre, `Section « ${titre} » de Trois Planètes, approuvée.`));
 tp.files.set("docs/reference/notes-vision.md", "# Notes de vision\n\nTrois planètes, une étoile, un vaisseau. Pas de friction dans le vide.\n");
@@ -644,12 +734,15 @@ app.post("/api/conception/upload", express.raw({ type: () => true, limit: "200mb
   const name = String(req.query.name ?? "");
   if (!name) return fail(res, 400, "?name=<nom du fichier> manquant");
   if (!Buffer.isBuffer(req.body) || !req.body.length) return fail(res, 400, "Fichier vide");
+  const kind = String(req.query.kind ?? "asset");
+  if (kind !== "asset" && kind !== "piece") return fail(res, 400, "kind : asset ou piece");
+  const dir = kind === "piece" ? ".usine/pieces" : "assets_utilisateur";
   const safe = name.split(/[\\/]/).pop()!.replace(/[^\w.\- ]+/g, "_").replace(/^\.+/, "") || "fichier";
   let file = safe;
-  for (let i = 2; b.uploads.has(`assets_utilisateur/${file}`); i++) file = safe.replace(/(\.[^.]*)?$/, `-${i}$1`);
-  const path = `assets_utilisateur/${file}`;
+  for (let i = 2; b.uploads.has(`${dir}/${file}`); i++) file = safe.replace(/(\.[^.]*)?$/, `-${i}$1`);
+  const path = `${dir}/${file}`;
   b.uploads.set(path, { type: String(req.headers["content-type"] || "application/octet-stream"), data: req.body });
-  addEvent(null, "assets", "info", `fichier reçu : ${path}`, b);
+  addEvent(null, "assets", "info", kind === "piece" ? `pièce jointe reçue (hors git) : ${path}` : `asset reçu et commité : ${path}`, b);
   changed();
   res.json({ path });
 });
@@ -662,7 +755,7 @@ app.use((req, res, next) => {
 const fail = (res: Response, code: number, error: string) => void res.status(code).json({ error });
 const NO_PROJECT = "Aucun projet ouvert : choisis ou crée un projet.";
 // Sans projet ouvert, tout ce qui porte sur un projet répond 409.
-const PROJECT_ROUTES = /^\/api\/(tickets|runs|conversations|conception|pilot|factory|files)(\/|$)/;
+const PROJECT_ROUTES = /^\/api\/(tickets|runs|conversations|conception|pilot|factory|files|staff|game)(\/|$)/;
 app.use((req, res, next) => {
   if (PROJECT_ROUTES.test(req.path) && !active()) return fail(res, 409, NO_PROJECT);
   next();
@@ -749,6 +842,11 @@ app.post("/api/conception/answers", (req, res) => {
   concepteurReply(b, "J'intègre les réponses et j'écris les sections qui manquent.",
     "Merci ! J'ai tout ce qu'il me faut : j'écris les sections manquantes et je complète les jalons.", () => {
       writeMissingSections(b);
+      if (b.c.cycle >= 2 && !b.c.jalons.some((j) => j.cycle === b.c.cycle)) {
+        const num = b.c.jalons.length;
+        b.c.jalons.push({ id: `J${num}`, title: "Suite : " + (b.c.cycles.at(-1)?.intent || "nouveau contenu").slice(0, 50), cycle: b.c.cycle,
+          objectif: "Le premier morceau de la suite, jouable.", sortie: ["Démonstration jouable de la nouveauté", "Tests headless au vert"] });
+      }
       maybeSubmit(b);
     });
   changed();
@@ -789,6 +887,42 @@ app.post("/api/conception/message", (req, res) => {
   changed();
   res.json(conceptionView(b));
 });
+app.post("/api/conception/continue", (req, res) => {
+  const b = B();
+  const intent = typeof req.body?.intent === "string" ? req.body.intent.trim() : "";
+  if (!intent) return fail(res, 400, "Dis ce que tu veux pour la suite du jeu (intent obligatoire).");
+  if (b.phase !== "production") return fail(res, 409, `Impossible en phase « ${b.phase} » : on ne continue un jeu qu'en production.`);
+  const locked = milestonesOf(b).filter((m) => m.status !== "a_venir").map((m) => m.id);
+  const n = (b.c.cycle || 1) + 1;
+  b.c.cycle = n;
+  b.c.cycles.push({ n, intent, startedAt: Date.now(), approvedAt: null });
+  b.c.lockedMilestones = locked;
+  b.phase = "conception"; b.c.submittedAt = null; b.c.questions = null;
+  addEvent(null, "conception", "ok", `Cycle ${n} ouvert : ${intent}`, b);
+  tellConcepteur(b, `[usine] Nouveau cycle de conception (${n}). L'humain veut : « ${intent} ».\nJalons figés : ${locked.join(", ") || "aucun"}. Ajoute la suite sans les modifier.`);
+  concepteurReply(b, "L'humain veut une suite : je regarde ce qui est figé et je pose les questions qui structurent le nouveau jalon.",
+    `Cycle ${n} : bien compris. Les jalons ${locked.join(", ") || "existants"} sont figés ; je propose la suite après deux questions.`, () => {
+      b.c.questions = {
+        intro: `Pour la suite : « ${intent} ».`, askedAt: Date.now(),
+        items: [
+          { id: "priorite", question: "Qu'est-ce qui doit être jouable en premier dans cette suite ?", type: "texte", options: null, recommande: null, aide: "Le premier nouveau jalon doit être jouable vite." },
+          { id: "ampleur", question: "Combien de nouveaux jalons ?", type: "choix", options: ["Un seul", "Deux", "Trois ou plus"], recommande: "Deux : un jouable vite, un de polissage.", aide: null },
+        ],
+      };
+    });
+  changed();
+  res.json(conceptionView(b));
+});
+app.get("/api/staff", (_q, res) => void res.json(staffView(B())));
+app.put("/api/staff", (req, res) => {
+  const b = B();
+  const err = applyStaff(b, req.body);
+  if (err) return fail(res, 400, err);
+  addEvent(null, "personnel", "info", `Personnel modifié : ${Object.keys(req.body).join(", ")} (usine.yaml commité)`, b);
+  changed();
+  res.json(staffView(b));
+});
+app.post("/api/game/play", (_q, res) => fail(res, 409, "[maquette] pas d'écran : le jeu ne se lance pas depuis la maquette"));
 app.post("/api/conception/:decision", (req, res) => {
   const b = B();
   const note = typeof req.body?.note === "string" && req.body.note.trim() ? req.body.note.trim() : null;
@@ -813,8 +947,13 @@ app.post("/api/conception/:decision", (req, res) => {
       });
   } else {
     b.phase = "architecture"; b.c.approvedAt = Date.now();
+    const cyc = b.c.cycles.find((x) => x.n === b.c.cycle);
+    if (cyc) cyc.approvedAt = Date.now();
+    const before = new Set(b.milestones.map((m) => m.id));
     b.milestones = b.c.jalons.map((j) => ({ id: j.id, title: j.title }));
-    const t = T(++seq, "Architecture du jeu : fondations, contrats, plan", "pret", "architecture", b.milestones[0]?.id ?? null, ["architecture"],
+    const firstNew = b.c.cycle >= 2 ? (b.milestones.find((m) => !before.has(m.id)) ?? null) : (b.milestones[0] ?? null);
+    b.c.lockedMilestones = [];
+    const t = T(++seq, b.c.cycle >= 2 ? `Architecture : mise à jour pour le cycle ${b.c.cycle}` : "Architecture du jeu : fondations, contrats, plan", "pret", "architecture", null, ["architecture"],
       { priority: 1, thinking: "high", assignee: "ouvrier", files: ["game/", "docs/architecture.md", "docs/plan.md", "skills/"], created: iso(Date.now()), updated: iso(Date.now()),
         body: `## Contexte\n\nConception approuvée${note ? ` (note : ${note})` : ""}. Poser les fondations du jeu.\n\n## Critères d'acceptation\n\n- [ ] docs/architecture.md\n- [ ] docs/plan.md\n` });
     b.tickets.push(t);
@@ -837,7 +976,7 @@ app.post("/api/conception/:decision", (req, res) => {
       b.factory.running = b.factory.running.filter((id: string) => id !== t.id);
       b.factory.metrics.done++;
       b.phase = "production";
-      const j1 = b.milestones[0]?.id ?? null;
+      const j1 = firstNew?.id ?? null;
       b.tickets.push(T(++seq, "Déplacement du personnage joueur", "pret", "code", j1, ["joueur"], { created: iso(Date.now()), updated: iso(Date.now()) }));
       b.tickets.push(T(++seq, "Scène de démonstration du premier jalon", "brouillon", "integration", j1, ["demo"], { created: iso(Date.now()), updated: iso(Date.now()) }));
       addEvent(t.id, "integration", "ok", "Architecture fusionnée : passage en production", b);

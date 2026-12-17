@@ -7,6 +7,9 @@ import { mountProjectSwitch, mountWelcome, onProjectSwitch, landingHash } from "
 import { mountDashboard } from "./dashboard.js";
 import { mountPilot, mountConversationView } from "./conversation.js";
 import { mountTicket } from "./ticket.js";
+import { mountTree } from "./arbre.js";
+import { mountStaff } from "./staff.js";
+import { icon } from "./icons.js";
 
 const main = document.getElementById("main");
 const drawer = document.getElementById("drawer");
@@ -16,7 +19,16 @@ let base = null;          // { key, view }
 let panel = null;         // { id, view }
 let lastBaseHash = "#/tickets";
 let projectSwitch = null;
-const TABS = ["conception", "tickets", "usine", "pilote", "conversation", "ticket"];
+const TABS = ["conception", "arbre", "tickets", "usine", "pilote", "personnel", "conversation", "ticket"];
+/** Onglets de la barre du haut : [clé, libellé, icône, infobulle]. */
+const NAV = [
+  ["conception", "Conception", "pen", "Entretien avec le concepteur, document de conception, cycles"],
+  ["arbre", "Arbre", "tree", "Vue en arbre du projet : jalons, epics, tickets"],
+  ["tickets", "Tickets", "kanban", "Kanban des tickets"],
+  ["pilote", "Pilote", "chat", "Conversation avec le pilote"],
+  ["usine", "Usine", "activity", "Tableau de bord de l'usine"],
+  ["personnel", "Personnel", "users", "Modèles, réflexion et limites des agents"],
+];
 
 function parseHash() {
   const raw = location.hash.replace(/^#\/?/, "");
@@ -30,6 +42,8 @@ function mountBase(name, arg, query) {
     case "conception": return mountConception(main);
     case "usine": return mountDashboard(main);
     case "pilote": return mountPilot(main);
+    case "arbre": return mountTree(main);
+    case "personnel": return mountStaff(main);
     case "conversation": return mountConversationView(main, arg);
     default: return mountKanban(main, { query });
   }
@@ -66,7 +80,7 @@ function route() {
       base?.view.unmount?.();
       clear(main);
       main.className = "view-" + baseName;
-      base = { key, view: mountBase(baseName, parts[1], ticketId ? new URLSearchParams() : query) };
+      base = { key, name: baseName, view: mountBase(baseName, parts[1], ticketId ? new URLSearchParams() : query) };
     }
   }
 
@@ -80,7 +94,7 @@ function route() {
     backdrop.hidden = false;
   } else closeDrawer();
 
-  const active = ticketId ? "tickets" : name;
+  const active = ticketId ? (base?.name || "tickets") : name;
   for (const a of document.querySelectorAll("#tabs a")) a.classList.toggle("active", a.dataset.tab === active);
 }
 
@@ -162,15 +176,41 @@ function renderTopbar() {
   conn.querySelector(".txt").textContent = store.connected ? "En direct" : "Reconnexion…";
 
   document.getElementById("play-btn").hidden = !state?.project;
+  renderTabCounts();
   const mini = clear(document.getElementById("factory-mini"));
   const f = state?.factory;
   if (!f) return;
+  // Sobre quand tout va bien ; les alertes (pause, modèle injoignable) prennent la place.
   append(mini, [
-    h("span.mini-item." + (f.paused ? "warn" : "ok"), f.paused ? "En pause" : "En marche"),
-    h("span.mini-item", `${f.running.length} / ${f.parallel} ouvriers`),
-    h("span.mini-item." + (f.model.ok ? "ok" : "err"), { title: f.model.error || f.model.url }, f.model.ok ? "Modèle joignable" : "Modèle injoignable"),
+    h("span.mini-item." + (f.paused ? "warn" : "ok"), { title: f.paused ? "Usine en pause" : "Usine en marche : ouvriers au travail / maximum" },
+      f.paused ? "En pause · " : "", h("span.mono", `${f.running.length}/${f.parallel}`), " ouvriers"),
+    f.model.ok ? null : h("span.mini-item.err", { title: f.model.error || f.model.url }, "Modèle injoignable"),
     f.pilot.busy ? h("span.mini-item.busy", "Pilote actif") : null,
   ]);
+}
+
+/** Onglets : construits une fois, puis seuls les compteurs (ce qui attend l'humain) changent. */
+function buildTabs() {
+  const nav = clear(document.getElementById("tabs"));
+  for (const [key, label, ico, title] of NAV) {
+    nav.append(h("a", { href: `#/${key}`, dataset: { tab: key }, title },
+      icon(ico, 15), h("span.tab-label", label), h("span.tab-count")));
+  }
+}
+function renderTabCounts() {
+  const st = store.state;
+  const c = st?.conception;
+  const counts = {
+    tickets: st?.tickets?.filter((t) => t.status === "test_humain").length || 0,
+    conception: c && (c.phase === "validation_conception" || (c.phase === "conception" && (c.questions || c.assets?.some((a) => a.decision === null)))) ? "!" : 0,
+  };
+  for (const a of document.querySelectorAll("#tabs a")) {
+    const n = counts[a.dataset.tab];
+    const el = a.querySelector(".tab-count");
+    if (!el) continue;
+    el.textContent = n ? String(n) : "";
+    el.title = a.dataset.tab === "tickets" && n ? `${n} ticket(s) en test humain` : n ? "Attend ta réponse" : "";
+  }
 }
 
 function renderLinks() {
@@ -206,7 +246,10 @@ async function boot() {
     return;
   }
   projectSwitch = mountProjectSwitch(document.getElementById("project-switch"));
-  document.getElementById("play-btn").addEventListener("click", playGame);
+  buildTabs();
+  const play = document.getElementById("play-btn");
+  play.prepend(icon("play", 13));
+  play.addEventListener("click", playGame);
   renderLinks();
   renderTopbar();
   store.on((kind, payload) => {

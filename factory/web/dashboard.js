@@ -1,9 +1,9 @@
 // Vue Usine : serveur de modèles, commandes, métriques, tickets actifs, jalons, fil d'événements.
 import { api, store } from "./api.js";
-import { h, fill, toast, phaseBar, fmtDur, fmtTokens, PHASE_LABELS, statusPill, phaseNotice } from "./ui.js";
+import { h, fill, toast, phaseBar, fmtDur, fmtTokens, PHASE_LABELS, statusPill, phaseNotice, gatePill, currentMilestone } from "./ui.js";
 import { timelineList, verdictBadge } from "./runs.js";
-
-const MS_STATUS = { a_venir: "à venir", en_cours: "en cours", test_humain: "test humain", valide: "validé" };
+import { openContinueModal, cycleOf } from "./continue.js";
+import { icon } from "./icons.js";
 const LEVELS = [["info", "Info"], ["ok", "Succès"], ["warn", "Alertes"], ["error", "Erreurs"]];
 
 export function mountDashboard(root) {
@@ -18,7 +18,9 @@ export function mountDashboard(root) {
     h("div.dash-top", sections.model, sections.control, sections.metrics),
     sections.running,
     h("div.dash-bottom", sections.milestones, sections.timeline));
-  root.append(h("div.dashboard", sections.notice, noFactory, grid));
+  root.append(h("div.dashboard",
+    h("div.view-head", { style: { padding: "0 0 2px" } }, h("h2", "Usine"), h("span.sub", "Serveur de modèles, ouvriers, métriques, jalons et événements en direct.")),
+    sections.notice, noFactory, grid));
 
   /** Ne re-rend une section que si ses données ont changé (évite de casser un clic en cours). */
   function section(name, data, fn) {
@@ -34,7 +36,7 @@ export function mountDashboard(root) {
   function render() {
     const { factory: f, tickets, milestones, timeline } = store.state;
     const phase = store.phase;
-    section("notice", phase, () => phaseNotice(phase));
+    section("notice", [phase, store.state.conception?.cycle], () => phaseNotice(phase, store.state.conception?.cycle ?? 1));
     noFactory.hidden = !!f;
     grid.hidden = !f;
     if (!f) return;
@@ -43,7 +45,7 @@ export function mountDashboard(root) {
     section("metrics", f.metrics, renderMetrics);
     const active = f.running.map((id) => tickets.find((t) => t.id === id)).filter(Boolean);
     section("running", active.map((t) => [t.id, t.title, t.status, t.run]), () => renderRunning(active));
-    section("milestones", milestones, renderMilestones);
+    section("milestones", [milestones, phase, cycleOf(store.state.conception)], () => renderMilestones(milestones));
     section("timeline", [timeline.length, timeline.at(-1)?.at, [...levels]], () => renderTimeline(timeline));
   }
 
@@ -123,13 +125,17 @@ export function mountDashboard(root) {
   }
 
   function renderMilestones(ms) {
+    const cur = currentMilestone(ms);
+    const prod = store.phase === "production";
     return [
-      h("h3", "Jalons"),
+      h("div.section-head", h("h3", "Jalons ", h("span.muted", `cycle ${cycleOf(store.state.conception)}`)), h("span.spacer"),
+        h("a.btn.small.ghost", { href: "#/arbre", title: "Vue en arbre du projet" }, icon("tree", 13), "Arbre"),
+        prod ? h("button.btn.small", { type: "button", onclick: openContinueModal, title: "Ouvrir un nouveau cycle de conception" }, icon("sparkles", 13), "Continuer le jeu") : null),
       ms.length ? h("div.milestones", ms.map((m) => {
         const pct = m.total ? Math.round((m.done / m.total) * 100) : 0;
-        return h("a.ms-row.ms-" + m.status, { href: `#/tickets?m=${encodeURIComponent(m.id)}` },
-          h("div.ms-head", h("strong", m.id), h("span", m.title), h("span.spacer"),
-            h("span.muted.small", `${m.done}/${m.total} · ${MS_STATUS[m.status] || m.status}`)),
+        return h("a.ms-row.ms-" + m.status + (cur?.id === m.id ? ".current" : ""), { href: `#/tickets?m=${encodeURIComponent(m.id)}` },
+          h("div.ms-head", h("strong", m.id), h("span.ms-title", { title: m.title }, m.title), h("span.spacer"),
+            h("span.mono.muted.small", `${m.done}/${m.total}`), gatePill(m.status)),
           h("div.ms-bar", h("div.ms-fill", { style: { width: pct + "%" } })));
       })) : h("div.empty", "Aucun jalon."),
     ];

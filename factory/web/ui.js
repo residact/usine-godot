@@ -1,5 +1,6 @@
 // Petits outils d'interface : création d'éléments, Markdown assaini, formats, toasts, modales.
 import { marked } from "/vendor/marked.esm.js";
+import { icon } from "./icons.js";
 
 export function h(tag, props, ...children) {
   const [name, ...classes] = tag.split(".");
@@ -113,8 +114,8 @@ export function fmtAgo(v) {
 export function fmtTokens(n) {
   if (n == null) return "—";
   if (n < 1000) return String(n);
-  if (n < 1_000_000) return (n / 1000).toFixed(n < 10_000 ? 1 : 0).replace(".", ",") + " k";
-  return (n / 1_000_000).toFixed(2).replace(".", ",") + " M";
+  if (n < 1_000_000) return (n / 1000).toFixed(n < 10_000 ? 1 : 0).replace(".", ",") + "\u202fk";
+  return (n / 1_000_000).toFixed(2).replace(".", ",") + "\u202fM";
 }
 export function splitList(s) {
   return String(s || "").split(/[,\s]+/).map((x) => x.trim()).filter(Boolean);
@@ -148,7 +149,12 @@ export function projectPhaseBadge(phase) {
 }
 
 /** Bandeau « les tickets partiront plus tard » (null en production). */
-export function phaseNotice(phase) {
+export function phaseNotice(phase, cycle = 1) {
+  if (IN_DESIGN.includes(phase) && cycle >= 2) {
+    return h("div.note.phase-note.cc-cycle-note",
+      `Cycle ${cycle} de conception en cours : la production continue sur les jalons ouverts ; les nouveaux jalons arriveront après l'approbation. `,
+      h("a.link", { href: "#/conception" }, "Aller à la conception"));
+  }
   if (IN_DESIGN.includes(phase)) {
     return h("div.note.phase-note",
       phase === "conception" ? "Conception en cours : " : "Conception soumise, elle attend ton approbation : ",
@@ -161,6 +167,50 @@ export function phaseNotice(phase) {
       h("a.link", { href: "#/conception" }, "Voir la conception"));
   }
   return null;
+}
+
+/* ---------- Domaine : jalons ---------- */
+
+export const MS_STATUS = { a_venir: "à venir", en_cours: "en cours", test_humain: "test humain", valide: "validé" };
+
+/** Pastille d'état de la porte d'un jalon. */
+export function gatePill(status) {
+  return h("span.gate.gate-" + (status || "a_venir"), MS_STATUS[status] || status || "à venir");
+}
+
+/** Jalon courant : le premier en cours ou en test humain, sinon le premier à venir. */
+export function currentMilestone(milestones) {
+  return milestones.find((m) => m.status === "en_cours" || m.status === "test_humain")
+    ?? milestones.find((m) => m.status === "a_venir") ?? null;
+}
+
+/**
+ * Barre segmentée : `parts` = [{ n, color, label? }] cumulés sur `total` ; au plus `max` cases
+ * (au-delà, chaque case représente plusieurs tickets et prend la couleur de la part majoritaire).
+ */
+export function segBar(parts, total, { max = 32, title = "" } = {}) {
+  const cells = Math.max(1, Math.min(total || 1, max));
+  const bar = h("div.segbar", { title });
+  if (!total) { for (let i = 0; i < Math.min(cells, 12); i++) bar.append(h("i")); bar.classList.add("none"); return bar; }
+  const bounds = [];
+  let acc = 0;
+  for (const p of parts) { acc += p.n; bounds.push([acc, p]); }
+  for (let i = 0; i < cells; i++) {
+    const mid = ((i + 0.5) / cells) * total;
+    const part = bounds.find(([b]) => mid < b)?.[1];
+    bar.append(h("i", part ? { style: { "--c": part.color }, class: "on" } : null));
+  }
+  return bar;
+}
+
+/** Tuile de statistique : grand chiffre et légende. */
+export function statTile(value, label, cls = "") {
+  return h("div.stat" + (cls ? "." + cls : ""), h("div.stat-value", value), h("div.stat-label", label));
+}
+
+/** Libellé de section en capitales espacées, avec un complément à droite. */
+export function sectionLabel(text, ...right) {
+  return h("div.section-label", h("span", text), right.length ? h("span.section-label-right", ...right) : null);
 }
 
 export function statusInfo(config, id) {
@@ -197,7 +247,7 @@ export function phaseBar(run, withLabels = false) {
 
 export function toast(message, kind = "info") {
   const host = document.getElementById("toasts");
-  const t = h("div.toast." + kind, message);
+  const t = h("div.toast." + kind, h("span.toast-dot"), h("span", message));
   host.append(t);
   setTimeout(() => t.classList.add("out"), kind === "error" ? 6000 : 3000);
   setTimeout(() => t.remove(), kind === "error" ? 6500 : 3500);
@@ -207,7 +257,7 @@ export function modal({ title, body, actions = [], wide = false }) {
   const close = () => { overlay.remove(); document.removeEventListener("keydown", onKey); };
   const onKey = (e) => { if (e.key === "Escape") { e.stopPropagation(); close(); } };
   const box = h("div.modal" + (wide ? ".wide" : ""),
-    h("div.modal-head", h("h2", title), h("button.btn.ghost", { onclick: close, title: "Fermer" }, "×")),
+    h("div.modal-head", h("h2", title), h("button.icon-btn", { onclick: close, title: "Fermer (Échap)", type: "button" }, icon("x", 18))),
     h("div.modal-body", body),
     h("div.modal-foot", actions.map((a) => h("button.btn" + (a.kind ? "." + a.kind : ""), {
       onclick: () => a.onClick(close), type: "button",

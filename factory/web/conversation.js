@@ -127,7 +127,7 @@ function summarizeOutput(text) {
 export function mountConversationView(root, cid) {
   const conv = conversationComponent(cid);
   root.append(h("div.conv-view",
-    h("div.toolbar", h("button.btn.ghost", { onclick: () => history.back() }, "Retour"), h("span.muted", `Conversation d'agent ${cid}`)),
+    h("div.view-head", h("button.btn.ghost.small", { onclick: () => history.back() }, "← Retour"), h("h2", "Conversation d'agent"), h("span.mono.muted", `#${cid}`)),
     conv.el));
   return { unmount: conv.destroy };
 }
@@ -137,12 +137,12 @@ export function mountConversationView(root, cid) {
 export function mountPilot(root) {
   const cid = store.state.factory?.pilot.conversationId;
   if (cid == null) {
-    root.append(h("div.pilot-view", h("div.toolbar", h("h2", "Pilote")), h("div.empty", "Pas de pilote : aucun projet ouvert.")));
+    root.append(h("div.pilot-view", h("div.view-head", h("h2", "Pilote")), h("div.empty", "Pas de pilote : aucun projet ouvert.")));
     return {};
   }
   const conv = conversationComponent(cid, { agentLabel: "Pilote" });
   const status = h("span.pilot-status");
-  const ta = h("textarea", { rows: "3", placeholder: "Écrire au pilote : nouvelle idée, priorité, question… Photos : 📎, glisser-déposer ou Ctrl+V. (Entrée pour envoyer, Maj+Entrée pour un saut de ligne)" });
+  const ta = h("textarea", { rows: "3", placeholder: "Écrire au pilote : nouvelle idée, priorité, question… Photos : 📎, glisser-déposer ou Ctrl+V." });
   const btn = h("button.btn.primary", { onclick: send }, "Envoyer");
   const att = imageAttacher("pilote");
   let sending = false;
@@ -183,10 +183,12 @@ export function mountPilot(root) {
   renderStatus();
 
   root.append(h("div.pilot-view",
-    h("div.toolbar", h("h2", "Pilote"), h("span.muted", "Découpe les idées en tickets, répond aux questions, traite les refus."), h("span.spacer"), status),
+    h("div.view-head", h("h2", "Pilote"), h("span.sub", "Découpe les idées en tickets, répond aux questions, traite les refus."), h("span.spacer"), status),
     conv.el,
     att.thumbs,
-    composer));
+    composer,
+    h("div.composer-foot", h("span", h("i.live-dot"), "Les photos partent en pièce jointe ; 📦 sur une vignette pour en faire un asset du jeu."), h("span.spacer"),
+      h("span", "Entrée pour envoyer · Maj+Entrée pour un saut de ligne"))));
   return {
     update(kind) { if (kind === "state") renderStatus(); },
     unmount: conv.destroy,
