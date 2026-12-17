@@ -5,6 +5,7 @@ import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path
 import { fileURLToPath } from "node:url";
 import express, { type NextFunction, type Request, type Response } from "express";
 import type { Factory } from "./factory.ts";
+import { TelegramBridge } from "./telegram.ts";
 import type { Hub } from "./hub.ts";
 import { playGame } from "./play.ts";
 import { assetAt, assetHistory, listAssets } from "./assets.ts";
@@ -60,6 +61,8 @@ const median = (xs: number[]) => {
 };
 
 export function createServer(hub: Hub) {
+  const telegram = new TelegramBridge(hub);
+  void telegram.start();
   /** Le projet ouvert (l'API des tickets, runs, conversations porte toujours sur lui). */
   const F = (): Factory => {
     if (!hub.current) throw new HttpError(409, "Aucun projet ouvert : choisis ou crée un projet.");
@@ -301,6 +304,21 @@ export function createServer(hub: Hub) {
       return F().updateStaff(b as Parameters<Factory["updateStaff"]>[0]);
     }),
   );
+
+  // --------------------------------------------------------------- Telegram (pilote à distance, notifications)
+  const tg = (fn: () => unknown) =>
+    wrap(async () => {
+      try {
+        return await fn();
+      } catch (e) {
+        throw new HttpError(400, e instanceof Error ? e.message : String(e));
+      }
+    });
+  app.get("/api/telegram", wrap(() => telegram.view()));
+  app.put("/api/telegram", (req, res, next) => tg(() => telegram.update(body(req) as Parameters<TelegramBridge["update"]>[0]))(req, res, next));
+  app.post("/api/telegram/pair", tg(() => telegram.startPairing()));
+  app.post("/api/telegram/unlink", tg(() => telegram.unlink()));
+  app.post("/api/telegram/test", tg(() => telegram.test()));
 
   // --------------------------------------------------------------- continuer le jeu (nouveau cycle de conception)
   app.post(
@@ -613,6 +631,7 @@ export function createServer(hub: Hub) {
       });
     },
     close() {
+      void telegram.stop();
       clearInterval(heartbeat);
       clearTimeout(stateTimer);
     },

@@ -26,7 +26,7 @@ import { FACTORY_STATUSES, type Ticket, type TicketStore } from "./tickets.ts";
 import { pendingHumanChecks, renderSheet, replaceSheet, type Scenario, sheetItems, sheetProblems, uncovered } from "./fiche.ts";
 import { readinessProblems, renderBody, type ToolHost, type Verdict, type WorkerReport } from "./tools.ts";
 import { fill, minutes, run, sleep, tail } from "./util.ts";
-import { sumUsage } from "./views.ts";
+import { readView, sumUsage } from "./views.ts";
 
 const NOT_WORK = ["epic", "test_humain"];
 const clone = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
@@ -1777,6 +1777,29 @@ export class Factory extends EventEmitter {
   async humanMessage(text: string, images: string[] = []) {
     const head = `Message de l'humain : ${text}`;
     await this.tellPilot(`humain:${Date.now()}`, images.length ? this.withImages(head, images) : head);
+  }
+
+  /**
+   * Message de l'humain hors de l'interface (Telegram) : soumis au pilote, puis sa réponse est renvoyée.
+   * Le requestId rend l'envoi idempotent (une mise à jour Telegram relue après un redémarrage n'est pas renvoyée).
+   */
+  async askPilot(text: string, images: string[], requestId: string, timeoutMs = 15 * 60_000): Promise<string> {
+    if (!this.producing) throw new Error(`Le pilote ne travaille qu'en production (phase actuelle : ${this.phase}).`);
+    const head = `Message de l'humain (Telegram, réponds-lui directement et brièvement) : ${text}`;
+    const c = await this.conversation(this.pilotId);
+    const submission = await c.submit({ type: "input", content: images.length ? this.withImages(head, images) : head, requestId, whenBusy: "followUp" }, ctx);
+    this.emitChanged();
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<"timeout">((r) => (timer = setTimeout(() => r("timeout"), timeoutMs)));
+    const settled = await Promise.race([submission.wait(ctx), timeout]);
+    clearTimeout(timer);
+    if (settled === "timeout") return "Le pilote n'a pas répondu à temps : sa réponse sera visible dans l'interface.";
+    if (settled.status !== "done") return `Le pilote n'a pas pu répondre (${(settled as { reason?: string }).reason ?? "erreur du modèle"}).`;
+    // Seulement ce qu'il a écrit après ce message-ci (jamais une réponse plus ancienne).
+    const view = await readView(c, this.pilotId, this.agents.get(this.pilotId));
+    const mine = view.messages.findLastIndex((m) => m.role === "user" && m.text.includes(head.slice(0, 200)));
+    const last = mine < 0 ? undefined : view.messages.slice(mine + 1).reverse().find((m) => m.role === "assistant" && m.text.trim());
+    return last?.text.trim() || "(le pilote a agi sans répondre par écrit : voir l'interface)";
   }
 
   /** Un message avec des images jointes (envoyées par l'humain : assets_utilisateur/ ou pièces jointes), pour un agent qui voit. */
