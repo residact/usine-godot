@@ -2,6 +2,7 @@
 // des défauts ou des demandes, puis valider ou refuser. Le brouillon survit au rechargement (localStorage), pour
 // pouvoir la remplir en jouant.
 import { api, store, fileUrl } from "./api.js";
+import { sheetState } from "./jalon.js";
 import { h, fill, toast, confirmBox, lightbox } from "./ui.js";
 
 const SECTIONS = /tester|essayer|comportement|crit[eè]res|sortie|v[ée]rifi|sc[ée]nario/i;
@@ -29,6 +30,21 @@ export function extractPoints(body) {
 
 const short = (s, n = 160) => (s.length > n ? s.slice(0, n - 1) + "…" : s);
 
+/** Le jalon dont ce ticket est le test (sa validation passe par la fiche complète et le bouton du jalon). */
+function gateOf(t) {
+  return (store.state?.milestones || []).find((m) => m.validation?.ticketId === t.id) || null;
+}
+
+/** Points groupés par section, dans l'ordre du ticket. */
+function groups(points) {
+  const out = [];
+  for (const [i, p] of points.entries()) {
+    if (!out.length || out[out.length - 1].section !== p.section) out.push({ section: p.section, items: [] });
+    out[out.length - 1].items.push([p, i]);
+  }
+  return out;
+}
+
 export function mountTestSheet(root, getTicket, onDone) {
   const t0 = getTicket();
   const key = `usine-test:${store.state?.project?.slug ?? "?"}:${t0.id}`;
@@ -36,6 +52,8 @@ export function mountTestSheet(root, getTicket, onDone) {
   let sig = "";
   let current = [];
   const foot = h("div.ts-foot");
+  const progress = h("div.ts-progress");
+  let gate = null;
 
   function load() {
     try { return JSON.parse(localStorage.getItem(key)) ?? null; } catch { return null; }
@@ -47,15 +65,16 @@ export function mountTestSheet(root, getTicket, onDone) {
   function render() {
     const t = getTicket();
     const { points, hints } = extractPoints(t.body);
-    sig = t.body;
+    sig = t.body + JSON.stringify(gateOf(t)?.validation ?? null);
     current = points;
+    gate = gateOf(t);
 
     const pointRow = (p, i) => {
       const v = draft.verdicts[p.key] ?? null;
       return h("div.ts-point" + (v ? "." + v : ""),
         h("div.ts-point-head",
           h("span.ts-num", String(i + 1)),
-          h("div.ts-text", h("div", p.text), h("div.muted.small", p.section)),
+          h("div.ts-text", h("div", p.text)),
           h("div.seg-group", VERDICTS.map(([id, label]) => h("button.seg-btn" + (v === id ? ".active." + id : ""), {
             type: "button", onclick: () => { draft.verdicts[p.key] = v === id ? undefined : id; save(); render(); focusNote(p.key, id); },
           }, label)))),
@@ -84,8 +103,14 @@ export function mountTestSheet(root, getTicket, onDone) {
       h("div.section-head", h("h3", "Feuille de test"), h("span.spacer"),
         h("button.btn.small", { type: "button", onclick: play }, "▶ Jouer"),
         h("button.btn.small.ghost", { type: "button", title: "Effacer le brouillon", onclick: reset }, "Effacer")),
+      gate ? sheetState(gate.validation) : null,
       hints.length ? h("div.ts-hints", hints.map((x) => h("div", x))) : null,
-      points.length ? h("div.ts-points", points.map(pointRow)) : h("div.empty", "Aucun point à cocher trouvé dans la description : décris tes retours ci-dessous."),
+      progress,
+      points.length
+        ? h("div.ts-points", groups(points).map((g) => [
+          h("div.ts-group", g.section.replace(/\s*\(.*\)\s*$/, ""), h("span.muted", `${g.items.filter(([p]) => draft.verdicts[p.key]).length}/${g.items.length}`)),
+          g.items.map(([p, i]) => pointRow(p, i))]))
+        : h("div.empty", "Aucun point à cocher trouvé dans la description : décris tes retours ci-dessous."),
       h("div.ts-extras",
         h("div.field-label", "Ajouts : défauts hors liste, demandes, idées"),
         draft.extras.map(extraRow),
@@ -111,6 +136,12 @@ export function mountTestSheet(root, getTicket, onDone) {
     const untested = count.nt + count.none;
     const missing = points.filter((p) => draft.verdicts[p.key] === "ko" && !(draft.notes[p.key] ?? "").trim() && !draft.shots[p.key]?.length).length;
     const pl = (n, w) => `${n} ${w}${n > 1 ? "s" : ""}`;
+    const done = points.length - count.none;
+    fill(progress, h("span", `${done}/${points.length} points jugés`),
+      h("span.bar", ["ok", "ko", "nt"].map((k) => h("i", { style: { width: `${points.length ? (100 * count[k]) / points.length : 0}%`, background: { ok: "var(--ok)", ko: "var(--err)", nt: "var(--muted)" }[k] } }))));
+    // Jalon : on ne valide qu'avec chaque point jugé OK, et une fiche que l'usine accepte.
+    const v = gate?.validation;
+    const gateBlock = v && (!v.canValidate ? v.blocker : count.ok < points.length ? `${pl(points.length - count.ok, "point")} pas encore jugé${points.length - count.ok > 1 ? "s" : ""} OK` : null);
     fill(foot,
       h("div.ts-count",
         h("span.ok", `${count.ok} OK`), h("span.ko", pl(defects, "défaut")), h("span", pl(extraAdd, "demande")),
@@ -119,8 +150,9 @@ export function mountTestSheet(root, getTicket, onDone) {
       missing ? h("span.ts-warn.small", `${pl(missing, "défaut")} sans description`) : null,
       h("button.btn.danger", { type: "button", disabled: !defects, onclick: () => send("refuser", points) },
         defects ? `Refuser : ${pl(defects, "défaut")}${extraAdd ? ` + ${pl(extraAdd, "demande")}` : ""}` : "Refuser"),
-      h("button.btn.primary", { type: "button", disabled: !!defects, onclick: () => send("valider", points) },
-        extraAdd ? `Valider + envoyer ${pl(extraAdd, "demande")}` : "Valider"));
+      gateBlock && !defects ? h("span.ts-warn.small", gateBlock) : null,
+      h("button.btn.primary", { type: "button", disabled: !!defects || !!gateBlock, title: gateBlock || "", onclick: () => send("valider", points) },
+        gate ? `Valider le jalon ${gate.id}` : extraAdd ? `Valider + envoyer ${pl(extraAdd, "demande")}` : "Valider"));
   }
 
   function focusNote(k, v) {
@@ -220,14 +252,15 @@ export function mountTestSheet(root, getTicket, onDone) {
     const untested = points.filter((p) => !["ok", "ko"].includes(draft.verdicts[p.key])).length;
     const missing = Object.entries(draft.verdicts).filter(([k, v]) => v === "ko" && !(draft.notes[k] ?? "").trim() && !draft.shots[k]?.length).length;
     if (action === "refuser" && missing && !(await confirmBox("Défauts sans description", `${missing} défaut(s) n'ont pas de description : le pilote devra deviner. Envoyer quand même ?`, "Envoyer", "warn"))) return;
-    if (action === "valider" && untested && !(await confirmBox("Points non testés", `${untested} point(s) ne sont pas marqués OK. Valider le jalon quand même ?`, "Valider", "primary"))) return;
+    if (action === "valider" && untested && !gate && !(await confirmBox("Points non testés", `${untested} point(s) ne sont pas marqués OK. Valider le jalon quand même ?`, "Valider", "primary"))) return;
     const { text, adds } = compose(points);
     const t = getTicket();
     try {
       if (action === "refuser") {
         await api.action(t.id, "refuser", text);
       } else {
-        await api.action(t.id, "valider", "validé (feuille de test)");
+        if (gate) await api.validerJalon(gate.id, `validé (feuille de test : ${points.length} points OK)`);
+        else await api.action(t.id, "valider", "validé (feuille de test)");
         if (adds) await api.comment(t.id, text);
       }
       toast(action === "refuser" ? "Retours envoyés au pilote" : "Validé", "ok");
@@ -252,7 +285,8 @@ export function mountTestSheet(root, getTicket, onDone) {
   return {
     /** Re-rendu seulement si la description a changé et que l'humain n'est pas en train d'écrire. */
     update() {
-      if (getTicket().body === sig) return;
+      const t = getTicket();
+      if (t.body + JSON.stringify(gateOf(t)?.validation ?? null) === sig) return;
       if (root.contains(document.activeElement) && /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) return;
       render();
     },

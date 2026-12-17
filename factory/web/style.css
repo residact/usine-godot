@@ -1282,3 +1282,53 @@ main.view-assets, main.view-atelier { overflow: hidden; }
   .adet-body, .at-body { grid-template-columns: 1fr; overflow-y: auto; }
   .adet-viewer { min-height: 420px; }
 }
+
+/* ---------------------------------------------------------------- validation de jalon (jalon.js) */
+.jv { display: flex; flex-direction: column; gap: 9px; padding: 12px 14px; border: 1px solid var(--accent-line); border-radius: var(--radius); background: linear-gradient(180deg, var(--accent-soft), transparent 70%), var(--panel); }
+.jv-head { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.jv-head .spacer { flex: 1; }
+.jv-state { display: flex; gap: 8px; align-items: flex-start; font-size: 12.5px; line-height: 1.45; padding: 7px 9px; border-radius: var(--radius-sm); }
+.jv-state svg { flex: none; margin-top: 2px; }
+.jv-state.prep { background: var(--info-soft); color: var(--info); }
+.jv-state.todo { background: var(--warn-soft); color: var(--warn); }
+.jv-state.ok { background: var(--ok-soft); color: var(--ok); }
+.jv-state b { font-weight: 600; }
+.jv-folded { color: var(--text2); }
+.jv-blocker { color: var(--muted); display: flex; gap: 6px; align-items: flex-start; line-height: 1.45; }
+.jv-blocker svg { flex: none; margin-top: 2px; }
+.jv > .btn { align-self: flex-start; }
+.row-right .btn.small { padding: 3px 10px; font-size: 12px; }
+.btn:disabled { opacity: .45; cursor: not-allowed; filter: grayscale(.4); }
+
+/* feuille de test : sections */
+.ts-group { margin: 16px 0 8px; display: flex; align-items: baseline; gap: 8px; font-size: 11.5px; letter-spacing: .08em; text-transform: uppercase; color: var(--secondary); font-weight: 600; }
+.ts-group .muted { text-transform: none; letter-spacing: 0; font-weight: 400; }
+.ts-group:first-child { margin-top: 0; }
+.ts-progress { display: flex; align-items: center; gap: 10px; font-size: 12.5px; color: var(--text2); margin-bottom: 10px; }
+.ts-progress .bar { flex: 1; height: 6px; border-radius: 3px; background: var(--panel3); overflow: hidden; display: flex; }
+.ts-progress .bar i { display: block; height: 100%; }
+
+/* ---------------------------------------------------------------- Telegram (telegram.js, fenêtre Personnel) */
+.staff-tg { padding-top: 0; }
+.tg { display: flex; flex-direction: column; gap: 12px; }
+.tg-head { display: flex; align-items: center; gap: 10px; }
+.tg-head h3 { font-size: 15px; margin: 0; }
+.tg-head .spacer { flex: 1; }
+.tg-status { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); padding: 2px 9px; border-radius: 999px; background: var(--panel3); max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tg-status .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--faint); flex: none; }
+.tg-status.ok { color: var(--ok); background: var(--ok-soft); }
+.tg-status.ok .dot { background: var(--ok); box-shadow: 0 0 6px var(--ok); }
+.tg-status.err { color: var(--err); background: var(--err-soft); }
+.tg-status.err .dot { background: var(--err); }
+.tg-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 16px 24px; }
+.tg-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.tg-row input { flex: 1; min-width: 200px; }
+.tg-chat { display: inline-flex; align-items: center; gap: 7px; padding: 6px 11px; border-radius: var(--radius-sm); background: var(--ok-soft); color: var(--ok); font-weight: 500; }
+.tg-pair { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border: 1px dashed var(--accent-line); border-radius: var(--radius); background: var(--accent-soft); }
+.tg-code { display: flex; align-items: center; gap: 10px; }
+.tg-code code { font-size: 18px; letter-spacing: .06em; padding: 4px 10px; border-radius: var(--radius-sm); background: var(--input); border: 1px solid var(--border2); color: var(--text); }
+.tg-checks { display: flex; flex-direction: column; gap: 7px; }
+.tg-checks label.check, .switch { display: inline-flex; gap: 8px; align-items: center; color: var(--text2); font-size: 13px; cursor: pointer; }
+.switch input { accent-color: var(--accent); width: 16px; height: 16px; }
+.tg-help { color: var(--muted); border-top: 1px solid var(--border); padding-top: 10px; }
+.tg-help code { background: var(--panel3); padding: 1px 6px; border-radius: 4px; color: var(--text2); }

@@ -8,6 +8,7 @@ import {
 } from "./ui.js";
 import { icon } from "./icons.js";
 import { cycleOf } from "./continue.js";
+import { validateButton, validationBlock } from "./jalon.js";
 import {
   cyclesOf, selectedCycle, setSelectedCycle, cycleName, cycleEtatPill, cycleFilterNote, cycleCards, ETAT,
 } from "./cycles.js";
@@ -297,7 +298,8 @@ export function mountTree(root) {
         isCurrent ? h("span.badge.accent", "jalon courant") : null,
         isLocked ? h("span.badge.locked", icon("lock", 11), "figé") : null,
         ms.proposed ? h("span.badge", { title: "Jalon proposé par le concepteur, pas encore approuvé" }, "proposé") : null,
-        h("span.row-right", counts, bar, h("span.ms-frac", `${ms.done ?? done}/${ms.total ?? total}`), gatePill(ms.status))];
+        h("span.row-right", counts, bar, h("span.ms-frac", `${ms.done ?? done}/${ms.total ?? total}`), gatePill(ms.status),
+          ms.validation ? validateButton(ms, { small: true, label: "Valider" }) : null)];
     const li = node(key, "ms" + (isCurrent ? ".current" : "") + (isLocked ? ".locked" : ""), content,
       () => shownTop.map((t) => ticketNode(m, t, vis)).concat(!list.length ? [h("li.tree-empty", "Aucun ticket : le pilote découpera ce jalon le moment venu.")]
         : !shownTop.length ? [h("li.tree-empty", "Tous les tickets sont terminés.")] : []),
@@ -392,6 +394,7 @@ export function mountTree(root) {
       h("div.section-label", h("span", "Jalon sélectionné"),
         h("button.icon-btn", { type: "button", title: "Fermer", onclick: () => { selected = null; persist(); lastSideSig = ""; render(true); } }, icon("x", 14))),
       h("div.ms-detail-title", h("span.ms-id", ms.id), h("strong", ms.title), gatePill(ms.status), locked ? h("span.badge.locked", icon("lock", 11), "figé") : null),
+      validationBlock(ms),
       bar,
       h("div.muted.small", `${ms.done ?? n.termine ?? 0} terminé(s) sur ${ms.total ?? list.length}`,
         BAR_ORDER.filter((id) => id !== "termine" && n[id]).map((id) => ` · ${n[id]} ${statusInfo(cfg, id).label.toLowerCase()}`).join("")),

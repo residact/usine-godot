@@ -3,6 +3,7 @@
 import { api, isMissingRoute, RESTART_HINT } from "./api.js";
 import { h, fill, toast, fmtTokens, statTile, sectionLabel } from "./ui.js";
 import { icon } from "./icons.js";
+import { mountTelegram } from "./telegram.js";
 
 const THINKING = [
   ["off", "off", "Pas de réflexion"], ["minimal", "min", "Minimale"], ["low", "low", "Faible"],
@@ -38,7 +39,9 @@ export function mountStaff(root) {
   const fieldRefs = new Map();  // clé → { wrap, hint, help }
   const cardRefs = new Map();   // rôle → { card, badge }
   const box = h("div.staff");
-  root.append(box);
+  const tgBox = h("div.staff.staff-tg");
+  root.append(box, tgBox);
+  const telegram = mountTelegram(tgBox);
 
   const snapshot = (s) => ({
     roles: Object.fromEntries(s.roles.map((r) => [r.role, { model: r.model, thinking: r.thinking, maxTokens: r.maxTokensOwn ?? null }])),
@@ -288,5 +291,5 @@ export function mountStaff(root) {
 
   fill(box, h("div.boot", "Chargement du personnel…"));
   load();
-  return { unmount() { alive = false; clearInterval(timer); } };
+  return { unmount() { alive = false; clearInterval(timer); telegram.unmount(); } };
 }

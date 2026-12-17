@@ -71,6 +71,12 @@ export const api = {
   /** Personnel : modèles, réflexion, limites. PUT n'envoie que ce qui change. */
   staff: () => req("GET", "/api/staff"),
   putStaff: (patch) => req("PUT", "/api/staff", patch),
+  validerJalon: (id, note) => req("POST", `/api/milestones/${encodeURIComponent(id)}/valider`, note ? { note } : {}),
+  telegram: () => req("GET", "/api/telegram"),
+  putTelegram: (patch) => req("PUT", "/api/telegram", patch),
+  telegramPair: () => req("POST", "/api/telegram/pair", {}),
+  telegramUnlink: () => req("POST", "/api/telegram/unlink", {}),
+  telegramTest: () => req("POST", "/api/telegram/test", {}),
   /** Mesures : inférence (par rôle, par jour), runs, phases, types, contrôles. */
   metrics: () => req("GET", "/api/metrics"),
   /** Inventaire des assets du jeu et ateliers. */
