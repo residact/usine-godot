@@ -534,3 +534,5 @@ ul.cc-links { list-style: none; margin: 0; padding: 0; display: flex; flex-direc
 .composer.over { outline: 1px dashed var(--accent); background: #182238; }
 .pilot-view > .ts-shots { padding: 8px 14px 0; flex: none; }
 .ts-shots[hidden] { display: none; }
+.ts-shot .ts-kind { position: absolute; left: 2px; bottom: 2px; padding: 0 5px; height: 18px; border-radius: 9px; border: none; background: rgba(0,0,0,.72); color: #fff; font-size: 11px; cursor: pointer; }
+.ts-shot.asset img { border-color: var(--ok); }

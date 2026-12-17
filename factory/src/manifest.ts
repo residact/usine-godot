@@ -31,6 +31,8 @@ export interface Manifest {
   project: { name: string; description: string; language: string; brief: string[]; references: string[] };
   models: {
     endpoint: string; apiKey: string; contextWindow: number; maxTokens: number; vision: boolean;
+    /** Taille de contexte à laquelle le pilote résume sa conversation (défaut 128 k, plafonné à 85 % de la fenêtre). */
+    pilotCompactAt?: number;
     roles: Record<Role, RoleModel>;
   };
   factory: {
@@ -153,6 +155,7 @@ export function loadManifest(file: string, usine = USINE_ROOT): Manifest {
       apiKey: process.env[raw.models?.api_key_env ?? "USINE_LLM_KEY"] ?? "not-needed",
       contextWindow: Number(raw.models?.context_window ?? 131072),
       maxTokens: Number(raw.models?.max_tokens ?? 16384),
+      pilotCompactAt: raw.models?.pilot_compact_at ? Number(raw.models.pilot_compact_at) : undefined,
       vision: raw.models?.vision !== false,
       roles: {
         concepteur: roleModel("concepteur"), pilote: roleModel("pilote"), ouvrier: roleModel("ouvrier"), relecteur: roleModel("relecteur"),

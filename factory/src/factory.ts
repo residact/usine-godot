@@ -2,8 +2,8 @@
 // font le travail ouvert (écrire le code, relire, planifier). Chaque run avance par phases enregistrées dans la base
 // durable : un redémarrage reprend chaque run à sa phase, et retrouve ses conversations par requestId.
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { basename, extname, join, resolve } from "node:path";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { basename, extname, join, relative, resolve } from "node:path";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { Harness, type Conversation, type ConversationId, type UserInput } from "@earendil-works/pi-durable";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
@@ -13,8 +13,10 @@ import {
   answersMessage, type AssetRequest, assetsMessage, type ConceptionHost, conceptionProblems, initialProject, type Phase, ProjectDoc, type ProjectState, sectionStatus,
 } from "./conception.ts";
 import { Git } from "./git.ts";
-import { createLocalModels, type ModelStatus, PROVIDER, probeModels } from "./llm.ts";
-import type { Manifest, ReviewerDef, Role } from "./manifest.ts";
+import { applyLocalModels, createLocalModels, type ModelStatus, PROVIDER, probeModels } from "./llm.ts";
+import type { MutableModels } from "@earendil-works/pi-ai/models";
+import YAML from "yaml";
+import type { Manifest, ReviewerDef, Role, Thinking } from "./manifest.ts";
 import {
   type AgentInfo, Agents, FactorySettings, type MilestoneGate, Milestones, type ReviewResult, type Run, type RunPhase, Runs,
   type Settings, Timeline, type TimelineEvent,
@@ -43,6 +45,7 @@ export class Factory extends EventEmitter {
   readonly git: Git;
   private runs = new Map<string, Run>();
   private agents = new Map<number, AgentInfo>();
+  private localModels!: MutableModels;
   private reports = new Map<number, WorkerReport>();
   private timeline: TimelineEvent[] = [];
   private settings!: Settings;
@@ -67,6 +70,7 @@ export class Factory extends EventEmitter {
 
   async open() {
     mkdirSync(this.m.factory.data, { recursive: true });
+    this.cleanPieces();
     const host: ToolHost = {
       m: this.m,
       tickets: this.tickets,
@@ -88,7 +92,7 @@ export class Factory extends EventEmitter {
     this.harness = await Harness.open(
       await openNodeSqliteStorage(join(this.m.factory.data, "usine.sqlite")),
       {
-        models: createLocalModels(this.m),
+        models: (this.localModels = createLocalModels(this.m)),
         registry: this.kit.registry,
         env: ({ cwd }) => new NodeExecutionEnv({ cwd: cwd ?? this.m.root }),
         settings: {
@@ -160,6 +164,110 @@ export class Factory extends EventEmitter {
   async setParallel(n: number) {
     this.settings.parallel = Math.max(1, Math.min(8, Math.round(n)));
     await this.saveSettings();
+  }
+
+  // ================================================================ personnel : modèles, réflexion, limites
+
+  /** Le personnel de l'usine : qui travaille avec quel modèle, ses limites, et ce qu'il a consommé. */
+  async staffView() {
+    const m = this.m;
+    const runs = this.allRuns();
+    const workers = runs.reduce((a, r) => ({ input: a.input + r.tokens.input, output: a.output + r.tokens.output }), { input: 0, output: 0 });
+    const roleUsage = async (cid: number | null) => (cid ? await this.usage(cid).catch(() => ({ input: 0, output: 0 })) : { input: 0, output: 0 });
+    const count = (role: string) => [...this.agents.values()].filter((a) => a.role === role).length;
+    const comp = this.kit.pilotCompaction();
+    return {
+      endpoint: m.models.endpoint,
+      available: this.model.models,
+      modelOk: this.model.ok,
+      vision: m.models.vision,
+      contextWindow: m.models.contextWindow,
+      maxTokens: m.models.maxTokens,
+      pilotCompactAt: m.models.contextWindow - (comp.reserveTokens ?? 0),
+      keepRecentTokens: comp.keepRecentTokens ?? 0,
+      parallel: this.parallel,
+      maxAttempts: m.factory.maxAttempts,
+      workerTimeoutMin: m.factory.workerTimeoutMin,
+      reviewerTimeoutMin: m.factory.reviewerTimeoutMin,
+      roles: (["pilote", "concepteur", "ouvrier", "relecteur"] as Role[]).map((role) => ({
+        role,
+        model: m.models.roles[role].model,
+        thinking: m.models.roles[role].thinking,
+        conversations: count(role),
+      })),
+      specialites: Object.entries(m.agents.specialites).map(([type, sp]) => ({ type, thinking: sp.thinking ?? null })),
+      reviewers: m.agents.relecteurs.map((r) => ({ id: r.id, label: r.label })),
+      usage: {
+        pilote: await roleUsage(this.settings.pilotConversationId ?? null),
+        concepteur: await roleUsage(this.project.conceptionConversationId),
+        ouvriers: workers,
+        runs: runs.length,
+      },
+    };
+  }
+
+  /**
+   * Change le personnel : écrit usine.yaml (commentaires gardés), redéclare les modèles et reconfigure les agents
+   * durables (pilote, concepteur). Les ouvriers et relecteurs prennent le réglage à leur prochaine conversation.
+   */
+  async updateStaff(p: {
+    roles?: Partial<Record<Role, { model?: string; thinking?: Thinking }>>;
+    contextWindow?: number; maxTokens?: number; pilotCompactAt?: number;
+    parallel?: number; maxAttempts?: number; workerTimeoutMin?: number; reviewerTimeoutMin?: number;
+  }) {
+    const m = this.m;
+    const THINK: Thinking[] = ["off", "minimal", "low", "medium", "high", "xhigh"];
+    const int = (v: unknown, min: number, max: number, name: string) => {
+      const n = Number(v);
+      if (!Number.isInteger(n) || n < min || n > max) throw new Error(`${name} : entier entre ${min} et ${max} attendu`);
+      return n;
+    };
+    // Tout est vérifié avant d'appliquer quoi que ce soit : une valeur refusée ne laisse rien à moitié changé.
+    const roles = Object.entries(p.roles ?? {}) as [Role, { model?: string; thinking?: Thinking }][];
+    for (const [role, r] of roles) {
+      if (!m.models.roles[role]) throw new Error(`Rôle inconnu : ${role}`);
+      if (r.model !== undefined && !String(r.model).trim()) throw new Error(`${role} : modèle vide`);
+      if (r.thinking !== undefined && !THINK.includes(r.thinking)) throw new Error(`${role} : réflexion inconnue (${THINK.join(", ")})`);
+    }
+    const win = p.contextWindow !== undefined ? int(p.contextWindow, 8192, 4_194_304, "fenêtre de contexte") : m.models.contextWindow;
+    const out = p.maxTokens !== undefined ? int(p.maxTokens, 1024, 262_144, "jetons de réponse") : m.models.maxTokens;
+    if (out * 2 > win) throw new Error("Les jetons de réponse doivent tenir au moins deux fois dans la fenêtre de contexte.");
+    const compactAt = p.pilotCompactAt !== undefined ? int(p.pilotCompactAt, 16_384, 4_194_304, "seuil de résumé du pilote") : undefined;
+    const attempts = p.maxAttempts !== undefined ? int(p.maxAttempts, 1, 10, "tentatives") : undefined;
+    const wTimeout = p.workerTimeoutMin !== undefined ? int(p.workerTimeoutMin, 5, 480, "délai ouvrier") : undefined;
+    const rTimeout = p.reviewerTimeoutMin !== undefined ? int(p.reviewerTimeoutMin, 2, 240, "délai relecteur") : undefined;
+    const parallel = p.parallel !== undefined ? int(p.parallel, 1, 8, "ouvriers en parallèle") : undefined;
+
+    const doc = YAML.parseDocument(readFileSync(m.file, "utf8"));
+    for (const [role, r] of roles) {
+      if (r.model !== undefined) doc.setIn(["models", "roles", role, "model"], (m.models.roles[role].model = r.model.trim()));
+      if (r.thinking !== undefined) doc.setIn(["models", "roles", role, "thinking"], (m.models.roles[role].thinking = r.thinking));
+    }
+    if (p.contextWindow !== undefined) doc.setIn(["models", "context_window"], (m.models.contextWindow = win));
+    if (p.maxTokens !== undefined) doc.setIn(["models", "max_tokens"], (m.models.maxTokens = out));
+    if (compactAt !== undefined) doc.setIn(["models", "pilot_compact_at"], (m.models.pilotCompactAt = compactAt));
+    if (attempts !== undefined) doc.setIn(["factory", "max_attempts"], (m.factory.maxAttempts = attempts));
+    if (wTimeout !== undefined) doc.setIn(["factory", "worker_timeout_min"], (m.factory.workerTimeoutMin = wTimeout));
+    if (rTimeout !== undefined) doc.setIn(["factory", "reviewer_timeout_min"], (m.factory.reviewerTimeoutMin = rTimeout));
+    writeFileSync(m.file, doc.toString({ lineWidth: 140 }));
+    if (parallel !== undefined) await this.setParallel(parallel);
+    applyLocalModels(this.localModels, m);
+    const reconf = async (cid: number | null | undefined, role: Role) => {
+      if (!cid) return;
+      const c = await this.harness.conversation(cid as ConversationId, ctx);
+      if (!c) return;
+      const rm = m.models.roles[role];
+      await c.configure({
+        model: { provider: PROVIDER, modelId: rm.model },
+        thinkingLevel: rm.thinking,
+        ...(role === "pilote" ? { compaction: this.kit.pilotCompaction() } : {}),
+      }, ctx);
+    };
+    await reconf(this.settings.pilotConversationId, "pilote");
+    await reconf(this.project.conceptionConversationId, "concepteur");
+    await this.mainLock.lock(() => this.git.commitPaths(["usine.yaml"], "usine : personnel mis à jour"));
+    this.event(null, "usine", "ok", "personnel mis à jour (usine.yaml)");
+    return this.staffView();
   }
 
   private changedTimer?: NodeJS.Timeout;
@@ -271,7 +379,7 @@ export class Factory extends EventEmitter {
     const existing = this.settings.pilotConversationId ? await this.harness.conversation(this.settings.pilotConversationId as ConversationId, ctx) : null;
     if (existing) {
       // Un pilote créé par une version précédente reçoit le tableau de bord et ses réglages de compaction.
-      await existing.configure({ extensions: this.kit.extensions, compaction: this.kit.pilotCompaction }, ctx);
+      await existing.configure({ extensions: this.kit.extensions, compaction: this.kit.pilotCompaction() }, ctx);
       return;
     }
     this.needsKickoff = true;
@@ -319,7 +427,7 @@ export class Factory extends EventEmitter {
   /** Un événement pour le pilote : soumis une seule fois (requestId), mis en file s'il est occupé. */
   async tellPilot(requestId: string, content: string | UserInput) {
     // Le superviseur n'entre en jeu qu'en production : avant, la conception et l'architecture sont l'affaire de l'humain.
-    if (this.phase !== "production") return void this.event(null, "pilote", "info", `message au pilote ignoré (phase ${this.phase})`);
+    if (!this.producing) return void this.event(null, "pilote", "info", `message au pilote ignoré (phase ${this.phase})`);
     const c = await this.conversation(this.pilotId);
     await c.submit({ type: "input", content, requestId, whenBusy: "followUp" }, ctx);
     this.emitChanged();
@@ -353,6 +461,13 @@ export class Factory extends EventEmitter {
 
   get phase(): Phase {
     return this.project.phase;
+  }
+  get cycle(): number {
+    return this.project.cycle ?? 1;
+  }
+  /** La production a commencé un jour : elle continue pendant une conception de suite (le jeu existant n'attend pas). */
+  get producing(): boolean {
+    return this.phase === "production" || this.cycle > 1;
   }
   projectState(): ProjectState {
     return this.project;
@@ -422,6 +537,9 @@ export class Factory extends EventEmitter {
       approvedAt: s.approvedAt,
       rejections: s.rejections,
       architectureTicket: s.architectureTicket,
+      cycle: s.cycle ?? 1,
+      cycles: s.cycles ?? [],
+      lockedMilestones: s.lockedMilestones ?? [],
       references: this.listDir("docs/reference"),
       fichiers: this.listDir("assets_utilisateur"),
     };
@@ -439,16 +557,35 @@ export class Factory extends EventEmitter {
     await this.tellConcepteur(`reponses:${q.askedAt}`, answersMessage(q, answers));
   }
 
-  /** Enregistre un fichier envoyé par l'humain dans assets_utilisateur/ ; renvoie son chemin relatif au dépôt. */
-  saveUpload(name: string, data: Buffer): string {
+  /**
+   * Enregistre un fichier envoyé par l'humain ; renvoie son chemin relatif au dépôt.
+   * - « asset » : un fichier du jeu (modèle, texture, référence de style…) → assets_utilisateur/, commité tout de suite
+   *   (la branche principale reste propre : un fichier non suivi bloquerait les fusions).
+   * - « piece » : une pièce jointe de retour (capture de bug, photo pour le pilote) → <données>/pieces/, hors git,
+   *   supprimée après 30 jours.
+   */
+  async saveUpload(name: string, data: Buffer, kind: "asset" | "piece" = "asset"): Promise<string> {
     const safe = basename(name).replace(/[^\w.\- ]+/g, "_").replace(/^\.+/, "") || "fichier";
-    const dir = join(this.m.root, "assets_utilisateur");
+    const dir = kind === "piece" ? join(this.m.factory.data, "pieces") : join(this.m.root, "assets_utilisateur");
     mkdirSync(dir, { recursive: true });
     let file = safe;
     for (let i = 2; existsSync(join(dir, file)); i++) file = safe.replace(/(\.[^.]*)?$/, `-${i}$1`);
     writeFileSync(join(dir, file), data);
-    this.event(null, "assets", "info", `fichier reçu : assets_utilisateur/${file}`);
-    return `assets_utilisateur/${file}`;
+    const rel = relative(this.m.root, join(dir, file));
+    if (kind === "asset") await this.mainLock.lock(() => this.git.commitPaths([rel], `assets : ${file} (fourni par l'humain)`));
+    this.event(null, "assets", "info", `${kind === "piece" ? "pièce jointe" : "asset"} reçu : ${rel}`);
+    return rel;
+  }
+
+  /** Les pièces jointes de retour (hors git) sont gardées 30 jours. */
+  private cleanPieces() {
+    const dir = join(this.m.factory.data, "pieces");
+    if (!existsSync(dir)) return;
+    const limit = Date.now() - 30 * 24 * 3600 * 1000;
+    for (const f of readdirSync(dir)) {
+      const p = join(dir, f);
+      if (statSync(p).mtimeMs < limit) rmSync(p, { force: true });
+    }
   }
 
   async answerAssets(decisions: { id: string; decision: AssetRequest["decision"]; fichiers?: string[]; note?: string | null }[]) {
@@ -490,13 +627,56 @@ export class Factory extends EventEmitter {
     );
   }
 
+  /**
+   * Continuer le jeu : un nouveau cycle de conception à partir de la production. La production en cours continue ;
+   * le concepteur reprend l'entretien sur la suite, met à jour la conception et ajoute des jalons. Les jalons déjà
+   * commencés ou validés sont figés.
+   */
+  async continueConception(intent: string) {
+    this.requirePhase("production");
+    if (!intent.trim()) throw new Error("Dis ce que tu veux pour la suite du jeu (intention obligatoire).");
+    const n = this.cycle + 1;
+    const now = Date.now();
+    const started = new Set(this.tickets.list().filter((t) => t.milestone && !NOT_WORK.includes(t.type)).map((t) => t.milestone as string));
+    const locked = this.m.tickets.milestones
+      .filter((x) => started.has(x.id) || (this.milestones.get(x.id)?.status ?? "a_venir") !== "a_venir")
+      .map((x) => x.id);
+    await this.saveProject((s) => {
+      s.phase = "conception";
+      s.cycle = n;
+      s.cycleStartedAt = now;
+      s.lockedMilestones = locked;
+      s.cycleMilestones = this.m.tickets.milestones.map((x) => x.id);
+      s.questions = null;
+      s.submittedAt = null;
+      s.approvedAt = null;
+      s.rounds = 0;
+      s.cycles = [...(s.cycles ?? []), { n, intent: intent.trim(), startedAt: now, approvedAt: null }];
+    });
+    await this.ensureConcepteur();
+    const gates = this.m.tickets.milestones.map((x) => `- ${x.id} ${x.title} : ${this.milestones.get(x.id)?.status ?? "a_venir"}${locked.includes(x.id) ? " (figé)" : ""}`).join("\n");
+    const done = this.tickets.list().filter((t) => t.status === "termine" && !NOT_WORK.includes(t.type)).length;
+    this.event(null, "conception", "ok", `suite du jeu : cycle de conception ${n} ouvert`);
+    await this.tellConcepteur(
+      `cycle:${n}`,
+      `Le jeu « ${this.m.project.name} » existe et continue : cycle de conception ${n}. La production continue pendant ce temps.\n\n` +
+        `Ce que l'humain veut pour la suite : « ${intent.trim()} »\n\n` +
+        `État : ${done} tickets terminés. Jalons :\n${gates || "(aucun)"}\n\n` +
+        `1. Relis docs/conception/ (00-resume.md d'abord), docs/architecture.md et docs/plan.md : c'est le jeu tel qu'il est prévu ; le code est dans game/.\n` +
+        `2. Pose tes questions sur la suite (poser_questions) : ce qui change, ce qui s'ajoute, ce qui est retiré, avec des chiffres. Demande les assets nouveaux s'il en faut (demander_assets).\n` +
+        `3. Mets à jour les sections concernées (ecrire_section : réécris la section entière, en gardant ce qui reste vrai).\n` +
+        `4. definir_jalons : donne seulement les jalons à venir ; les jalons figés sont gardés tels quels en tête de liste. Nouveaux identifiants à la suite (ex. après M8 : M9, M10).\n` +
+        `5. soumettre_conception avec un résumé du jeu complet et de ce que ce cycle change.`,
+    );
+  }
+
   /** Approbation humaine : la conception est commitée, puis le ticket d'architecture est créé (il passe en premier). */
   async approveConception(note: string | null) {
     this.requirePhase("validation_conception");
     await this.mainLock.lock(() =>
-      this.git.commitPaths(["docs", "usine.yaml", "assets_utilisateur"], `Conception approuvée${note ? ` : ${note}` : ""}`),
+      this.git.commitPaths(["docs", "usine.yaml", "assets_utilisateur"], `Conception${this.cycle > 1 ? ` (cycle ${this.cycle})` : ""} approuvée${note ? ` : ${note}` : ""}`),
     );
-    const t = this.tickets.create(
+    const t = this.cycle > 1 ? this.createUpdateArchitecture(note) : this.tickets.create(
       {
         title: "Architecture du jeu : fondations, contrats, plan",
         type: "architecture",
@@ -542,9 +722,57 @@ export class Factory extends EventEmitter {
       s.phase = "architecture";
       s.approvedAt = Date.now();
       s.architectureTicket = t.id;
+      const c = s.cycles?.find((x) => x.n === (s.cycle ?? 1));
+      if (c) c.approvedAt = s.approvedAt;
     });
     await this.git.commitTickets(`tickets : ${t.id} architecture`);
     this.event(t.id, "conception", "ok", `conception approuvée : ${t.id} (architecture) lancé en premier`);
+  }
+
+  /** Cycle de suite : l'architecte met à jour l'architecture et le plan pour les jalons à venir, sans casser l'existant. */
+  private createUpdateArchitecture(note: string | null): Ticket {
+    const locked = new Set(this.project.lockedMilestones ?? []);
+    const next = this.m.tickets.milestones.filter((x) => !locked.has(x.id));
+    return this.tickets.create(
+      {
+        title: `Architecture, cycle ${this.cycle} : mise à jour pour ${next.map((x) => x.id).join(", ") || "la suite"}`,
+        type: "architecture",
+        status: "pret",
+        priority: 1,
+        milestone: null,
+        files: ["game/", "docs/architecture.md", "docs/plan.md", "skills/"],
+        thinking: "high",
+        assignee: "ouvrier",
+        body: renderBody({
+          contexte:
+            `Le jeu « ${this.m.project.name} » continue (cycle de conception ${this.cycle}, approuvé par l'humain). La conception mise à jour est dans docs/conception/ (00-resume.md dit ce que ce cycle change) ; ` +
+            `jalons à venir : ${next.map((x) => `${x.id} ${x.title}`).join(" ; ") || "voir 11-jalons.md"}. Le code existant fonctionne et est testé : on l'étend, on ne le réécrit pas.` +
+            (note ? `\n\nNote de l'humain à l'approbation : ${note}` : ""),
+          contrats:
+            "Toi seul peux toucher game/src/core/ et game/project.godot. Ajoute ce qui est partagé pour les jalons à venir (types, signaux, constantes, actions d'entrée, couches) ; ne renomme ni ne supprime un contrat utilisé sans mettre à jour tous ses appelants dans ce ticket.",
+          comportement: [
+            "Lis docs/conception/00-resume.md, les sections modifiées (git log -- docs/conception) et 11-jalons.md, puis docs/architecture.md et docs/plan.md.",
+            "Mets à jour docs/architecture.md : nouveaux modules, scènes, signaux, actions, extensions utilisées, et ce qui change dans l'existant.",
+            "Ajoute ou étends les contrats dans game/src/core/ (avec les valeurs chiffrées de la conception), signaux dans events.gd, actions d'entrée dans project.godot.",
+            "Écris dans docs/plan.md, pour chaque jalon à venir, la liste ordonnée des tickets (titre, type, fichiers, dépendances), contrats d'abord. Ne réécris pas le plan des jalons figés.",
+            "Écris les tests GUT des nouveaux contrats ; les tests existants doivent rester verts.",
+          ],
+          contraintes: [
+            "Godot 4.8, GDScript typé statiquement, avertissements = erreurs.",
+            "Ne code pas le gameplay : seulement ce qui est partagé.",
+            "Rien de ce qui marche ne doit casser : tools/check.sh complet vert.",
+          ],
+          criteres: [
+            "tools/check.sh passe (import, scripts, tous les tests, gdlint)",
+            "docs/architecture.md et docs/plan.md couvrent les jalons à venir",
+            "chaque nouveau signal, type et action d'entrée cité dans docs/architecture.md existe dans le code",
+          ],
+          tests: ["game/tests/unit/test_contrats_*.gd : les nouveaux contrats existent et ont les valeurs de la conception"],
+          pieces_jointes: ["docs/conception/", "docs/architecture.md", "docs/plan.md", "assets_utilisateur/"],
+        }),
+      },
+      "usine",
+    );
   }
 
   /** L'architecture fusionnée : la production commence, le pilote planifie le premier jalon. */
@@ -579,7 +807,7 @@ export class Factory extends EventEmitter {
       }
       if (this.settings.paused || !this.model.ok) return;
       // Pas de ticket pendant la conception ; seulement l'architecture tant qu'elle n'est pas fusionnée.
-      if (this.phase === "conception" || this.phase === "validation_conception") return;
+      if ((this.phase === "conception" || this.phase === "validation_conception") && !this.producing) return;
       const active = this.allRuns().filter((r) => r.status === "running");
       let free = this.parallel - active.length;
       if (free <= 0) return;
@@ -589,7 +817,7 @@ export class Factory extends EventEmitter {
       const candidates = this.tickets
         .list()
         .filter((t) => t.status === "pret" && !NOT_WORK.includes(t.type) && !this.activeRunOf(t.id))
-        .filter((t) => this.phase === "production" || t.type === "architecture")
+        .filter((t) => this.phase !== "architecture" || t.type === "architecture")
         .filter((t) => this.tickets.blockedBy(t).length === 0)
         .filter((t) => !this.m.factory.milestoneGate || !t.milestone || !current || order.indexOf(t.milestone) <= order.indexOf(current))
         .sort((a, b) => a.priority - b.priority || a.id.localeCompare(b.id, "fr", { numeric: true }));
@@ -632,7 +860,7 @@ export class Factory extends EventEmitter {
 
   /** Jalon dont tous les tickets de travail sont terminés : test humain (et vérification visuelle par le pilote). */
   private async checkMilestones() {
-    if (this.phase !== "production") return;
+    if (!this.producing) return;
     for (const ms of this.m.tickets.milestones) {
       const work = this.tickets.list().filter((t) => t.milestone === ms.id && !NOT_WORK.includes(t.type));
       if (!work.length) continue;
@@ -694,6 +922,7 @@ export class Factory extends EventEmitter {
 
   /** Au premier démarrage : le pilote prend connaissance du projet et complète le jalon courant. */
   private async kickoff() {
+    if (this.cycle > 1) return this.cycleKickoff();
     const current = this.currentMilestone() ?? this.m.tickets.milestones[0]?.id;
     await this.tellPilot(
       "demarrage",
@@ -702,6 +931,21 @@ export class Factory extends EventEmitter {
         `2. lister_tickets : des tickets existent peut-être déjà. Relis les « brouillon » et les « pret » du jalon ${current}.\n` +
         `3. Complète le jalon : crée seulement les tickets manquants (contrats d'abord), corrige les brouillons, passe « pret » ce qui est autonome.\n` +
         `Ne touche pas aux tickets déjà « pret » qui sont corrects. Termine par un résumé en 10 lignes maximum.`,
+    );
+  }
+
+  /** Après l'architecture d'un cycle de suite : le pilote planifie le premier jalon à venir (une fois par cycle). */
+  private async cycleKickoff() {
+    const locked = new Set(this.project.lockedMilestones ?? []);
+    const next = this.m.tickets.milestones.find((x) => !locked.has(x.id) && this.milestones.get(x.id)?.status !== "valide");
+    const intent = this.project.cycles?.find((c) => c.n === this.cycle)?.intent ?? "";
+    await this.tellPilot(
+      `demarrage:cycle${this.cycle}`,
+      `Le jeu continue : la conception du cycle ${this.cycle} est approuvée et l'architecture mise à jour est fusionnée.${intent ? ` Intention de l'humain : « ${intent} ».` : ""}\n` +
+        `1. Lis docs/conception/00-resume.md (ce que ce cycle change), les sections modifiées, docs/architecture.md et docs/plan.md.\n` +
+        `2. Finis d'abord ce qui reste des jalons en cours (ne les replanifie pas).\n` +
+        (next ? `3. Planifie le jalon ${next.id} (${next.title}) : tickets manquants, contrats d'abord, avec dépendances ; ils démarreront quand les jalons précédents seront validés.\n` : "") +
+        `Termine par un résumé en 10 lignes maximum.`,
     );
   }
 
@@ -926,7 +1170,14 @@ export class Factory extends EventEmitter {
       return this.finish(r, "ok", null, false);
     }
     await this.mainLock.lock(async () => {
-      const dirty = await this.git.dirtyOutsideTickets();
+      let dirty = await this.git.dirtyOutsideTickets();
+      // Filet : un fichier fourni par l'humain resté hors git (ancienne version, copie à la main) est commité, pas bloquant.
+      const assets = dirty.filter((f) => f.startsWith("assets_utilisateur/"));
+      if (assets.length) {
+        await this.git.commitPaths(assets, `assets : ${assets.length} fichier(s) fourni(s) par l'humain`);
+        this.event(t.id, "assets", "info", `commités avant la fusion : ${assets.join(", ")}`);
+        dirty = await this.git.dirtyOutsideTickets();
+      }
       if (dirty.length) throw new Error(`la branche principale a des changements non commités (${dirty.slice(0, 5).join(", ")}) : commite-les ou annule-les, puis relance le ticket`);
       const before = await this.git.head(r.worktree);
       const merge = await this.git.mergeMainInto(r.worktree);
@@ -1003,7 +1254,7 @@ export class Factory extends EventEmitter {
     if (!t) return;
     if (noCharge) this.tickets.update(t.id, { attempts: Math.max(0, t.attempts - 1) }, "usine");
     const attempts = this.tickets.require(t.id).attempts;
-    if (attempts >= this.m.factory.maxAttempts && this.phase !== "production") {
+    if (attempts >= this.m.factory.maxAttempts && !this.producing) {
       this.tickets.update(t.id, { status: "bloque", assignee: "humain" }, "usine", `échec après ${attempts} tentatives : ${error} — corrige ou précise le ticket, puis « Relancer ».`);
       this.event(t.id, "run", "error", `${t.id} bloqué après ${attempts} tentatives : ${error}`);
     } else if (attempts >= this.m.factory.maxAttempts) {
@@ -1144,7 +1395,8 @@ export class Factory extends EventEmitter {
     for (const rel of images.slice(0, 8)) {
       const abs = resolve(this.m.root, rel);
       const mime = MIME[extname(abs).toLowerCase()];
-      if (!abs.startsWith(join(this.m.root, "assets_utilisateur") + "/") || !mime || !existsSync(abs)) throw new Error(`Image refusée : ${rel}`);
+      const okDir = [join(this.m.root, "assets_utilisateur"), join(this.m.factory.data, "pieces")].some((d) => abs.startsWith(d + "/"));
+      if (!okDir || !mime || !existsSync(abs)) throw new Error(`Image refusée : ${rel}`);
       if (statSync(abs).size > 15 * 1024 * 1024) throw new Error(`Image trop lourde (15 Mo max) : ${rel}`);
       parts.push({ type: "image", data: readFileSync(abs).toString("base64"), mimeType: mime });
     }

@@ -156,7 +156,11 @@ export function mountPilot(root) {
     try {
       // Les chemins vont aussi dans le texte : le pilote peut les citer dans un ticket (et une usine pas encore
       // redémarrée, qui ignore « images », les lui transmet quand même : il les ouvre avec read).
-      const full = images.length ? `${text || "(voir les images)"}\n\nImages jointes (dans le dépôt) : ${images.join(", ")}` : text;
+      const assets = att.assets();
+      const full = images.length
+        ? `${text || "(voir les images)"}\n\nImages jointes : ${images.join(", ")}` +
+          (assets.length ? `\nDont assets du jeu (commités, à utiliser dans le jeu) : ${assets.join(", ")}` : "\n(Pièces jointes de retour, hors du dépôt : ne pas les référencer dans le jeu.)")
+        : text;
       await api.pilotMessage(full, images);
       ta.value = "";
       att.clear();

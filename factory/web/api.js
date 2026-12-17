@@ -55,10 +55,11 @@ export const api = {
   approveConception: (note) => req("POST", "/api/conception/approve", note ? { note } : {}),
   rejectConception: (note) => req("POST", "/api/conception/reject", { note }),
   /** Envoie un fichier brut (corps = le fichier) ; renvoie { path } relatif au dépôt du jeu. */
-  upload: async (file) => {
+  /** kind : « asset » (fichier du jeu, commité) ou « piece » (pièce jointe de retour, hors git). */
+  upload: async (file, kind = "asset") => {
     let res;
     try {
-      res = await fetch(`/api/conception/upload?name=${enc(file.name)}`, {
+      res = await fetch(`/api/conception/upload?name=${enc(file.name)}&kind=${kind}`, {
         method: "POST", headers: { "Content-Type": file.type || "application/octet-stream" }, body: file,
       });
     } catch {

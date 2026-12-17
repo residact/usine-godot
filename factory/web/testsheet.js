@@ -166,7 +166,7 @@ export function mountTestSheet(root, getTicket, onDone) {
       try {
         const ext = (f.name.match(/\.(\w+)$/)?.[1] || f.type.split("/")[1] || "png").toLowerCase().replace("jpeg", "jpg");
         const named = new File([f], `test-${getTicket().id}-${Date.now().toString(36)}.${ext}`, { type: f.type });
-        const { path } = await api.upload(named);
+        const { path } = await api.upload(named, "piece");
         (draft.shots[k] ??= []).push(path);
         save();
       } catch (err) {

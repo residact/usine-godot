@@ -1,20 +1,26 @@
-// Pièces jointes images : bouton 📎, glisser-déposer, Ctrl+V. Chaque image est envoyée dans assets_utilisateur/
-// du jeu ; on garde ses chemins (relatifs au dépôt) pour les joindre à un message.
+// Pièces jointes images : bouton 📎, glisser-déposer, Ctrl+V. Par défaut une image est une pièce jointe de retour
+// (capture, photo : rangée hors git, oubliée après 30 jours). Le bouton 📦 d'une vignette en fait un asset du jeu
+// (assets_utilisateur/, commité) : à utiliser pour une texture, une référence de style, un modèle…
 import { api, fileUrl } from "./api.js";
 import { h, fill, toast, lightbox } from "./ui.js";
 
 export function imageAttacher(prefix) {
-  const paths = [];
+  const items = []; // { path, file, kind }
   const input = h("input", { type: "file", accept: "image/*", multiple: true, hidden: true,
     onchange: (e) => { add([...e.target.files]); e.target.value = ""; } });
   const thumbs = h("div.ts-shots");
   const button = h("button.btn.ghost", { type: "button", title: "Joindre une image (ou glisser-déposer, ou Ctrl+V)", onclick: () => input.click() }, "📎");
 
   function render() {
-    fill(thumbs, paths.map((p, i) => h("span.ts-shot",
-      h("img", { src: fileUrl(p), alt: p.split("/").pop(), title: p, onclick: () => lightbox(fileUrl(p)) }),
-      h("button.chip-x", { type: "button", title: "Retirer", onclick: () => { paths.splice(i, 1); render(); } }, "×"))));
-    thumbs.hidden = !paths.length;
+    fill(thumbs, items.map((it, i) => h("span.ts-shot" + (it.kind === "asset" ? ".asset" : ""),
+      h("img", { src: fileUrl(it.path), alt: it.path.split("/").pop(), title: it.path, onclick: () => lightbox(fileUrl(it.path)) }),
+      h("button.ts-kind", {
+        type: "button",
+        title: it.kind === "asset" ? "Asset du jeu (gardé dans le dépôt). Cliquer : simple pièce jointe" : "Pièce jointe (hors dépôt). Cliquer : c'est un asset du jeu à garder",
+        onclick: () => toggle(i),
+      }, it.kind === "asset" ? "📦 asset" : "📎"),
+      h("button.chip-x", { type: "button", title: "Retirer", onclick: () => { items.splice(i, 1); render(); } }, "×"))));
+    thumbs.hidden = !items.length;
   }
 
   async function add(files) {
@@ -23,11 +29,26 @@ export function imageAttacher(prefix) {
     for (const f of imgs) {
       try {
         const ext = (f.name.match(/\.(\w+)$/)?.[1] || f.type.split("/")[1] || "png").toLowerCase().replace("jpeg", "jpg");
-        const { path } = await api.upload(new File([f], `${prefix}-${Date.now().toString(36)}.${ext}`, { type: f.type }));
-        paths.push(path);
+        const file = new File([f], `${prefix}-${Date.now().toString(36)}.${ext}`, { type: f.type });
+        const { path } = await api.upload(file, "piece");
+        items.push({ path, file, kind: "piece" });
       } catch (err) {
         toast(`Image non envoyée : ${err.message}`, "error");
       }
+    }
+    render();
+  }
+
+  /** Pièce jointe ⇄ asset du jeu : renvoie le fichier sous l'autre forme (l'ancienne copie de pièce jointe expire seule). */
+  async function toggle(i) {
+    const it = items[i];
+    const kind = it.kind === "asset" ? "piece" : "asset";
+    try {
+      const { path } = await api.upload(it.file, kind);
+      items[i] = { ...it, path, kind };
+      if (kind === "asset") toast(`Gardé comme asset du jeu : ${path}`, "ok");
+    } catch (err) {
+      toast(err.message, "error");
     }
     render();
   }
@@ -44,5 +65,10 @@ export function imageAttacher(prefix) {
   }
 
   render();
-  return { button: h("span", input, button), thumbs, bind, paths: () => [...paths], clear: () => { paths.length = 0; render(); } };
+  return {
+    button: h("span", input, button), thumbs, bind,
+    paths: () => items.map((x) => x.path),
+    assets: () => items.filter((x) => x.kind === "asset").map((x) => x.path),
+    clear: () => { items.length = 0; render(); },
+  };
 }

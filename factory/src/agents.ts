@@ -24,7 +24,7 @@ export interface AgentKit {
   toolsFor(role: Role, spec?: AgentSpec): ToolRegistration[];
   instructions(role: Role, spec?: AgentSpec): string;
   /** Compaction du pilote : plus tôt et en gardant plus de contexte récent (un petit modèle se perd dans un très long contexte). */
-  pilotCompaction: CompactionSettings;
+  pilotCompaction(): CompactionSettings;
   configureNew(tx: Tx, cid: number, o: { role: Role; spec?: AgentSpec; cwd: string; thinking?: Thinking | null; title: string }): Promise<void>;
   apiSize: number;
   close(): Promise<void>;
@@ -125,14 +125,17 @@ export async function createAgentKit(m: Manifest, host: ToolHost, chost: Concept
     return vars(`${prompt("prompts/relecteur-commun.md")}\n\n${prompt(spec.reviewer!.prompt)}`);
   };
 
-  // Seuil : la moitié de la fenêtre (au plus 128 k jetons de contexte), et toujours de quoi écrire une réponse complète.
-  const win = m.models.contextWindow;
-  const limit = Math.min(131_072, Math.floor(win / 2));
-  const pilotCompaction: CompactionSettings = {
-    enabled: true,
-    reserveTokens: Math.max(win - limit, m.models.maxTokens + 8192),
-    keepRecentTokens: Math.min(40_000, Math.floor(limit / 3)),
-    backgroundTokens: Math.min(24_576, Math.floor(limit / 5)),
+  // Seuil : la moitié de la fenêtre (au plus 128 k jetons de contexte, ou le réglage du personnel), et toujours de quoi
+  // écrire une réponse complète. Recalculé à chaque appel : le personnel peut changer la fenêtre ou le seuil.
+  const pilotCompaction = (): CompactionSettings => {
+    const win = m.models.contextWindow;
+    const limit = Math.min(m.models.pilotCompactAt ?? 131_072, Math.floor(win * 0.85));
+    return {
+      enabled: true,
+      reserveTokens: Math.max(win - limit, m.models.maxTokens + 8192),
+      keepRecentTokens: Math.min(40_000, Math.floor(limit / 3)),
+      backgroundTokens: Math.min(24_576, Math.floor(limit / 5)),
+    };
   };
 
   return {
@@ -153,7 +156,7 @@ export async function createAgentKit(m: Manifest, host: ToolHost, chost: Concept
         tools: toolsFor(o.role, o.spec),
         instructions: instructions(o.role, o.spec),
         cwd: o.cwd,
-        ...(o.role === "pilote" ? { compaction: pilotCompaction } : {}),
+        ...(o.role === "pilote" ? { compaction: pilotCompaction() } : {}),
       });
     },
     close: () => mcp.close(),

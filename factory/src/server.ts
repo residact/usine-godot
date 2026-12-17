@@ -234,6 +234,27 @@ export function createServer(hub: Hub) {
     req.on("close", () => streams.delete(send));
   });
 
+  // --------------------------------------------------------------- personnel (modèles, réflexion, limites)
+  app.get("/api/staff", wrap(() => F().staffView()));
+  app.put(
+    "/api/staff",
+    wrap(async (req) => {
+      const b = body(req);
+      return F().updateStaff(b as Parameters<Factory["updateStaff"]>[0]);
+    }),
+  );
+
+  // --------------------------------------------------------------- continuer le jeu (nouveau cycle de conception)
+  app.post(
+    "/api/conception/continue",
+    wrap(async (req) => {
+      const intent = body(req).intent;
+      if (typeof intent !== "string" || !intent.trim()) throw new HttpError(400, "Dis ce que tu veux pour la suite du jeu (intent)");
+      await F().continueConception(intent.trim());
+      return F().conceptionView();
+    }),
+  );
+
   // --------------------------------------------------------------- lancer le jeu
   app.post(
     "/api/game/play",
@@ -294,11 +315,11 @@ export function createServer(hub: Hub) {
   app.post(
     "/api/conception/upload",
     express.raw({ type: () => true, limit: "200mb" }),
-    wrap((req) => {
+    wrap(async (req) => {
       const name = String(req.query.name ?? "");
       if (!name) throw new HttpError(400, "?name=<nom du fichier> manquant");
       if (!Buffer.isBuffer(req.body) || !req.body.length) throw new HttpError(400, "Fichier vide");
-      return { path: F().saveUpload(name, req.body) };
+      return { path: await F().saveUpload(name, req.body, req.query.kind === "piece" ? "piece" : "asset") };
     }),
   );
 

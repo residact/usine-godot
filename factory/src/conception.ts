@@ -1,7 +1,7 @@
 // Phase de conception : l'agent concepteur interroge l'humain (formulaires de questions, demandes d'assets), écrit le
 // document de conception section par section et définit les jalons. Le code vérifie que tout est complet avant de
 // soumettre la conception à l'humain ; après son approbation, l'usine passe à l'architecture puis à la production.
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { defineDoc, defineTool } from "@earendil-works/pi-durable";
 import { arr, bool, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
@@ -42,6 +42,15 @@ export type ProjectState = {
   rejections: string[];
   architectureTicket: string | null;
   rounds: number;               // formulaires de questions posés (l'entretien doit être réel)
+  /** Cycle de conception : 1 = création du jeu ; 2, 3… = suites (« continuer le jeu ») lancées depuis la production. */
+  cycle?: number;
+  /** Début du cycle courant et jalons figés (commencés ou validés : le concepteur ne peut plus les changer). */
+  cycleStartedAt?: number | null;
+  lockedMilestones?: string[];
+  /** Jalons existants au début du cycle (un cycle de suite doit en ajouter ou en reprendre au moins un). */
+  cycleMilestones?: string[];
+  /** Historique des cycles de suite : l'intention donnée par l'humain. */
+  cycles?: { n: number; intent: string; startedAt: number; approvedAt: number | null }[];
 };
 
 const checkpointWhen = (_v: unknown, _o: readonly unknown[], info: { deltasSinceBase?: number }) => (info.deltasSinceBase ?? 0) >= 20;
@@ -85,6 +94,7 @@ export function sectionStatus(m: Manifest) {
 
 /** Ce qui manque pour soumettre la conception (vide = prête). Le code décide, pas l'agent. */
 export function conceptionProblems(m: Manifest, s: ProjectState): string[] {
+  if ((s.cycle ?? 1) > 1) return continuationProblems(m, s);
   const p: string[] = [];
   for (const sec of sectionStatus(m)) if (!sec.done) p.push(`section « ${sec.titre} » ${sec.chars ? "trop courte (300 caractères minimum)" : "pas écrite"} (ecrire_section ${sec.id})`);
   const ms = m.tickets.milestones;
@@ -95,6 +105,30 @@ export function conceptionProblems(m: Manifest, s: ProjectState): string[] {
   if ((s.rounds ?? 0) < 2) p.push("entretien trop court : au moins 2 formulaires de questions (poser_questions) ; l'humain en sait plus que les documents");
   if (!s.assets.length)
     p.push("aucune demande d'assets : appelle demander_assets (modèles, textures, sons, images de référence du style…), même si l'usine peut tout générer : l'humain a peut-être des fichiers");
+  for (const sec of sectionStatus(m)) {
+    if (!sec.chars) continue;
+    const c = readFileSync(join(m.root, sec.path), "utf8");
+    if (/\b(TODO|TBD|à définir|à compléter)\b/i.test(c)) p.push(`section « ${sec.titre} » contient encore « à définir » : tranche ou demande à l'humain`);
+  }
+  return p;
+}
+
+/** Cycle de suite : le jeu existe ; il faut un vrai entretien, une conception mise à jour et du travail à faire. */
+function continuationProblems(m: Manifest, s: ProjectState): string[] {
+  const p: string[] = [];
+  for (const sec of sectionStatus(m)) if (!sec.done) p.push(`section « ${sec.titre} » ${sec.chars ? "trop courte (300 caractères minimum)" : "pas écrite"} (ecrire_section ${sec.id})`);
+  if ((s.rounds ?? 0) < 1) p.push("entretien : au moins 1 formulaire de questions (poser_questions) sur la suite du jeu");
+  if (s.questions) p.push("des questions attendent encore la réponse de l'humain");
+  for (const a of s.assets) if (a.obligatoire && !a.decision) p.push(`asset « ${a.id} » : l'humain n'a pas encore répondu`);
+  const locked = new Set(s.lockedMilestones ?? []);
+  const open = m.tickets.milestones.filter((x) => !locked.has(x.id));
+  if (!open.length) p.push("aucun jalon à réaliser : ajoute au moins un nouveau jalon pour la suite (definir_jalons)");
+  for (const x of open) if (!x.sortie?.length) p.push(`jalon ${x.id} : critères de sortie manquants`);
+  const since = s.cycleStartedAt ?? 0;
+  const touched = sectionStatus(m).filter((sec) => sec.chars && statSync(join(m.root, sec.path)).mtimeMs > since);
+  const before = new Set(s.cycleMilestones ?? []);
+  if (!touched.length && !m.tickets.milestones.some((x) => !before.has(x.id)))
+    p.push("rien n'a changé depuis le début du cycle : mets à jour les sections concernées (ecrire_section) et les jalons");
   for (const sec of sectionStatus(m)) {
     if (!sec.chars) continue;
     const c = readFileSync(join(m.root, sec.path), "utf8");
@@ -192,7 +226,8 @@ export function conceptionTools(host: ConceptionHost) {
   const jalons = defineTool({
     name: "definir_jalons",
     description:
-      "Définit les jalons du projet, dans l'ordre (remplace la liste). Le premier doit donner quelque chose de jouable vite (ex. se déplacer dans un décor minimal). Chaque jalon : objectif en une phrase et critères de sortie vérifiables (par un test, une capture ou l'humain).",
+      "Définit les jalons du projet, dans l'ordre (remplace la liste). Le premier doit donner quelque chose de jouable vite (ex. se déplacer dans un décor minimal). Chaque jalon : objectif en une phrase et critères de sortie vérifiables (par un test, une capture ou l'humain). " +
+      "Pendant une suite du jeu, les jalons déjà commencés ou validés sont figés : l'usine les garde tels quels en tête de liste, donne seulement les jalons à venir (nouveaux ou à reprendre), avec de nouveaux identifiants pour les nouveaux.",
     parameters: obj({
       jalons: arr(
         obj({
@@ -201,14 +236,19 @@ export function conceptionTools(host: ConceptionHost) {
           objectif: str(),
           sortie: arr(str(), { minItems: 1, description: "Critères de sortie vérifiables, chiffrés." }),
         }),
-        { minItems: 2, maxItems: 20 },
+        { minItems: 1, maxItems: 20 },
       ),
     }),
     execute: async (a) => {
       const ids = a.jalons.map((j) => j.id);
       if (new Set(ids).size !== ids.length) return fail("Identifiants de jalons en double.");
       if (ids.some((id) => !/^[A-Za-z][\w-]{0,7}$/.test(id))) return fail("Identifiants de jalons : courts, ex. M1, M2.");
-      const ms: MilestoneDef[] = a.jalons.map((j) => ({ id: j.id, title: j.titre, objectif: j.objectif, sortie: j.sortie }));
+      const locked = new Set(host.state().lockedMilestones ?? []);
+      const kept = m.tickets.milestones.filter((x) => locked.has(x.id));
+      const given = a.jalons.filter((j) => !locked.has(j.id));
+      const ignored = a.jalons.filter((j) => locked.has(j.id)).map((j) => j.id);
+      const ms: MilestoneDef[] = [...kept, ...given.map((j) => ({ id: j.id, title: j.titre, objectif: j.objectif, sortie: j.sortie }))];
+      if (new Set(ms.map((x) => x.id)).size !== ms.length) return fail("Identifiants de jalons en double.");
       writeFileSync(m.file, withMilestones(m.file, ms));
       m.tickets.milestones = ms;
       mkdirSync(conceptionDir(m), { recursive: true });
@@ -217,7 +257,11 @@ export function conceptionTools(host: ConceptionHost) {
         `# Jalons\n\n${ms.map((x) => `## ${x.id} — ${x.title}\n\n${x.objectif}\n\nSortie :\n${(x.sortie ?? []).map((c) => `- ${c}`).join("\n")}\n`).join("\n")}`,
       );
       host.event("conception", "info", `concepteur : ${ms.length} jalons définis`);
-      return text(`${ms.length} jalons enregistrés dans usine.yaml et docs/conception/11-jalons.md.`);
+      return text(
+        `${ms.length} jalons enregistrés dans usine.yaml et docs/conception/11-jalons.md.` +
+          (kept.length ? ` Figés (déjà commencés ou validés, gardés tels quels) : ${kept.map((x) => x.id).join(", ")}.` : "") +
+          (ignored.length ? ` Ignorés car figés : ${ignored.join(", ")}.` : ""),
+      );
     },
   });
 

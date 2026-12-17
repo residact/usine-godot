@@ -25,8 +25,14 @@ export async function probeModels(m: Manifest): Promise<ModelStatus> {
 
 /** Déclare chaque modèle cité par un rôle de usine.yaml sous le fournisseur « local ». */
 export function createLocalModels(m: Manifest): MutableModels {
-  const ids = [...new Set(Object.values(m.models.roles).map((r) => r.model))];
   const models = createModels();
+  applyLocalModels(models, m);
+  return models;
+}
+
+/** (Re)déclare les modèles d'après le manifeste : appelé aussi quand l'humain change le personnel (modèles, limites). */
+export function applyLocalModels(models: MutableModels, m: Manifest) {
+  const ids = [...new Set(Object.values(m.models.roles).map((r) => r.model))];
   const chat: Model<"openai-completions">[] = ids.map((id) => ({
     id,
     name: `${id} (local)`,
@@ -56,5 +62,4 @@ export function createLocalModels(m: Manifest): MutableModels {
       api: openAICompletionsApi(),
     }),
   );
-  return models;
 }
