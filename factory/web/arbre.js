@@ -1,12 +1,16 @@
 // Vue Arbre : jeu → cycles de conception → jalons → epics → tickets. Repli/dépli par nœud (gardé dans
 // localStorage), filtre texte, jalon courant mis en avant ; clic sur un ticket → tiroir (#/ticket/<ID>).
+// Le cycle choisi dans la barre du haut s'applique : un cycle seul (ses jalons et tickets), ou « tous » groupés par cycle.
 import { store } from "./api.js";
 import {
   h, fill, statusInfo, statusPill, typeLabel, gatePill, currentMilestone, segBar, statTile, sectionLabel,
   projectPhaseBadge, fmtDateTime, PHASE_LABELS, IN_FACTORY, IN_DESIGN, MS_STATUS,
 } from "./ui.js";
 import { icon } from "./icons.js";
-import { continueCard, cyclesList, cycleOf } from "./continue.js";
+import { cycleOf } from "./continue.js";
+import {
+  cyclesOf, selectedCycle, setSelectedCycle, cycleName, cycleEtatPill, cycleFilterNote, cycleCards, ETAT,
+} from "./cycles.js";
 
 /** Ordre des statuts dans les barres : du plus avancé au moins avancé. */
 const BAR_ORDER = ["termine", "test_humain", "revue", "verification", "en_cours", "bloque", "pret", "brouillon"];
@@ -47,7 +51,8 @@ export function mountTree(root) {
   const hideBox = h("input", { type: "checkbox", checked: hideDone, onchange: (e) => { hideDone = e.target.checked; persist(); render(true); } });
   const info = h("span.muted.small");
   const treeBox = h("ul.tree");
-  const scroller = h("div.arbre-scroll", treeBox);
+  const cycleBox = h("div.arbre-cycle");
+  const scroller = h("div.arbre-scroll", cycleBox, treeBox);
   const side = h("div.arbre-side-inner");
   root.append(h("div.arbre",
     h("div.arbre-main",
@@ -68,9 +73,10 @@ export function mountTree(root) {
     const tickets = st.tickets;
     const byId = new Map(tickets.map((t) => [t.id, t]));
     // Pas encore de jalon actif (conception en cours) : on montre ceux que le concepteur propose.
-    const msList = (st.milestones || []).length ? [...st.milestones]
-      : (c?.jalons || []).map((j) => ({ id: j.id, title: j.title, status: "a_venir", proposed: true }));
+    const msList = [...(st.milestones || [])];
     const known = new Set(msList.map((m) => m.id));
+    // Jalons proposés par le concepteur (cycle en conception), pas encore approuvés.
+    for (const j of c?.jalons || []) if (!known.has(j.id)) { known.add(j.id); msList.push({ id: j.id, title: j.title, status: "a_venir", proposed: true }); }
     for (const t of tickets) {
       if (t.milestone && !known.has(t.milestone)) {
         known.add(t.milestone);
@@ -89,7 +95,16 @@ export function mountTree(root) {
     }
     const sortT = (a, b) => (a.type === "epic" ? 0 : 1) - (b.type === "epic" ? 0 : 1) || a.id.localeCompare(b.id, "fr", { numeric: true });
     for (const l of [...kids.values(), ...tops.values()]) l.sort(sortT);
-    return { st, cfg, c, tickets, byId, msList, kids, tops, current: currentMilestone(st.milestones || []) };
+    const cycles = cyclesOf(st);
+    const cur = cycles.find((x) => x.courant);
+    // Cycle d'un jalon : celui que donne le serveur ; un jalon proposé appartient au cycle en conception.
+    const msCycle = new Map();
+    for (const ms of msList) msCycle.set(ms.id, cycles.find((x) => x.milestones.includes(ms.id))?.n
+      ?? (ms.proposed && cur ? cur.n : c?.milestoneCycles?.[ms.id] ?? 1));
+    const tCycle = new Map();
+    for (const cy of cycles) for (const id of cy.tickets) tCycle.set(id, cy.n);
+    const sel = cycles.length > 1 ? selectedCycle(cycles) : "tous";
+    return { st, cfg, c, tickets, byId, msList, kids, tops, current: currentMilestone(st.milestones || []), cycles, msCycle, tCycle, sel };
   }
 
   const matches = (t, cfg) => !q || norm(`${t.id} ${t.title} ${t.labels.join(" ")} ${t.type} ${typeLabel(cfg, t.type)}`).includes(q);
@@ -139,17 +154,20 @@ export function mountTree(root) {
 
   function render(force = false) {
     const m = model();
-    const sig = JSON.stringify([q, hideDone, [...open].sort(), selected,
+    const sig = JSON.stringify([q, hideDone, [...open].sort(), selected, m.sel, m.cycles,
       m.tickets.map((t) => [t.id, t.title, t.status, t.type, t.milestone, t.parent, t.run?.phase, t.run?.status]),
       m.st.milestones, m.c && [m.c.phase, m.c.cycle, m.c.cycles, m.c.lockedMilestones], m.st.factory?.running]);
     if (force || sig !== lastSig) {
       lastSig = sig;
       if (!initialized) {
-        open.add("root"); open.add("grp:locked"); open.add("grp:new");
+        open.add("root");
+        const cur = m.cycles.find((x) => x.courant);
+        if (cur) open.add("cy:" + cur.n);
         if (m.current) open.add("ms:" + m.current.id);
         initialized = true;
       }
       const top = scroller.scrollTop;
+      fill(cycleBox, m.sel !== "tous" ? cycleFilterNote(m.cycles) : null);
       fill(treeBox, rootNode(m));
       scroller.scrollTop = top;
       const shown = treeBox.querySelectorAll(".node.ticket, .node.epic").length;
@@ -167,7 +185,8 @@ export function mountTree(root) {
   function setAll(v) {
     const m = model();
     if (v) {
-      open.add("root"); open.add("cycles"); open.add("grp:locked"); open.add("grp:new");
+      open.add("root");
+      for (const cy of m.cycles) { open.add("cy:" + cy.n); open.add(`ms:${NONE}:${cy.n}`); }
       for (const ms of m.msList) open.add("ms:" + ms.id);
       open.add("ms:" + NONE);
       for (const t of m.tickets) if (m.kids.has(t.id)) open.add("t:" + t.id);
@@ -194,14 +213,15 @@ export function mountTree(root) {
 
   function rootNode(m) {
     const { st, c, cfg } = m;
-    const all = m.tickets;
+    const cy = m.sel !== "tous" ? m.cycles.find((x) => x.n === m.sel) : null;
+    const all = cy ? m.tickets.filter((t) => m.tCycle.get(t.id) === cy.n) : m.tickets;
     const { bar, total, done } = barFor(all, cfg, { max: 40 });
-    const cyc = cycleOf(c);
     const content = [
       h("span.node-icon", icon("game", 18)),
       h("span.row-title", st.project.name),
       projectPhaseBadge(st.project.phase),
-      c?.cycles?.length || cyc > 1 ? h("span.badge.accent", `cycle ${cyc}`) : null,
+      cy ? h("span.badge.accent", { title: cy.intent || "" }, `cycle ${cy.n} · ${cycleName(cy)}`)
+        : m.cycles.length > 1 ? h("span.badge", `${m.cycles.length} cycles`) : null,
       h("span.row-right", bar, h("span.ms-frac", `${done}/${total}`)),
     ];
     return node("root", "root", content, () => rootChildren(m), { forceOpen: !!q });
@@ -209,50 +229,56 @@ export function mountTree(root) {
 
   function rootChildren(m) {
     const { c } = m;
-    const out = [];
-    if (c?.cycles?.length && !q) out.push(cyclesNode(m));
     const locked = new Set(c?.lockedMilestones || []);
     const msNodes = (list) => list.map((ms) => milestoneNode(m, ms, locked.has(ms.id))).filter(Boolean);
-    if (cycleOf(c) >= 2 && locked.size) {
-      const old = m.msList.filter((ms) => locked.has(ms.id));
-      const fresh = m.msList.filter((ms) => !locked.has(ms.id));
-      const oldNodes = msNodes(old), freshNodes = msNodes(fresh);
-      if (oldNodes.length || !q) out.push(node("grp:locked", "group",
-        [h("span.node-icon", icon("lock", 15)), h("span.row-title", "Jalons figés"), h("span.row-sub", "commencés ou validés avant ce cycle")],
-        () => oldNodes, { forceOpen: !!q }));
-      if (freshNodes.length || !q) out.push(node("grp:new", "group",
-        [h("span.node-icon", icon("sparkles", 15)), h("span.row-title", `Cycle ${cycleOf(c)} · jalons ouverts`),
-          h("span.row-sub", IN_DESIGN.includes(c.phase) ? "le concepteur peut les modifier ou en ajouter" : "")],
-        () => freshNodes.length ? freshNodes : [h("li.tree-empty", "Pas encore de nouveau jalon : le concepteur les proposera.")],
-        { forceOpen: !!q }));
-    } else {
+    const out = [];
+    if (m.cycles.length < 2) {
       out.push(...msNodes(m.msList));
+      const none = milestoneNode(m, { id: NONE, title: "Hors jalon", status: null }, false);
+      if (none) out.push(none);
+    } else if (m.sel === "tous") {
+      for (const cy of [...m.cycles].sort((a, b) => a.n - b.n)) { const n = cycleNode(m, cy, msNodes); if (n) out.push(n); }
+    } else {
+      out.push(...msNodes(m.msList.filter((ms) => m.msCycle.get(ms.id) === m.sel)));
+      const none = milestoneNode(m, { id: NONE, title: "Hors jalon", status: null }, false, m.sel);
+      if (none) out.push(none);
+      const cy = m.cycles.find((x) => x.n === m.sel);
+      if (cy && !out.length && !q) out.push(h("li.tree-empty", ["conception", "validation_conception"].includes(cy.etat)
+        ? `Cycle ${cy.n} ${ETAT[cy.etat]} : les jalons apparaîtront quand le concepteur les proposera.` : "Pas encore de jalon ni de ticket dans ce cycle."));
     }
-    const none = milestoneNode(m, { id: NONE, title: "Hors jalon", status: null }, false);
-    if (none) out.push(none);
     if (!out.length) out.push(h("li.tree-empty", q ? "Aucun ticket ne correspond au filtre." : "Pas encore de jalon ni de ticket."));
     return out;
   }
 
-  function cyclesNode(m) {
-    const { c } = m;
-    const cur = cycleOf(c);
-    const rows = [...c.cycles].sort((a, b) => a.n - b.n).map((cy) => node("cyc:" + cy.n, "cycle-node",
-      [h("span.node-icon", icon("cycle", 14)),
-        h("span.row-title", cy.n === 1 ? "Cycle 1 · création" : `Cycle ${cy.n}`),
-        h("span.row-sub", { title: cy.intent || "" }, cy.intent || ""),
-        h("span.row-right",
-          h("span.muted.small", fmtDateTime(cy.startedAt)),
-          cy.approvedAt ? h("span.badge.run-ok", "approuvé") : cy.n === cur ? h("span.badge.accent", MS_STATUS.en_cours) : null)],
-      () => [], { hasKids: false, onRow: () => { location.hash = "#/conception"; } }));
-    return node("cycles", "group",
-      [h("span.node-icon", icon("cycle", 15)), h("span.row-title", "Cycles de conception"), h("span.row-sub", `${c.cycles.length} cycle${c.cycles.length > 1 ? "s" : ""}`)],
-      () => rows);
+  /** Niveau « Cycle n — intention » (vue « tous les cycles ») : état, progression, ticket d'architecture. */
+  function cycleNode(m, cy, msNodes) {
+    const { cfg } = m;
+    const ms = msNodes(m.msList.filter((x) => m.msCycle.get(x.id) === cy.n));
+    const none = milestoneNode(m, { id: NONE, title: "Hors jalon", status: null }, false, cy.n);
+    if (q && !ms.length && !none) return null;
+    const list = m.tickets.filter((t) => m.tCycle.get(t.id) === cy.n);
+    const { bar } = barFor(list, cfg, { max: 28 });
+    const content = [
+      h("span.node-icon", icon("cycle", 15)),
+      h("span.cy-num", String(cy.n)),
+      h("span.row-title", { title: cy.intent || "" }, cycleName(cy)),
+      cycleEtatPill(cy.etat),
+      cy.courant ? h("span.badge.accent", "cycle courant") : null,
+      cy.architectureTicket ? h("a.tid", { href: "#/ticket/" + cy.architectureTicket, title: "Ticket d'architecture du cycle", onclick: (e) => e.stopPropagation() }, cy.architectureTicket) : null,
+      h("span.row-right", h("span.muted.small", cy.milestones.length ? `${cy.milestones.length} jalon${cy.milestones.length > 1 ? "s" : ""}` : ""),
+        bar, h("span.ms-frac", { title: "Tickets de travail terminés / total" }, `${cy.progress.done}/${cy.progress.total}`),
+        h("button.link-btn.small", { type: "button", title: "N'afficher que ce cycle (partout)", onclick: (e) => { e.stopPropagation(); setSelectedCycle(cy.n); } }, "ce cycle seul")),
+    ];
+    return node("cy:" + cy.n, "cycle" + (cy.courant ? ".current" : "") + ".cy-" + cy.etat, content,
+      () => [...ms, ...(none ? [none] : [])].length ? [...ms, ...(none ? [none] : [])]
+        : [h("li.tree-empty", ["conception", "validation_conception"].includes(cy.etat) ? "Le concepteur proposera les jalons de ce cycle." : "Aucun jalon dans ce cycle.")],
+      { forceOpen: !!q });
   }
 
-  function milestoneNode(m, ms, isLocked) {
+  /** `only` : pour « Hors jalon », ne garder que les tickets de ce cycle. */
+  function milestoneNode(m, ms, isLocked, only = null) {
     const { cfg } = m;
-    const list = m.tops.get(ms.id) || [];
+    const list = (m.tops.get(ms.id) || []).filter((t) => only == null || m.tCycle.get(t.id) === only);
     const vis = visibility(m);
     const shownTop = list.filter((t) => vis(t));
     const isNone = ms.id === NONE;
@@ -261,7 +287,7 @@ export function mountTree(root) {
     const allIn = flatten(list, m);
     const { bar, total, done, n } = barFor(allIn, cfg);
     const isCurrent = !isNone && m.current?.id === ms.id;
-    const key = "ms:" + ms.id;
+    const key = "ms:" + ms.id + (isNone && only != null ? ":" + only : "");
     const counts = h("span.ms-counts", BAR_ORDER.filter((id) => n[id] && id !== "termine").slice(0, 4)
       .map((id) => h("span", { style: { "--c": statusInfo(cfg, id).color }, title: statusInfo(cfg, id).label }, String(n[id]))));
     const content = isNone
@@ -324,7 +350,7 @@ export function mountTree(root) {
   function renderSide(m) {
     const { st, cfg, c } = m;
     const msSel = selected && m.msList.find((x) => x.id === selected);
-    const sig = JSON.stringify([selected, st.project, st.milestones, c && [c.phase, c.cycle, c.cycles, c.lockedMilestones, c.jalons?.length],
+    const sig = JSON.stringify([selected, m.sel, m.cycles, st.project, st.milestones, c && [c.phase, c.cycle, c.cycles, c.lockedMilestones, c.jalons?.length],
       m.tickets.map((t) => [t.status, t.milestone]), st.factory?.running?.length]);
     if (sig === lastSideSig && side.childElementCount) return;
     // Ne pas écraser la carte « Continuer » pendant que l'humain y écrit.
@@ -350,10 +376,8 @@ export function mountTree(root) {
       h("section.side-block",
         sectionLabel("Statuts", `${(st.milestones || []).filter((x) => x.status === "valide").length}/${(st.milestones || []).length} jalons validés`),
         h("div.status-legend", cfg.statuses.map((s) => h("span", h("i.st-dot", { style: { "--c": s.color } }), s.label, h("b", String(n[s.id] || 0)))))),
-      c?.cycles?.length ? h("section.side-block", sectionLabel("Cycles de conception"), cyclesList(c)) : null,
-      st.project.phase === "production"
-        ? continueCard({ compact: true })
-        : IN_DESIGN.includes(st.project.phase) && cyc >= 2
+      h("section.side-block", sectionLabel("Cycles", h("span.muted.small", "clic : n'afficher que ce cycle")), cycleCards(m.cycles)),
+      IN_DESIGN.includes(st.project.phase) && cyc >= 2
           ? h("div.note.cc-cycle-note", `Cycle ${cyc} en conception : la production continue sur les jalons ouverts. `, h("a.link", { href: "#/conception" }, "Aller à la conception"))
           : null);
   }
@@ -378,7 +402,7 @@ export function mountTree(root) {
 
   render(true);
   return {
-    update(kind) { if (kind === "state") render(); },
+    update(kind) { if (kind === "state") render(); else if (kind === "cycle") render(true); },
     unmount() {},
   };
 }

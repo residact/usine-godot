@@ -23,7 +23,7 @@ function tail(text, max = 6000) {
 const msgSig = (m) => `${m.at}|${m.role}|${m.text?.length}|${m.thinking?.length}|${m.toolCalls?.length}|${m.tool?.callId}`;
 
 /** Composant de conversation : flux SSE, rendu incrémental, défilement collé en bas. */
-export function conversationComponent(cid, { onView, agentLabel } = {}) {
+export function conversationComponent(cid, { onView, agentLabel, userLabel } = {}) {
   const openKeys = new Set();
   const head = h("div.conv-head");
   const list = h("div.conv-messages");
@@ -64,7 +64,7 @@ export function conversationComponent(cid, { onView, agentLabel } = {}) {
 
   function who(m) {
     if (m.role === "assistant") return agentLabel || ROLE_LABEL[role] || "Assistant";
-    if (m.role === "user") return role === "pilote" || role === "concepteur" ? "Humain / usine" : "Consigne";
+    if (m.role === "user") return userLabel || (role === "pilote" || role === "concepteur" ? "Humain / usine" : "Consigne");
     if (m.role === "system") return "Système";
     return "Outil";
   }

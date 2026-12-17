@@ -3,7 +3,10 @@
 import { api, store, fileUrl } from "./api.js";
 import { conversationComponent } from "./conversation.js";
 import { h, clear, fill, md, toast, det, confirmBox, lightbox, fmtDateTime, projectPhaseBadge, gatePill, IN_DESIGN } from "./ui.js";
-import { continueCard, cyclesList, cycleOf } from "./continue.js";
+import { continueCard, cycleOf, openContinueModal } from "./continue.js";
+import {
+  cyclesOf, selectedCycle, setSelectedCycle, currentCycle, cycleName, cycleEtatPill, cycleProgress, ETAT,
+} from "./cycles.js";
 import { icon } from "./icons.js";
 
 const CATEGORIES = {
@@ -63,15 +66,17 @@ export function mountConception(root) {
   const sectionCache = new Map();    // path → { chars, text }
 
   const head = h("div.toolbar.cc-toolbar");
+  const frise = h("nav.cy-frise");
+  const sheetBox = h("div.cc-sheet");
   const banner = h("div.cc-banner");
   const questionsBox = h("div.cc-block");
   const assetsBox = h("div.cc-block");
   const convBox = h("div.cc-conv");
   const composer = h("div.composer.cc-composer");
   const docBox = h("div.cc-doc-inner");
-  root.append(h("div.conception",
-    h("div.cc-main", head, h("div.cc-scroll", banner, questionsBox, assetsBox, convBox, composer)),
-    h("aside.cc-doc", docBox)));
+  root.append(h("div.conception-wrap", frise, h("div.conception",
+    h("div.cc-main", head, h("div.cc-scroll", sheetBox, banner, questionsBox, assetsBox, convBox, composer)),
+    h("aside.cc-doc", docBox))));
 
   const cv = () => store.state.conception;
   const phase = () => cv()?.phase ?? store.phase;
@@ -88,7 +93,17 @@ export function mountConception(root) {
   function render() {
     const c = cv();
     if (!c) { fill(banner, h("div.empty", "Pas de conception pour ce projet.")); return; }
-    zone("head", [store.state.project?.name, c.phase, c.cycle], renderHead);
+    // Cycle montré : celui du sélecteur global (« tous » → le cycle courant).
+    const list = cyclesOf();
+    const selN = selectedCycle(list);
+    const cy = (selN === "tous" ? null : list.find((x) => x.n === selN)) ?? currentCycle(list);
+    // Le cycle courant en conception ou en validation : formulaires, sections, validation. Sinon : fiche de lecture.
+    const live = !!cy?.courant && IN_DESIGN.includes(c.phase);
+    zone("frise", [list, selN, store.phase], () => renderFrise(list, cy, selN));
+    zone("sheet", [cy, live, store.state.milestones, c.jalons, c.rejections?.length], () => fill(sheetBox, live ? null : cycleSheet(c, cy)));
+    for (const el of [banner, questionsBox, assetsBox]) el.hidden = !live;
+    convBox.hidden = composer.hidden = !cy?.courant;
+    zone("head", [store.state.project?.name, c.phase, c.cycle, cy?.n, live], () => renderHead(cy, live));
     zone("banner", [c.phase, c.rejections, c.submittedAt, c.approvedAt, c.architectureTicket, c.cycle, c.cycles], renderBanner);
     zone("questions", [c.phase, c.questions?.askedAt ?? null], renderQuestions);
     zone("assets", [c.phase, c.assets], () => renderAssets());
@@ -99,15 +114,78 @@ export function mountConception(root) {
 
   /* ----- En-tête ----- */
 
-  function renderHead() {
+  function renderHead(cy, live) {
     const c = cv();
     const cyc = cycleOf(c);
+    const prod = store.phase === "production";
     fill(head, h("h2", "Conception"), projectPhaseBadge(c.phase),
-      cyc > 1 || c.cycles?.length ? h("span.badge.accent", icon("cycle", 12), `cycle ${cyc}`) : null,
-      h("span.muted", editable()
+      cy ? h("span.badge.accent", icon("cycle", 12), `cycle ${cy.n}${cy.courant ? "" : " (passé)"}`) : null,
+      h("span.muted", live
         ? cyc > 1 ? "Le concepteur prépare la suite du jeu ; la production continue sur les jalons ouverts."
           : "Le concepteur t'interroge et écrit le document de conception section par section."
-        : "Conception approuvée : consultation seule."));
+        : cy && !cy.courant ? "Cycle passé : consultation seule." : "Conception approuvée : consultation seule."),
+      h("span.spacer"),
+      prod ? h("button.btn.primary", { type: "button", onclick: openContinueModal, title: "Ouvrir un nouveau cycle de conception ; la production continue" },
+        icon("plus", 14), `Nouveau cycle (${cyc + 1})`) : null);
+  }
+
+  /** Frise des cycles : 1 → 2 → … → ＋, synchronisée avec le sélecteur de la barre du haut. */
+  function renderFrise(list, cy, selN) {
+    const prod = store.phase === "production";
+    const items = [];
+    list.forEach((x, i) => {
+      if (i) items.push(h("span.cy-arrow", icon("chevron", 14)));
+      items.push(h("button.cy-step" + (cy?.n === x.n ? ".active" : "") + (x.courant ? ".courant" : "") + ".cy-" + x.etat, {
+        type: "button", title: `${x.intent || ""} — ${ETAT[x.etat] || x.etat}`, onclick: () => setSelectedCycle(x.n),
+      },
+        h("span.cy-num", String(x.n)),
+        h("span.cy-step-body", h("span.cy-step-title", cycleName(x)),
+          h("span.cy-step-meta", cycleEtatPill(x.etat), cycleProgress(x.progress)))));
+    });
+    items.push(h("span.cy-arrow", icon("chevron", 14)));
+    items.push(h("button.cy-step.add", {
+      type: "button", disabled: !prod, onclick: openContinueModal,
+      title: prod ? "Ouvrir un nouveau cycle de conception" : "Possible en production seulement : termine d'abord le cycle en cours",
+    }, h("span.cy-num", icon("plus", 13)), h("span.cy-step-body", h("span.cy-step-title", "Nouveau cycle"),
+      h("span.cy-step-meta.muted.small", prod ? "la production continue" : "en production seulement"))));
+    fill(frise, h("div.cy-frise-track", items),
+      selN === "tous" ? h("span.muted.small.cy-frise-hint", "Tous les cycles sont affichés ailleurs ; ici, le cycle courant.") : null);
+  }
+
+  /** Fiche de lecture d'un cycle (passé, en architecture ou en production). */
+  function cycleSheet(c, cy) {
+    if (!cy) return null;
+    const ms = (store.state.milestones || []).filter((m) => cy.milestones.includes(m.id));
+    const jal = new Map((c.jalons || []).map((j) => [j.id, j]));
+    const pct = cy.progress.total ? Math.round((cy.progress.done / cy.progress.total) * 100) : 0;
+    return h("section.cy-sheet" + (cy.courant ? ".courant" : ""),
+      h("div.cy-sheet-head",
+        h("span.cy-num.big", String(cy.n)),
+        h("div.cy-sheet-title",
+          h("div.eyebrow", cy.n === 1 ? "Cycle 1 · création du jeu" : `Cycle ${cy.n} · suite du jeu`),
+          h("h3", cy.intent || cycleName(cy))),
+        h("span.spacer"), cycleEtatPill(cy.etat), cy.courant ? h("span.badge.accent", "cycle courant") : null),
+      h("div.cy-sheet-facts",
+        h("div", h("span.field-label", "Commencé"), h("span", cy.startedAt ? fmtDateTime(cy.startedAt) : "à la création du jeu")),
+        h("div", h("span.field-label", "Conception approuvée"), h("span", cy.approvedAt ? fmtDateTime(cy.approvedAt) : "pas encore")),
+        h("div", h("span.field-label", "Architecture"), cy.architectureTicket
+          ? h("a.link.mono", { href: "#/ticket/" + cy.architectureTicket }, cy.architectureTicket) : h("span.muted", "—")),
+        h("div", h("span.field-label", "Avancement"), h("span", `${cy.progress.done} / ${cy.progress.total} tickets · ${pct} %`))),
+      cycleProgress(cy.progress, { wide: true }),
+      h("div.section-head", h("h3", "Jalons du cycle ", h("span.muted", String(ms.length))), h("span.spacer"),
+        h("a.btn.small.ghost", { href: "#/arbre", onclick: () => setSelectedCycle(cy.n) }, icon("tree", 13), "Dans l'arbre"),
+        h("a.btn.small.ghost", { href: "#/tickets", onclick: () => setSelectedCycle(cy.n) }, icon("kanban", 13), `Tickets (${cy.tickets.length})`)),
+      ms.length ? h("div.milestones", ms.map((m) => {
+        const p = m.total ? Math.round((m.done / m.total) * 100) : 0;
+        const j = jal.get(m.id);
+        return h("a.ms-row.ms-" + m.status, { href: `#/tickets?m=${encodeURIComponent(m.id)}` },
+          h("div.ms-head", h("strong", m.id), h("span.ms-title", { title: m.title }, m.title), h("span.spacer"),
+            h("span.mono.muted.small", `${m.done}/${m.total}`), gatePill(m.status)),
+          j?.objectif ? h("div.small.muted", j.objectif) : null,
+          h("div.ms-bar", h("div.ms-fill", { style: { width: p + "%" } })));
+      })) : h("div.empty", ["conception", "validation_conception"].includes(cy.etat) ? "Le concepteur proposera les jalons de ce cycle." : "Aucun jalon dans ce cycle."),
+      cy.courant && store.phase === "production" ? continueCard() : null,
+      cy.courant && c.rejections?.length ? rejectionsList(c) : null);
   }
 
   /* ----- Bandeau : validation, refus, lecture seule ----- */
@@ -449,7 +527,6 @@ export function mountConception(root) {
           ? h("ul.cc-problems", c.problemes.map((p) => h("li", p)))
           : h("div.muted.small", "Rien : le concepteur peut soumettre la conception.")) : null,
       jalonsBlock(c),
-      c.cycles?.length ? h("section.cc-doc-block", h("h3", "Cycles de conception ", h("span.muted", String(c.cycles.length))), cyclesList(c)) : null,
       h("section.cc-doc-block",
         h("h3", "Documents de référence ", h("span.muted", String(c.references.length))),
         c.references.length ? h("ul.cc-links", c.references.map((f) => {
@@ -508,7 +585,7 @@ export function mountConception(root) {
 
   render();
   return {
-    update(kind) { if (kind === "state") render(); },
+    update(kind) { if (kind === "state" || kind === "cycle") render(); },
     unmount() { conv?.destroy(); },
   };
 }

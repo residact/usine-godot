@@ -8,6 +8,7 @@ const convLink = (cid, label) => cid != null ? h("a.link", { href: `#/conversati
 export const sortRuns = (runs) => [...runs].sort((a, b) => b.attempt - a.attempt || b.startedAt - a.startedAt);
 
 export function runStatusBadge(r) {
+  if (r.status === "running" && r.paused) return h("span.badge.paused", { title: "Suspendu par la pause de l'usine : reprendra à sa phase" }, "en pause");
   return h("span.badge.run-" + r.status, RUN_STATUS[r.status] || r.status);
 }
 

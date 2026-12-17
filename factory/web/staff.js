@@ -41,7 +41,7 @@ export function mountStaff(root) {
   root.append(box);
 
   const snapshot = (s) => ({
-    roles: Object.fromEntries(s.roles.map((r) => [r.role, { model: r.model, thinking: r.thinking }])),
+    roles: Object.fromEntries(s.roles.map((r) => [r.role, { model: r.model, thinking: r.thinking, maxTokens: r.maxTokensOwn ?? null }])),
     ...Object.fromEntries(NUM_KEYS.map((k) => [k, s[k]])),
   });
 
@@ -76,6 +76,7 @@ export function mountStaff(root) {
       const ch = {};
       if (v.model !== o.model && String(v.model || "").trim()) ch.model = String(v.model).trim();
       if (v.thinking !== o.thinking) ch.thinking = v.thinking;
+      if ((v.maxTokens ?? null) !== (o.maxTokens ?? null) && !Number.isNaN(v.maxTokens)) ch.maxTokens = v.maxTokens ?? null;
       if (Object.keys(ch).length) (out.roles ??= {})[role] = ch;
     }
     for (const k of NUM_KEYS) if (draft[k] !== base[k] && draft[k] !== null && draft[k] !== undefined) out[k] = draft[k];
@@ -90,6 +91,12 @@ export function mountStaff(root) {
     if (Number.isInteger(cw) && Number.isInteger(mt) && mt * 2 > cw) w.maxTokens = `maxTokens × 2 (${fmtTokens(mt * 2)}) dépasse la fenêtre (${fmtTokens(cw)}).`;
     if (Number.isInteger(cw) && Number.isInteger(pc) && Number.isInteger(mt) && pc > cw - mt) w.pilotCompactAt = "Le résumé doit se déclencher avant la réserve de réponse.";
     if (Number.isInteger(draft.parallel) && (draft.parallel < 1 || draft.parallel > 8)) w.parallel = "Entre 1 et 8.";
+    for (const [role, v] of Object.entries(draft.roles)) {
+      const m = v.maxTokens;
+      if (m == null) continue;
+      if (!Number.isInteger(m) || m < 1024 || m > 262144) w[`role:${role}`] = "Entre 1 024 et 262 144 jetons.";
+      else if (Number.isInteger(cw) && m * 2 > cw) w[`role:${role}`] = `× 2 (${fmtTokens(m * 2)}) dépasse la fenêtre (${fmtTokens(cw)}).`;
+    }
     return w;
   }
 
@@ -140,6 +147,14 @@ export function mountStaff(root) {
       const dirty = !!ch.roles?.[role];
       ref.card.classList.toggle("dirty", dirty);
       ref.badge.hidden = !dirty;
+      const bad = w[`role:${role}`];
+      const own = draft.roles[role]?.maxTokens;
+      ref.mtWrap.classList.toggle("bad", !!bad);
+      ref.mtWrap.classList.toggle("dirty", !!ch.roles?.[role] && "maxTokens" in ch.roles[role]);
+      ref.mtInput.placeholder = `global (${fmtTokens(draft.maxTokens)})`;
+      ref.mtReset.hidden = own == null;
+      ref.mtHint.className = bad ? "field-err" : "hint";
+      ref.mtHint.textContent = bad || (own == null ? `Suit la limite globale (${fmtTokens(draft.maxTokens)}).` : `Propre à ce rôle ; la limite globale reste ${fmtTokens(draft.maxTokens)}.`);
     }
     fill(parts.head,
         h("h2", "Personnel"),
@@ -176,6 +191,14 @@ export function mountStaff(root) {
     const usage = role === "pilote" ? staff.usage?.pilote : role === "concepteur" ? staff.usage?.concepteur : staff.usage?.ouvriers;
     const shared = role === "ouvrier" || role === "relecteur";
     const badge = h("span.badge.accent", { hidden: !dirty }, "modifié");
+    // Jetons de réponse propres au rôle (vide = limite globale).
+    const mtInput = h("input", { type: "number", min: "1024", max: "262144", step: "1024", value: d.maxTokens ?? "",
+      placeholder: `global (${fmtTokens(draft.maxTokens)})`,
+      oninput: (e) => { const v = e.target.value.trim(); d.maxTokens = v === "" ? null : Number(v); live(); } });
+    const mtReset = h("button.icon-btn.small", { type: "button", title: "Revenir à la limite globale", hidden: d.maxTokens == null,
+      onclick: () => { d.maxTokens = null; mtInput.value = ""; live(); } }, icon("x", 14));
+    const mtHint = h("span.hint");
+    const mtWrap = h("div.field.role-mt", h("span.field-label", "Jetons de réponse max"), h("div.unit-input", mtInput, h("span", "jetons"), mtReset), mtHint);
     const card = h("article.role-card" + (dirty ? ".dirty" : ""),
       h("div.role-top", h("span.avatar." + role, def.label[0]),
         h("div", h("div.role-name", def.label), h("div.role-apply" + (def.now ? ".now" : ""), def.now ? "appliqué tout de suite" : "à sa prochaine tâche")),
@@ -187,12 +210,13 @@ export function mountStaff(root) {
         h("div.think", THINKING.map(([v, short, long]) => h("button" + (d.thinking === v ? ".active" : ""), {
           type: "button", title: long, onclick: () => { d.thinking = v; render(); },
         }, short)))),
+      mtWrap,
       h("div.role-stats",
         statTile(String(r.conversations ?? 0), "conversations"),
         statTile(fmtTokens(usage?.input ?? 0), shared ? "entrée*" : "entrée"),
         statTile(fmtTokens(usage?.output ?? 0), shared ? "sortie*" : "sortie")),
       shared ? h("div.muted.small", `* ouvriers et relecteurs ensemble${staff.usage?.runs != null ? `, sur ${staff.usage.runs} run${staff.usage.runs > 1 ? "s" : ""}` : ""}`) : null);
-    cardRefs.set(role, { card, badge });
+    cardRefs.set(role, { card, badge, mtInput, mtReset, mtHint, mtWrap });
     return card;
   }
 

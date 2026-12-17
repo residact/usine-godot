@@ -4,7 +4,8 @@
 import { api, fileUrl } from "./api.js";
 import { h, fill, toast, lightbox } from "./ui.js";
 
-export function imageAttacher(prefix) {
+/** `kind` : forme donnée à une image ajoutée (« piece » : pièce jointe, « asset » : fichier du jeu, ex. référence d'atelier). */
+export function imageAttacher(prefix, { kind: defaultKind = "piece" } = {}) {
   const items = []; // { path, file, kind }
   const input = h("input", { type: "file", accept: "image/*", multiple: true, hidden: true,
     onchange: (e) => { add([...e.target.files]); e.target.value = ""; } });
@@ -30,8 +31,8 @@ export function imageAttacher(prefix) {
       try {
         const ext = (f.name.match(/\.(\w+)$/)?.[1] || f.type.split("/")[1] || "png").toLowerCase().replace("jpeg", "jpg");
         const file = new File([f], `${prefix}-${Date.now().toString(36)}.${ext}`, { type: f.type });
-        const { path } = await api.upload(file, "piece");
-        items.push({ path, file, kind: "piece" });
+        const { path } = await api.upload(file, defaultKind);
+        items.push({ path, file, kind: defaultKind });
       } catch (err) {
         toast(`Image non envoyée : ${err.message}`, "error");
       }
@@ -67,6 +68,8 @@ export function imageAttacher(prefix) {
   render();
   return {
     button: h("span", input, button), thumbs, bind,
+    /** Ajoute des fichiers (ex. capture de la visionneuse) comme s'ils étaient collés. */
+    add: (files) => add(files),
     paths: () => items.map((x) => x.path),
     assets: () => items.filter((x) => x.kind === "asset").map((x) => x.path),
     clear: () => { items.length = 0; render(); },

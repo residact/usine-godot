@@ -2,8 +2,16 @@
 import { api, store } from "./api.js";
 import { h, fill, toast, phaseBar, fmtDur, fmtTokens, PHASE_LABELS, statusPill, phaseNotice, gatePill, currentMilestone } from "./ui.js";
 import { timelineList, verdictBadge } from "./runs.js";
-import { openContinueModal, cycleOf } from "./continue.js";
+import { cycleOf } from "./continue.js";
 import { icon } from "./icons.js";
+import { cyclesOf, selectedCycleObj, cycleFilterNote } from "./cycles.js";
+
+/** Sous-onglets de l'onglet Usine. */
+export function usineNav(active) {
+  return h("nav.subnav",
+    h("a" + (active === "apercu" ? ".active" : ""), { href: "#/usine" }, icon("activity", 14), "Vue d'ensemble"),
+    h("a" + (active === "mesures" ? ".active" : ""), { href: "#/usine/mesures" }, icon("gauge", 14), "Mesures"));
+}
 const LEVELS = [["info", "Info"], ["ok", "Succès"], ["warn", "Alertes"], ["error", "Erreurs"]];
 
 export function mountDashboard(root) {
@@ -19,7 +27,7 @@ export function mountDashboard(root) {
     sections.running,
     h("div.dash-bottom", sections.milestones, sections.timeline));
   root.append(h("div.dashboard",
-    h("div.view-head", { style: { padding: "0 0 2px" } }, h("h2", "Usine"), h("span.sub", "Serveur de modèles, ouvriers, métriques, jalons et événements en direct.")),
+    h("div.view-head", { style: { padding: "0 0 2px" } }, h("h2", "Usine"), usineNav("apercu"), h("span.sub", "Serveur de modèles, ouvriers, jalons et événements en direct.")),
     sections.notice, noFactory, grid));
 
   /** Ne re-rend une section que si ses données ont changé (évite de casser un clic en cours). */
@@ -45,7 +53,9 @@ export function mountDashboard(root) {
     section("metrics", f.metrics, renderMetrics);
     const active = f.running.map((id) => tickets.find((t) => t.id === id)).filter(Boolean);
     section("running", active.map((t) => [t.id, t.title, t.status, t.run]), () => renderRunning(active));
-    section("milestones", [milestones, phase, cycleOf(store.state.conception)], () => renderMilestones(milestones));
+    const cy = cyclesOf().length > 1 ? selectedCycleObj() : null;
+    const msShown = cy ? milestones.filter((m) => cy.milestones.includes(m.id)) : milestones;
+    section("milestones", [msShown, phase, cycleOf(store.state.conception), cy?.n], () => renderMilestones(msShown, cy));
     section("timeline", [timeline.length, timeline.at(-1)?.at, [...levels]], () => renderTimeline(timeline));
   }
 
@@ -68,7 +78,7 @@ export function mountDashboard(root) {
           store.emit("state");
         } catch (e) { toast(e.message, "error"); toggle.disabled = false; }
       },
-    }, c.paused ? "Reprendre" : "Mettre en pause");
+    }, c.paused ? "Reprendre" : "Pause");
     const par = h("select", {
       value: String(c.parallel),
       onchange: async (e) => {
@@ -82,8 +92,12 @@ export function mountDashboard(root) {
     return [
       h("h3", "Usine"),
       h("div.big-state." + (c.paused ? "warn" : "ok"), c.paused ? "En pause" : "En marche"),
-      h("div.muted.small", c.paused ? "Aucun nouveau ticket ne sera pris ; les ouvriers en cours terminent." : `${c.running} ouvrier(s) au travail`),
-      h("div.control-row", toggle),
+      h("div.muted.small", c.paused
+        ? `Les tâches en cours sont suspendues (${c.running}) et reprendront là où elles en sont ; aucun nouveau ticket ne démarre.`
+        : `${c.running} ouvrier(s) au travail`),
+      h("div.control-row", toggle, h("span.muted.small.pause-hint", c.paused
+        ? "Reprendre : chaque tâche repart de sa phase."
+        : "Pause : les tâches en cours sont suspendues et reprendront là où elles en sont.")),
       h("label.control-row", h("span", "Ouvriers simultanés"), par),
     ];
   }
@@ -108,12 +122,14 @@ export function mountDashboard(root) {
       h("h3", "En cours maintenant ", h("span.muted", `${active.length}`)),
       active.length ? h("div.running-grid", active.map((t) => {
         const r = t.run;
-        return h("article.run-tile",
+        return h("article.run-tile" + (r?.paused ? ".paused" : ""),
           h("div.card-head", h("a.tid.link", { href: `#/ticket/${t.id}` }, t.id), statusPill(cfg, t.status), h("span.spacer"),
             r ? h("span.mono.muted", { dataset: { since: r.startedAt } }, fmtDur(Date.now() - r.startedAt)) : null),
           h("a.run-title", { href: `#/ticket/${t.id}` }, t.title),
           r ? [
-            h("div.run-line", h("span.phase", PHASE_LABELS[r.phase] || r.phase), h("span.muted", `essai ${r.attempt} · ${r.worker.model}`)),
+            h("div.run-line",
+              r.paused ? h("span.phase.paused", { title: "Suspendu par la pause de l'usine : reprendra à cette phase" }, icon("pause", 11), "en pause") : null,
+              h("span.phase", PHASE_LABELS[r.phase] || r.phase), h("span.muted", `essai ${r.attempt} · ${r.worker.model}`)),
             phaseBar(r, true),
             r.reviews.length ? h("div.rev-chips", r.reviews.map((rv) => h("span.rev-chip", rv.label, " ", verdictBadge(rv)))) : null,
             h("div.run-links",
@@ -124,20 +140,20 @@ export function mountDashboard(root) {
     ];
   }
 
-  function renderMilestones(ms) {
+  function renderMilestones(ms, cy) {
     const cur = currentMilestone(ms);
-    const prod = store.phase === "production";
     return [
-      h("div.section-head", h("h3", "Jalons ", h("span.muted", `cycle ${cycleOf(store.state.conception)}`)), h("span.spacer"),
+      h("div.section-head", h("h3", "Jalons ", h("span.muted", cy ? `cycle ${cy.n}` : "tous les cycles")), h("span.spacer"),
         h("a.btn.small.ghost", { href: "#/arbre", title: "Vue en arbre du projet" }, icon("tree", 13), "Arbre"),
-        prod ? h("button.btn.small", { type: "button", onclick: openContinueModal, title: "Ouvrir un nouveau cycle de conception" }, icon("sparkles", 13), "Continuer le jeu") : null),
+      ),
       ms.length ? h("div.milestones", ms.map((m) => {
         const pct = m.total ? Math.round((m.done / m.total) * 100) : 0;
         return h("a.ms-row.ms-" + m.status + (cur?.id === m.id ? ".current" : ""), { href: `#/tickets?m=${encodeURIComponent(m.id)}` },
           h("div.ms-head", h("strong", m.id), h("span.ms-title", { title: m.title }, m.title), h("span.spacer"),
             h("span.mono.muted.small", `${m.done}/${m.total}`), gatePill(m.status)),
           h("div.ms-bar", h("div.ms-fill", { style: { width: pct + "%" } })));
-      })) : h("div.empty", "Aucun jalon."),
+      })) : h("div.empty", cy ? `Aucun jalon dans le cycle ${cy.n} pour l'instant.` : "Aucun jalon."),
+      cy ? cycleFilterNote() : null,
     ];
   }
 
@@ -154,7 +170,7 @@ export function mountDashboard(root) {
 
   render();
   return {
-    update(kind) { if (kind === "state" || kind === "timeline") render(); },
+    update(kind) { if (kind === "state" || kind === "timeline" || kind === "cycle") render(); },
     unmount() {},
   };
 }

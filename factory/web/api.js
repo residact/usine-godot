@@ -48,7 +48,13 @@ export const api = {
       return await req("POST", "/api/game/play");
     } catch (e) {
       if (!isMissingRoute(e)) throw e;
-      return req("POST", "http://127.0.0.1:4801/play");
+      try {
+        return await req("POST", "http://127.0.0.1:4801/play");
+      } catch (e2) {
+        // Ni la route (usine pas encore redémarrée) ni le relais : dire quoi faire plutôt que « Serveur injoignable ».
+        if (e2 instanceof ApiError && !e2.status) throw new ApiError("Redémarre l'usine pour lancer le jeu depuis l'interface (ou lance tools/jouer.sh)");
+        throw e2;
+      }
     }
   },
   projects: () => req("GET", "/api/projects"),
@@ -65,6 +71,17 @@ export const api = {
   /** Personnel : modèles, réflexion, limites. PUT n'envoie que ce qui change. */
   staff: () => req("GET", "/api/staff"),
   putStaff: (patch) => req("PUT", "/api/staff", patch),
+  /** Mesures : inférence (par rôle, par jour), runs, phases, types, contrôles. */
+  metrics: () => req("GET", "/api/metrics"),
+  /** Inventaire des assets du jeu et ateliers. */
+  assets: () => req("GET", "/api/assets"),
+  assetHistory: (path) => req("GET", `/api/assets/history?path=${enc(path)}`),
+  ateliers: () => req("GET", "/api/ateliers"),
+  atelier: (id) => req("GET", `/api/ateliers/${enc(id)}`),
+  createAtelier: (body) => req("POST", "/api/ateliers", body),
+  atelierMessage: (id, text, images = []) => req("POST", `/api/ateliers/${enc(id)}/message`, images.length ? { text, images } : { text }),
+  validerAtelier: (id, version, note) => req("POST", `/api/ateliers/${enc(id)}/valider`, { ...(version ? { version } : {}), ...(note ? { note } : {}) }),
+  abandonnerAtelier: (id) => req("POST", `/api/ateliers/${enc(id)}/abandonner`),
   /** Envoie un fichier brut (corps = le fichier) ; renvoie { path } relatif au dépôt du jeu. */
   /** kind : « asset » (fichier du jeu, commité) ou « piece » (pièce jointe de retour, hors git). */
   upload: async (file, kind = "asset") => {
@@ -93,6 +110,8 @@ export const api = {
 };
 
 export const fileUrl = (path) => `/api/files?path=${enc(path)}`;
+/** Un asset à une révision git donnée (comparer avant/après). */
+export const assetRevUrl = (path, rev) => `/api/assets/file?path=${enc(path)}&rev=${enc(rev)}`;
 
 /* ---------- Magasin global ---------- */
 

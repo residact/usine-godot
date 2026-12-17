@@ -253,8 +253,15 @@ export function toast(message, kind = "info") {
   setTimeout(() => t.remove(), kind === "error" ? 6500 : 3500);
 }
 
-export function modal({ title, body, actions = [], wide = false }) {
-  const close = () => { overlay.remove(); document.removeEventListener("keydown", onKey); };
+export function modal({ title, body, actions = [], wide = false, onClose }) {
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    overlay.remove();
+    document.removeEventListener("keydown", onKey, true);
+    onClose?.();
+  };
   const onKey = (e) => { if (e.key === "Escape") { e.stopPropagation(); close(); } };
   const box = h("div.modal" + (wide ? ".wide" : ""),
     h("div.modal-head", h("h2", title), h("button.icon-btn", { onclick: close, title: "Fermer (Échap)", type: "button" }, icon("x", 18))),
@@ -274,6 +281,7 @@ export function confirmBox(title, text, label, kind = "danger") {
     let done = false;
     const close = modal({
       title, body: h("p", text),
+      onClose: () => { if (!done) resolve(false); },
       actions: [
         { label: "Annuler", onClick: (c) => { done = true; c(); resolve(false); } },
         { label, kind, onClick: (c) => { done = true; c(); resolve(true); } },

@@ -80,7 +80,9 @@ export function mountTicket(root, id, onClose) {
     fill(head, 
       h("div.tp-title-row",
         h("span.tid.big", t.id), statusPill(cfg, t.status),
-        t.run?.status === "running" ? h("span.badge.running", `dans l'usine · essai ${t.run.attempt}`) : null,
+        t.run?.status === "running" ? (t.run.paused
+          ? h("span.badge.paused", { title: "Suspendu par la pause de l'usine : reprendra là où il en est" }, `en pause · essai ${t.run.attempt}`)
+          : h("span.badge.running", `dans l'usine · essai ${t.run.attempt}`)) : null,
         h("span.spacer"),
         h("span.muted.small", `${t.path} · modifié ${fmtAgo(t.updated)}`),
         closeBtn()),

@@ -2,8 +2,11 @@
 // Lancement : cd factory && npx tsx scripts/mock-api.ts   →  http://127.0.0.1:4899
 // Hub : trois jeux (Trois Planètes en production, Le Jardin des brumes en conception, un troisième au dossier introuvable).
 // MOCK_PROJET=<slug> choisit le projet ouvert au démarrage (défaut : jardin-des-brumes) ; MOCK_PROJET=aucun démarre sans projet.
+// MOCK_MESURES=vides : /api/metrics sans inférence mesurée (usine fraîchement redémarrée). Assets réels de démonstration : scripts/mock-assets/.
 import express, { type Request, type Response } from "express";
 import { fileURLToPath } from "node:url";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 
 const PORT = Number(process.env.PORT || 4899);
 const WEB = fileURLToPath(new URL("../web", import.meta.url));
@@ -120,6 +123,7 @@ const tickets: Any[] = [
   T(20, "Correctif : couture visible au pôle nord", "pret", "correctif", "J1", ["correctif", "relief"], { parent: "T-0005", priority: 1,
     files: ["game/scripts/planet/terrain.gd", "game/tests/planet/test_terrain.gd"] }),
   T(21, "Mettre à jour docs/plan.md après J1", "brouillon", "integration", null, ["docs"], { priority: 3 }),
+  T(23, "Architecture : mise à jour pour le cycle 2", "termine", "architecture", null, ["architecture"], { attempts: 1, priority: 1, created: iso(NOW - 19 * 24 * 60 * MIN), files: ["game/", "docs/architecture.md", "docs/plan.md"] }),
 ];
 const byId = (id: string) => tickets.find((t) => t.id === id);
 
@@ -263,6 +267,8 @@ function computeTickets(b: Bundle) {
     const rs = b.runs.filter((r) => r.ticketId === t.id).sort((x, y) => y.attempt - x.attempt);
     t.run = rs[0] || null;
   }
+  // Pause de l'usine : les runs en cours sont suspendus à leur phase (RunSummary.paused).
+  for (const r of b.runs) r.paused = !!b.factory.paused && r.status === "running";
 }
 
 function milestonesOf(b: Bundle) {
@@ -405,7 +411,9 @@ type Bundle = {
   c: {
     conversationId: number | null; questions: Any | null; assets: Any[]; submittedAt: number | null; approvedAt: number | null;
     rejections: string[]; architectureTicket: string | null; jalons: Any[]; references: string[];
-    cycle: number; cycles: { n: number; intent: string; startedAt: number; approvedAt: number | null }[]; lockedMilestones: string[];
+    cycle: number; cycles: { n: number; intent: string; startedAt: number; approvedAt: number | null; architectureTicket?: string | null }[]; lockedMilestones: string[];
+    /** Cycle d'origine de chaque jalon (1 par défaut). */
+    milestoneCycles: Record<string, number>;
   };
   /** Personnel (extrait de usine.yaml) : rôles, limites. */
   staff: Any;
@@ -448,13 +456,41 @@ function problemsOf(b: Bundle) {
 }
 
 const stripDir = (prefix: string, paths: string[]) => paths.filter((f) => f.startsWith(prefix)).map((f) => f.slice(prefix.length));
+/** Vue des cycles (même calcul que cyclesView() du serveur) : état, jalons, tickets, progression. */
+const NOT_WORK = ["epic", "architecture", "test_humain"];
+function cyclesView(b: Bundle) {
+  const cur = b.c.cycle ?? 1;
+  const msCycle = (id: string) => b.c.milestoneCycles[id] ?? 1;
+  const ms = milestonesOf(b);
+  const cycleOfTicket = (t: Any) => {
+    if (t.milestone) return msCycle(t.milestone);
+    const arch = b.c.cycles.find((c) => c.architectureTicket === t.id);
+    if (arch) return arch.n;
+    const created = Date.parse(t.created);
+    return [...b.c.cycles].reverse().find((c) => created >= c.startedAt)?.n ?? 1;
+  };
+  return b.c.cycles.map((c) => {
+    const milestones = ms.filter((x) => msCycle(x.id) === c.n).map((x) => x.id);
+    const tickets = b.tickets.filter((t) => cycleOfTicket(t) === c.n);
+    const work = tickets.filter((t) => !NOT_WORK.includes(t.type));
+    const allValid = milestones.length > 0 && milestones.every((id) => ms.find((x) => x.id === id)?.status === "valide");
+    const etat = c.n === cur && b.phase !== "production" ? b.phase : allValid ? "termine" : "production";
+    return {
+      n: c.n, intent: c.intent, startedAt: c.startedAt || null, approvedAt: c.approvedAt, architectureTicket: c.architectureTicket ?? null,
+      courant: c.n === cur, etat, milestones, tickets: tickets.map((t) => t.id),
+      progress: { done: work.filter((t) => t.status === "termine").length, total: work.filter((t) => t.status !== "abandonne").length },
+    };
+  });
+}
+
 function conceptionView(b: Bundle) {
   return {
     phase: b.phase, conversationId: b.c.conversationId, sections: sectionsOf(b), jalons: b.c.jalons, questions: b.c.questions,
     assets: b.c.assets, problemes: problemsOf(b), submittedAt: b.c.submittedAt, approvedAt: b.c.approvedAt, rejections: b.c.rejections,
     architectureTicket: b.c.architectureTicket, references: b.c.references,
     fichiers: stripDir("assets_utilisateur/", [...b.uploads.keys()]),
-    cycle: b.c.cycle, cycles: b.c.cycles, lockedMilestones: b.c.lockedMilestones,
+    cycle: b.c.cycle, cycles: cyclesView(b), lockedMilestones: b.c.lockedMilestones,
+    milestoneCycles: Object.fromEntries(b.milestones.map((m) => [m.id, b.c.milestoneCycles[m.id] ?? 1])),
   };
 }
 
@@ -483,7 +519,8 @@ function staffView(b: Bundle): Any {
     endpoint: b.factory.model.url, available: AVAILABLE, modelOk: b.factory.model.ok, vision: true,
     contextWindow: st.contextWindow, maxTokens: st.maxTokens, pilotCompactAt: st.pilotCompactAt, keepRecentTokens: st.keepRecentTokens,
     parallel: b.factory.parallel, maxAttempts: st.maxAttempts, workerTimeoutMin: st.workerTimeoutMin, reviewerTimeoutMin: st.reviewerTimeoutMin,
-    roles: STAFF_ROLES.map((role) => ({ role, ...st.roles[role],
+    roles: STAFF_ROLES.map((role) => ({ role, model: st.roles[role].model, thinking: st.roles[role].thinking,
+      maxTokens: st.roles[role].maxTokens ?? st.maxTokens, maxTokensOwn: st.roles[role].maxTokens ?? null,
       conversations: role === "pilote" ? 1 : role === "concepteur" ? (b.c.conversationId != null ? 1 : 0) : role === "ouvrier" ? b.runs.length : reviews })),
     specialites: [{ type: "contrat", thinking: "high" }, { type: "shader", thinking: "high" }, { type: "asset", thinking: "low" }, { type: "correctif", thinking: "medium" }],
     reviewers: config.reviewers.map((r) => ({ id: r.id, label: r.label })),
@@ -515,8 +552,15 @@ function applyStaff(b: Bundle, body: Any): string | null {
       const x = v as Any;
       if ("model" in x && (typeof x.model !== "string" || !x.model.trim())) return `${role} : modèle vide`;
       if ("thinking" in x && !THINKING.includes(x.thinking)) return `${role} : réflexion « ${x.thinking} » inconnue (${THINKING.join(", ")})`;
-      Object.assign(next.roles[role], "model" in x ? { model: x.model.trim() } : {}, "thinking" in x ? { thinking: x.thinking } : {});
+      if ("maxTokens" in x && x.maxTokens !== null && (!Number.isInteger(x.maxTokens) || x.maxTokens < 1024 || x.maxTokens > 262_144))
+        return `${role} : maxTokens entre 1024 et 262144, ou null pour la limite globale (reçu ${JSON.stringify(x.maxTokens)})`;
+      Object.assign(next.roles[role], "model" in x ? { model: x.model.trim() } : {}, "thinking" in x ? { thinking: x.thinking } : {},
+        "maxTokens" in x ? { maxTokens: x.maxTokens } : {});
     }
+  }
+  for (const role of STAFF_ROLES) {
+    const m = next.roles[role].maxTokens;
+    if (m != null && m * 2 > next.contextWindow) return `${role} : maxTokens × 2 (${m * 2}) doit rester ≤ contextWindow (${next.contextWindow})`;
   }
   if (next.maxTokens * 2 > next.contextWindow) return `maxTokens × 2 (${next.maxTokens * 2}) doit rester ≤ contextWindow (${next.contextWindow})`;
   if (next.pilotCompactAt > next.contextWindow - next.maxTokens) return `pilotCompactAt (${next.pilotCompactAt}) doit rester ≤ contextWindow − maxTokens (${next.contextWindow - next.maxTokens})`;
@@ -558,7 +602,7 @@ function newBundle(o: { slug: string; name: string; description: string; dir: st
     ...o, createdAt: o.createdAt ?? Date.now(), present: o.present ?? true,
     tickets: [], runs: [], factory: newFactory(pilot), timeline: [], milestones: [],
     c: { conversationId: null, questions: null, assets: [], submittedAt: null, approvedAt: null, rejections: [], architectureTicket: null, jalons: [], references: [],
-      cycle: 1, cycles: [{ n: 1, intent: o.description || "Création du jeu", startedAt: o.createdAt ?? Date.now(), approvedAt: null }], lockedMilestones: [] },
+      cycle: 1, cycles: [{ n: 1, intent: o.description || "Création du jeu", startedAt: o.createdAt ?? Date.now(), approvedAt: null, architectureTicket: null }], lockedMilestones: [], milestoneCycles: {} },
     files: new Map(), uploads: new Map(), staff: newStaff(),
   };
 }
@@ -571,8 +615,13 @@ const tp: Bundle = {
   c: {
     conversationId: 40, questions: null, submittedAt: NOW - 29 * 24 * 60 * MIN, approvedAt: NOW - 29 * 24 * 60 * MIN + 40 * MIN,
     rejections: ["Le vol doit être newtonien dès J2, pas « arcade » : reprends la section Gameplay."], architectureTicket: "T-0019",
-    cycle: 1, lockedMilestones: [],
-    cycles: [{ n: 1, intent: "Création du jeu : exploration spatiale newtonienne de trois planètes.", startedAt: NOW - 30 * 24 * 60 * MIN, approvedAt: NOW - 29 * 24 * 60 * MIN + 40 * MIN }],
+    // Deux cycles : le socle (terminé), puis planètes, vol et drones (en production).
+    cycle: 2, lockedMilestones: [],
+    cycles: [
+      { n: 1, intent: "Création du jeu : le socle d'une exploration spatiale newtonienne.", startedAt: NOW - 30 * 24 * 60 * MIN, approvedAt: NOW - 29 * 24 * 60 * MIN + 40 * MIN, architectureTicket: "T-0019" },
+      { n: 2, intent: "Planètes, vol newtonien et drones de surface", startedAt: NOW - 20 * 24 * 60 * MIN, approvedAt: NOW - 19 * 24 * 60 * MIN, architectureTicket: "T-0023" },
+    ],
+    milestoneCycles: { J0: 1, J1: 2, J2: 2, J3: 2, J4: 2 },
     jalons: TP_MILESTONES.map((m) => ({ ...m, objectif: `Livrer « ${m.title} » jouable.`, sortie: ["Scène de démonstration jouable", "Tests headless au vert"] })),
     references: ["notes-vision.md"],
     assets: [{ id: "vaisseau", categorie: "modele_3d", description: "Vaisseau du joueur, 12 m, silhouette massive", usage: "Vue troisième personne et cockpit", obligatoire: true, decision: "generer", fichiers: [], note: "Style industriel, pas de chrome" }],
@@ -755,7 +804,7 @@ app.use((req, res, next) => {
 const fail = (res: Response, code: number, error: string) => void res.status(code).json({ error });
 const NO_PROJECT = "Aucun projet ouvert : choisis ou crée un projet.";
 // Sans projet ouvert, tout ce qui porte sur un projet répond 409.
-const PROJECT_ROUTES = /^\/api\/(tickets|runs|conversations|conception|pilot|factory|files|staff|game)(\/|$)/;
+const PROJECT_ROUTES = /^\/api\/(tickets|runs|conversations|conception|pilot|factory|files|staff|game|assets|ateliers|metrics)(\/|$)/;
 app.use((req, res, next) => {
   if (PROJECT_ROUTES.test(req.path) && !active()) return fail(res, 409, NO_PROJECT);
   next();
@@ -895,7 +944,7 @@ app.post("/api/conception/continue", (req, res) => {
   const locked = milestonesOf(b).filter((m) => m.status !== "a_venir").map((m) => m.id);
   const n = (b.c.cycle || 1) + 1;
   b.c.cycle = n;
-  b.c.cycles.push({ n, intent, startedAt: Date.now(), approvedAt: null });
+  b.c.cycles.push({ n, intent, startedAt: Date.now(), approvedAt: null, architectureTicket: null });
   b.c.lockedMilestones = locked;
   b.phase = "conception"; b.c.submittedAt = null; b.c.questions = null;
   addEvent(null, "conception", "ok", `Cycle ${n} ouvert : ${intent}`, b);
@@ -951,6 +1000,7 @@ app.post("/api/conception/:decision", (req, res) => {
     if (cyc) cyc.approvedAt = Date.now();
     const before = new Set(b.milestones.map((m) => m.id));
     b.milestones = b.c.jalons.map((j) => ({ id: j.id, title: j.title }));
+    for (const m of b.milestones) if (!before.has(m.id)) b.c.milestoneCycles[m.id] = b.c.cycle;
     const firstNew = b.c.cycle >= 2 ? (b.milestones.find((m) => !before.has(m.id)) ?? null) : (b.milestones[0] ?? null);
     b.c.lockedMilestones = [];
     const t = T(++seq, b.c.cycle >= 2 ? `Architecture : mise à jour pour le cycle ${b.c.cycle}` : "Architecture du jeu : fondations, contrats, plan", "pret", "architecture", null, ["architecture"],
@@ -958,6 +1008,7 @@ app.post("/api/conception/:decision", (req, res) => {
         body: `## Contexte\n\nConception approuvée${note ? ` (note : ${note})` : ""}. Poser les fondations du jeu.\n\n## Critères d'acceptation\n\n- [ ] docs/architecture.md\n- [ ] docs/plan.md\n` });
     b.tickets.push(t);
     b.c.architectureTicket = t.id;
+    if (cyc) cyc.architectureTicket = t.id;
     addEvent(null, "conception", "ok", `Conception approuvée${note ? ` : ${note}` : ""}`, b);
     addEvent(t.id, "creation", "info", "Ticket d'architecture créé", b);
     // L'architecture « tourne » puis le projet passe en production.
@@ -1132,6 +1183,398 @@ app.put("/api/factory/parallel", (req, res) => {
   res.json(b.factory);
 });
 
+/* ----- Assets du jeu, atelier d'assets, mesures ----- */
+
+// Vrais fichiers (copiés de trois-planetes en lecture seule) pour la visionneuse : modèles .glb, textures, shaders, source.
+const MOCK_ASSETS = fileURLToPath(new URL("./mock-assets/", import.meta.url));
+const FILE_TYPES: Record<string, string> = {
+  ".glb": "model/gltf-binary", ".png": "image/png", ".jpg": "image/jpeg", ".webp": "image/webp", ".wav": "audio/wav", ".ogg": "audio/ogg",
+  ".gdshader": "text/plain; charset=utf-8", ".sculta": "text/plain; charset=utf-8", ".tres": "text/plain; charset=utf-8",
+};
+const ASSET_KINDS: Record<string, string> = {
+  ".glb": "modele", ".gltf": "modele", ".png": "texture", ".jpg": "texture", ".jpeg": "texture", ".webp": "texture",
+  ".tres": "materiau", ".gdshader": "shader", ".efkefc": "effet", ".ogg": "son", ".wav": "son", ".mp3": "son", ".sculta": "source",
+};
+const extOf = (p: string) => (p.match(/\.[^./]+$/)?.[0] ?? "").toLowerCase();
+type Blob_ = { type: string; data: Buffer };
+const fromMock = (name: string): Blob_ => ({ type: FILE_TYPES[extOf(name)] ?? "application/octet-stream", data: readFileSync(join(MOCK_ASSETS, name)) });
+
+/** Bip de moteur synthétique (WAV 16 bits mono, 1,6 s) : un vrai son pour le lecteur. */
+function engineWav(): Buffer {
+  const rate = 22050, n = Math.round(rate * 1.6);
+  const buf = Buffer.alloc(44 + n * 2);
+  buf.write("RIFF", 0); buf.writeUInt32LE(36 + n * 2, 4); buf.write("WAVE", 8); buf.write("fmt ", 12);
+  buf.writeUInt32LE(16, 16); buf.writeUInt16LE(1, 20); buf.writeUInt16LE(1, 22); buf.writeUInt32LE(rate, 24); buf.writeUInt32LE(rate * 2, 28);
+  buf.writeUInt16LE(2, 32); buf.writeUInt16LE(16, 34); buf.write("data", 36); buf.writeUInt32LE(n * 2, 40);
+  let ph = 0;
+  for (let i = 0; i < n; i++) {
+    const t = i / rate, f = 55 + 40 * t + 6 * Math.sin(t * 9);
+    ph += (2 * Math.PI * f) / rate;
+    const env = Math.min(1, t * 6) * Math.min(1, (1.6 - t) * 4);
+    const s = (0.5 * Math.sin(ph) + 0.25 * Math.sin(ph * 2.01) + 0.12 * (Math.random() * 2 - 1)) * env;
+    buf.writeInt16LE(Math.round(Math.max(-1, Math.min(1, s)) * 12000), 44 + i * 2);
+  }
+  return buf;
+}
+const COQUE_TRES = `[gd_resource type="StandardMaterial3D" format=3]
+
+[ext_resource type="Texture2D" path="res://assets/materials/metal.png" id="1"]
+
+[resource]
+albedo_color = Color(0.62, 0.6, 0.58, 1)
+albedo_texture = ExtResource("1")
+metallic = 0.85
+roughness = 0.42
+uv1_scale = Vector3(4, 4, 4)
+`;
+
+type HistEntry = { hash: string; at: number; subject: string; ticket: string | null; file: () => Blob_ };
+type MockAssetDef = { path: string; history: HistEntry[] };
+const DAY = 24 * 60 * MIN;
+const hist = (hash: string, agoMin: number, subject: string, file: () => Blob_): HistEntry =>
+  ({ hash, at: NOW - agoMin * MIN, subject, ticket: /^(T-\d+)/.exec(subject)?.[1] ?? null, file });
+const ship = () => fromMock("player_ship.glb");
+const TP_ASSETS: MockAssetDef[] = [
+  { path: "game/assets/models/player_ship.glb", history: [
+    hist("9c41e07", 2 * DAY / MIN, "T-0009 : coque épaissie, verrière avancée (relu)", ship),
+    hist("89eab26", 3 * DAY / MIN, "T-0009 : travail de l'ouvrier, tentative 1 (non relu)", ship),
+    hist("4b7d2a1", 4 * DAY / MIN, "T-0004 : prototype de vaisseau (nacelle seule)", () => fromMock("player_wing_pod.glb")),
+  ] },
+  { path: "game/assets/sculta/player_ship.sculta", history: [
+    hist("9c41e07", 2 * DAY / MIN, "T-0009 : coque épaissie, verrière avancée (relu)", () => fromMock("player_ship.sculta")),
+    hist("89eab26", 3 * DAY / MIN, "T-0009 : travail de l'ouvrier, tentative 1 (non relu)", () => fromMock("player_ship.sculta")),
+  ] },
+  { path: "game/assets/models/player_wing_pod.glb", history: [
+    hist("8975a75", 1 * DAY / MIN, "T-0016 : nacelle d'aile, tuyère orientable", () => fromMock("player_wing_pod.glb")),
+  ] },
+  { path: "game/assets/models/player_gear_main.glb", history: [
+    hist("66f703e", 30 * 60, "T-0013 : train principal et train avant (relu)", () => fromMock("player_gear_main.glb")),
+    hist("5e02bb9", 40 * 60, "T-0013 : travail de l'ouvrier, tentative 1 (non relu)", () => fromMock("player_gear_nose.glb")),
+  ] },
+  { path: "game/assets/models/player_gear_nose.glb", history: [
+    hist("66f703e", 30 * 60, "T-0013 : train principal et train avant (relu)", () => fromMock("player_gear_nose.glb")),
+  ] },
+  { path: "game/assets/materials/rock.png", history: [
+    hist("a91c3f0", 5 * DAY / MIN, "T-0011 : textures de sol, roche plus contrastée", () => fromMock("rock.png")),
+    hist("3d88e12", 6 * DAY / MIN, "T-0011 : travail de l'ouvrier, tentative 1 (non relu)", () => fromMock("grass.png")),
+  ] },
+  { path: "game/assets/materials/metal.png", history: [hist("a91c3f0", 5 * DAY / MIN, "T-0011 : textures de sol et de coque", () => fromMock("metal.png"))] },
+  { path: "game/assets/materials/grass.png", history: [hist("a91c3f0", 5 * DAY / MIN, "T-0011 : textures de sol et de coque", () => fromMock("grass.png"))] },
+  { path: "game/assets/materials/coque.tres", history: [
+    hist("c20f4d9", 2 * DAY / MIN, "T-0009 : matériau de coque métallique", () => ({ type: FILE_TYPES[".tres"], data: Buffer.from(COQUE_TRES) })),
+  ] },
+  { path: "game/src/world/shaders/atmosphere.gdshader", history: [
+    hist("e1b9a44", 90, "T-0006 : diffusion de Rayleigh, halo au limbe", () => fromMock("atmosphere.gdshader")),
+    hist("71c0d2e", 8 * 60, "T-0006 : travail de l'ouvrier, tentative 1 (non relu)", () => ({ type: FILE_TYPES[".gdshader"], data: Buffer.from(readFileSync(join(MOCK_ASSETS, "atmosphere.gdshader"), "utf8").split("\n").slice(0, 40).join("\n") + "\n// (version incomplète)\n") })),
+  ] },
+  { path: "game/src/fx/shaders/thruster.gdshader", history: [hist("b3a5e19", 1 * DAY / MIN, "T-0016 : flamme de tuyère", () => fromMock("thruster.gdshader"))] },
+  { path: "game/assets/audio/moteur.wav", history: [hist("f4e7c11", 3 * DAY / MIN, "T-0010 : son du moteur principal", () => ({ type: "audio/wav", data: engineWav() }))] },
+  { path: "game/assets/effects/flamme.efkefc", history: [hist("b3a5e19", 1 * DAY / MIN, "T-0016 : effet de flamme (Effekseer)", () => ({ type: "application/octet-stream", data: Buffer.alloc(4096, 7) }))] },
+  { path: "assets_utilisateur/atelier/A-2-nacelle/nacelle.glb", history: [
+    hist("d7a6f30", 20 * 60, "Atelier A-2 : nacelle de réacteur latérale validée (v2)", () => fromMock("player_wing_pod.glb")),
+  ] },
+];
+
+/** Inventaire d'un projet : catalogue de la maquette (Trois Planètes) + images envoyées comme assets. */
+function assetDefs(b: Bundle): MockAssetDef[] {
+  const defs = b === tp ? [...TP_ASSETS] : [];
+  for (const [p, up] of b.uploads) {
+    if (!p.startsWith("assets_utilisateur/") || !ASSET_KINDS[extOf(p)]) continue;
+    defs.push({ path: p, history: [{ hash: "0f1e2d3", at: NOW - DAY, subject: `Asset fourni par l'humain : ${p.split("/").pop()}`, ticket: null, file: () => up }] });
+  }
+  return defs;
+}
+function assetsList(b: Bundle) {
+  return assetDefs(b).map((d) => {
+    const top = d.history[0];
+    const ext = extOf(d.path);
+    return {
+      path: d.path, kind: ASSET_KINDS[ext], ext, size: top.file().data.length, mtime: top.at, fournie: d.path.startsWith("assets_utilisateur/"),
+      commit: { hash: top.hash, at: top.at, subject: top.subject, ticket: top.ticket }, versions: d.history.length,
+    };
+  }).sort((a, b2) => b2.commit.at - a.commit.at);
+}
+
+/* Ateliers : un agent « asset » en conversation avec l'humain ; chaque version est une copie figée sous .usine/atelier/<id>/v<n>/. */
+type AtelierStore = { items: Any[]; next: number; files: Map<string, () => Blob_> };
+const ateliersOf = new Map<string, AtelierStore>();
+function atelierStore(b: Bundle): AtelierStore {
+  let s = ateliersOf.get(b.slug);
+  if (!s) ateliersOf.set(b.slug, (s = { items: [], next: 1, files: new Map() }));
+  return s;
+}
+let atelierCid = 9101; // 9001–9003 : ateliers de départ
+const VERSION_ROTATION: Record<string, string[]> = {
+  modele: ["player_gear_main.glb", "player_gear_nose.glb", "player_wing_pod.glb", "player_ship.glb"],
+  texture: ["rock.png", "metal.png", "grass.png"],
+};
+function addVersion(s: AtelierStore, a: Any, src: string, name: string, note: string, at = Date.now()) {
+  const n = a.versions.length + 1;
+  const fichier = `.usine/atelier/${a.id}/v${n}/${name}`;
+  s.files.set(fichier, () => fromMock(src));
+  a.versions.push({ n, fichier, source: null, apercu: null, note, at });
+  a.updatedAt = at;
+  return n;
+}
+function atelierConversation(cid: number, a: Any, messages: Any[]) {
+  conversations.set(cid, {
+    conversationId: cid, role: "ouvrier", title: `Atelier ${a.id} : ${a.titre}`, busy: false, live: null, usage: { input: 0, output: 0 }, messages,
+  });
+}
+const atelierHead = (a: Any) =>
+  `Atelier ${a.id} — ${a.cible ? `MODIFIER l'asset existant ${a.cible}` : `CRÉER un nouvel asset (${a.kind})`} : « ${a.titre} ».\n\n${a.description}${a.usage ? `\n\nUsage dans le jeu : ${a.usage}` : ""}`;
+const proposeCall = (id: string, fichier: string, note: string) => ({ id, name: "proposer_version", args: JSON.stringify({ fichier, note }) });
+
+{
+  const s = atelierStore(tp);
+  const t0 = NOW - 3 * 60 * MIN;
+  const a1: Any = {
+    id: "A-1", titre: "Train d'atterrissage renforcé", kind: "modele", cible: "game/assets/models/player_gear_main.glb",
+    description: "Le train principal paraît trop frêle pour un vaisseau de 12 m : jambes plus massives, vérin visible, patin plus large.",
+    usage: "Train principal sous les nacelles, visible à chaque atterrissage et en vue extérieure.",
+    statut: "en_cours", conversationId: 9001, worktree: "/home/usine/worktrees/atelier-A-1", versions: [], ticketId: null, createdAt: t0, updatedAt: t0,
+  };
+  addVersion(s, a1, "player_gear_main.glb", "player_gear_main.glb", "Point de départ : l'asset actuel, jambes allongées de 15 % pour dégager la tuyère. Je propose ensuite d'épaissir le fût.", t0 + 9 * MIN);
+  addVersion(s, a1, "player_gear_nose.glb", "player_gear_main.glb", "Jambe unique plus épaisse (Ø 0,42 m), vérin apparent à l'arrière, patin élargi à 0,9 m. Moins de détails fins pour rester lisible de loin.", t0 + 52 * MIN);
+  addVersion(s, a1, "player_gear_main.glb", "player_gear_main.glb", "Retour à la double jambe comme demandé, mais avec le fût épais de la v2 et des entretoises. Patin 1,1 m, 2 140 triangles.", t0 + 118 * MIN);
+  atelierConversation(9001, a1, [
+    msg(t0, "system", "Tu es l'agent de l'atelier d'assets. Tu modifies ou crées un asset dans ta copie de travail, tu le rends avec godot_asset, puis tu appelles proposer_version. L'humain regarde chaque version en 3D, commente ou valide."),
+    msg(t0 + MIN, "user", atelierHead(a1)),
+    msg(t0 + 2 * MIN, "assistant", "Je lis d'abord la source sculta du train principal pour repérer les cotes.", { thinking: "Le fichier source est game/assets/sculta/player_gear_main.sculta. La jambe fait 0,28 m de diamètre.", toolCalls: [{ id: "a1", name: "read", args: JSON.stringify({ path: "game/assets/sculta/player_gear_main.sculta" }) }] }),
+    msg(t0 + 2 * MIN, "tool", "jambe { cylindre r=0.14 h=1.6 }\nverin { cylindre r=0.05 h=1.1 }\npatin { boite 0.6 0.08 0.35 }", { tool: { callId: "a1", name: "read", isError: false } }),
+    msg(t0 + 9 * MIN, "assistant", "Première version prête : je pars de l'existant en allongeant les jambes.", { toolCalls: [proposeCall("a2", "game/assets/models/player_gear_main.glb", a1.versions[0].note)] }),
+    msg(t0 + 9 * MIN, "tool", "Version 1 proposée à l'humain.", { tool: { callId: "a2", name: "proposer_version", isError: false } }),
+    msg(t0 + 31 * MIN, "user", "Les jambes sont trop fines, on dirait qu'elles vont casser. Plus massif, style industriel, et on doit voir le vérin."),
+    msg(t0 + 52 * MIN, "assistant", "J'épaissis le fût et je rends le vérin visible.", { thinking: "Une seule jambe épaisse sera plus lisible ; j'élargis aussi le patin.", toolCalls: [proposeCall("a3", "game/assets/models/player_gear_main.glb", a1.versions[1].note)] }),
+    msg(t0 + 52 * MIN, "tool", "Version 2 proposée à l'humain.", { tool: { callId: "a3", name: "proposer_version", isError: false } }),
+    msg(t0 + 80 * MIN, "user", "Mieux ! Mais je préférais la double jambe de la v1. Garde l'épaisseur de la v2 et ajoute des entretoises (capture annotée jointe)."),
+    msg(t0 + 118 * MIN, "assistant", "Double jambe + fût épais + entretoises. Je reste sous 2 500 triangles.", { toolCalls: [proposeCall("a4", "game/assets/models/player_gear_main.glb", a1.versions[2].note)] }),
+    msg(t0 + 118 * MIN, "tool", "Version 3 proposée à l'humain.", { tool: { callId: "a4", name: "proposer_version", isError: false } }),
+  ]);
+  conversations.get(9001).usage = { input: 184_000, output: 9_400 };
+  const t2 = NOW - 26 * 60 * MIN;
+  const a2: Any = {
+    id: "A-2", titre: "Nacelle de réacteur latérale", kind: "modele", cible: null,
+    description: "Une nacelle de réacteur à fixer sous chaque aile, avec une tuyère orientable.", usage: "Deux nacelles symétriques sur le vaisseau du joueur.",
+    statut: "valide", conversationId: 9002, worktree: "/home/usine/worktrees/atelier-A-2", versions: [], ticketId: "T-0022", createdAt: t2, updatedAt: t2 + 6 * 60 * MIN,
+  };
+  addVersion(s, a2, "player_gear_nose.glb", "nacelle.glb", "Premier jet : carénage cylindrique, tuyère fixe.", t2 + 40 * MIN);
+  addVersion(s, a2, "player_wing_pod.glb", "nacelle.glb", "Carénage profilé, tuyère orientable sur un axe, prise d'air avant.", t2 + 2 * 60 * MIN);
+  atelierConversation(9002, a2, [
+    msg(t2, "user", atelierHead(a2)),
+    msg(t2 + 40 * MIN, "assistant", "Premier jet prêt.", { toolCalls: [proposeCall("b1", "game/assets/models/nacelle.glb", a2.versions[0].note)] }),
+    msg(t2 + 40 * MIN, "tool", "Version 1 proposée à l'humain.", { tool: { callId: "b1", name: "proposer_version", isError: false } }),
+    msg(t2 + 70 * MIN, "user", "Trop simple : profile le carénage et rends la tuyère orientable."),
+    msg(t2 + 2 * 60 * MIN, "assistant", "Carénage profilé et tuyère orientable.", { toolCalls: [proposeCall("b2", "game/assets/models/nacelle.glb", a2.versions[1].note)] }),
+    msg(t2 + 2 * 60 * MIN, "tool", "Version 2 proposée à l'humain.", { tool: { callId: "b2", name: "proposer_version", isError: false } }),
+    msg(t2 + 6 * 60 * MIN, "user", "Validé (v2). Le pilote crée le ticket d'intégration."),
+  ]);
+  const t3 = NOW - 2 * DAY;
+  const a3: Any = {
+    id: "A-3", titre: "Texture de roche volcanique", kind: "texture", cible: "game/assets/materials/rock.png",
+    description: "Une roche plus sombre, basaltique, pour la planète volcanique.", usage: "Sol de la troisième planète.",
+    statut: "abandonne", conversationId: 9003, worktree: "/home/usine/worktrees/atelier-A-3", versions: [], ticketId: null, createdAt: t3, updatedAt: t3 + 3 * 60 * MIN,
+  };
+  addVersion(s, a3, "rock.png", "rock.png", "Basalte assombri, fissures plus marquées.", t3 + 50 * MIN);
+  atelierConversation(9003, a3, [msg(t3, "user", atelierHead(a3)), msg(t3 + 50 * MIN, "assistant", "Version 1 : basalte assombri.")]);
+  s.items.push(a1, a2, a3);
+  s.next = 4;
+  tp.tickets.push(T(22, "Intégrer l'asset d'atelier A-2 : nacelle de réacteur latérale", "brouillon", "asset", "J2", ["atelier"],
+    { created: iso(t2 + 6 * 60 * MIN), updated: iso(t2 + 6 * 60 * MIN), files: ["assets_utilisateur/atelier/A-2-nacelle/nacelle.glb"] }));
+  seq = Math.max(seq, 23);
+}
+
+function atelierById(b: Bundle, id: string) { return atelierStore(b).items.find((a) => a.id === id); }
+/** L'agent travaille puis propose une nouvelle version (après `delay`). */
+function atelierWork(b: Bundle, a: Any, thinking: string, text: string, delay = 3500) {
+  const s = atelierStore(b);
+  const conv = conversations.get(a.conversationId);
+  conv.busy = true;
+  conv.live = { text: "", thinking, tools: [{ name: "godot_asset", args: JSON.stringify({ action: "rendre" }), output: "" }] };
+  pushConv(a.conversationId);
+  setTimeout(() => {
+    if (a.statut !== "en_cours") return;
+    const rot = VERSION_ROTATION[a.kind] ?? VERSION_ROTATION.modele;
+    const src = rot[a.versions.length % rot.length];
+    const name = a.cible ? a.cible.split("/").pop()! : `${a.titre.toLowerCase().normalize("NFD").replace(/[^\w]+/g, "_").replace(/^_|_$/g, "").slice(0, 24)}${extOf(src)}`;
+    const note = a.versions.length ? `Version ${a.versions.length + 1} : ${text}` : `Premier jet : ${text}`;
+    const n = addVersion(s, a, src, name, note);
+    const id = `p${Date.now().toString(36)}`;
+    conv.messages.push(msg(Date.now(), "assistant", text, { thinking, toolCalls: [proposeCall(id, `game/assets/${name}`, note)] }));
+    conv.messages.push(msg(Date.now(), "tool", `Version ${n} proposée à l'humain.`, { tool: { callId: id, name: "proposer_version", isError: false } }));
+    conv.busy = false; conv.live = null;
+    conv.usage.input += 22_000; conv.usage.output += 1_300;
+    addEvent(null, "atelier", "info", `atelier ${a.id} : version ${n} proposée`, b);
+    pushConv(a.conversationId); changed();
+  }, delay);
+}
+
+/** Mesures (GET /api/metrics). MOCK_MESURES=vides simule une usine qui vient de redémarrer (inférence pas encore mesurée). */
+function metricsOf(b: Bundle) {
+  const stat = (requests: number, sec: number, input: number, output: number, cacheRead: number, errors = 0) => ({
+    requests, ms: sec * 1000, input, output, cacheRead, errors,
+    avgMs: requests ? Math.round((sec * 1000) / requests) : null, outputPerSec: sec ? +(output / sec).toFixed(1) : null, cacheRate: input ? +(cacheRead / input).toFixed(3) : null,
+  });
+  const empty = process.env.MOCK_MESURES === "vides" || b !== tp;
+  const byRole: Record<string, Any> = empty ? {} : {
+    pilote: stat(412, 3_960, 9_840_000, 212_000, 8_120_000, 2),
+    concepteur: stat(96, 1_310, 1_720_000, 88_000, 1_390_000),
+    ouvrier: stat(2_840, 31_400, 61_300_000, 1_244_000, 49_800_000, 11),
+    relecteur: stat(1_190, 9_870, 18_200_000, 301_000, 15_100_000, 3),
+    atelier: stat(64, 1_020, 1_460_000, 61_000, 1_050_000),
+  };
+  const roles = Object.values(byRole);
+  const sum = (k: string) => roles.reduce((a: number, r: Any) => a + r[k], 0);
+  const total = empty ? stat(0, 0, 0, 0, 0) : stat(sum("requests"), sum("ms") / 1000, sum("input"), sum("output"), sum("cacheRead"), sum("errors"));
+  const days = Array.from({ length: 7 }, (_, i) => new Date(NOW - (6 - i) * DAY).toISOString().slice(0, 10));
+  const prod = b === tp;
+  const runsByDay = prod ? days.map((day, i) => ({ day, ok: [6, 9, 4, 11, 8, 13, 7][i], ko: [2, 3, 1, 2, 4, 1, 2][i], runMinutes: [210, 340, 150, 420, 380, 470, 260][i] })) : [];
+  return {
+    since: prod ? NOW - 6 * DAY - 5 * 60 * MIN : NOW - 50 * MIN,
+    inference: {
+      total, byRole,
+      byDay: empty ? [] : days.map((day, i) => ({ day, ...stat([380, 610, 290, 820, 700, 980, 822][i], [3400, 6800, 2500, 9100, 7900, 11800, 6060][i], 1e7, 2.6e5, 8e6) })),
+    },
+    runs: prod ? {
+      total: 83, running: b.factory.running.length, ok: 58, ko: 15, tokens: { input: 74_100_000, output: 1_512_000 },
+      wallHours: 151.2, workerHours: 37.5,
+      phases: { preparation: { medianMs: 41_000, totalMs: 3_900_000 }, travail: { medianMs: 14.2 * 60_000, totalMs: 95_000_000 }, controles: { medianMs: 3.1 * 60_000, totalMs: 19_000_000 },
+        relecture: { medianMs: 4.6 * 60_000, totalMs: 22_000_000 }, integration: { medianMs: 52_000, totalMs: 4_100_000 } },
+      byType: {
+        code: { ok: 31, ko: 8, medianMinutes: 21.4, firstTryRate: 0.68 }, asset: { ok: 9, ko: 3, medianMinutes: 34.8, firstTryRate: 0.56 },
+        shader: { ok: 6, ko: 2, medianMinutes: 26.1, firstTryRate: 0.5 }, integration: { ok: 7, ko: 1, medianMinutes: 12.3, firstTryRate: 0.86 },
+        correctif: { ok: 4, ko: 1, medianMinutes: 9.7, firstTryRate: 0.75 }, architecture: { ok: 1, ko: 0, medianMinutes: 48, firstTryRate: 1 },
+      },
+      byDay: runsByDay,
+      gates: {
+        gdlint: { runs: 81, fails: 4, medianMs: 2_100 }, import: { runs: 79, fails: 6, medianMs: 18_400 }, tests: { runs: 76, fails: 12, medianMs: 41_000 },
+        captures: { runs: 52, fails: 3, medianMs: 64_000 }, perimetre: { runs: 81, fails: 2, medianMs: 300 },
+      },
+    } : { total: 0, running: 0, ok: 0, ko: 0, tokens: { input: 0, output: 0 }, wallHours: 0, workerHours: 0,
+      phases: Object.fromEntries(["preparation", "travail", "controles", "relecture", "integration"].map((p) => [p, { medianMs: null, totalMs: 0 }])), byType: {}, byDay: [], gates: {} },
+    tickets: (() => {
+      const work = b.tickets.filter((t) => !["epic", "architecture"].includes(t.type));
+      return { byStatus: Object.fromEntries([...new Set(work.map((t) => t.status))].map((st) => [st, work.filter((t) => t.status === st).length])), total: work.length };
+    })(),
+  };
+}
+
+app.get("/api/metrics", (_q, res) => void res.json(metricsOf(B())));
+app.get("/api/assets", (_q, res) => void res.json({ assets: assetsList(B()), ateliers: [...atelierStore(B()).items].sort((a, b) => b.updatedAt - a.updatedAt) }));
+const assetDef = (b: Bundle, path: string) => assetDefs(b).find((d) => d.path === path);
+app.get("/api/assets/history", (req, res) => {
+  const d = assetDef(B(), String(req.query.path ?? ""));
+  if (!d) return fail(res, 400, "Chemin hors des assets");
+  res.json({ history: d.history.map(({ file: _f, ...h }) => h) });
+});
+app.get("/api/assets/file", (req, res) => {
+  const d = assetDef(B(), String(req.query.path ?? ""));
+  if (!d) return fail(res, 400, "Chemin hors des assets");
+  const rev = String(req.query.rev ?? "");
+  if (!/^[0-9a-f]{4,40}$/i.test(rev)) return fail(res, 400, "Révision invalide");
+  const h = d.history.find((x) => x.hash.startsWith(rev) || rev.startsWith(x.hash));
+  if (!h) return fail(res, 400, `fatal: path '${d.path}' does not exist in '${rev}'`);
+  const f = h.file();
+  res.type(f.type).send(f.data);
+});
+app.get("/api/ateliers", (_q, res) => void res.json({ ateliers: [...atelierStore(B()).items].sort((a, b) => b.updatedAt - a.updatedAt) }));
+app.get("/api/ateliers/:id", (req, res) => {
+  const a = atelierById(B(), req.params.id);
+  if (!a) return fail(res, 404, `Atelier introuvable : ${req.params.id}`);
+  res.json(a);
+});
+app.post("/api/ateliers", (req, res) => {
+  const b = B();
+  const s = atelierStore(b);
+  const bd = req.body ?? {};
+  const titre = typeof bd.titre === "string" ? bd.titre.trim() : "";
+  const description = typeof bd.description === "string" ? bd.description.trim() : "";
+  if (!titre) return fail(res, 400, "Titre obligatoire");
+  if (!description) return fail(res, 400, "Description obligatoire");
+  if (bd.cible && !assetDef(b, bd.cible)) return fail(res, 400, `Asset introuvable : ${bd.cible}`);
+  const images: string[] = Array.isArray(bd.images) ? bd.images.filter((x: unknown) => typeof x === "string") : [];
+  const now = Date.now();
+  const kind = (typeof bd.kind === "string" && bd.kind) || (bd.cible ? ASSET_KINDS[extOf(bd.cible)] : "modele");
+  const a: Any = {
+    id: `A-${s.next++}`, titre, description, kind, cible: bd.cible || null, usage: typeof bd.usage === "string" ? bd.usage.trim() : "",
+    statut: "preparation", conversationId: atelierCid++, worktree: "", versions: [], ticketId: null, createdAt: now, updatedAt: now,
+  };
+  a.worktree = `/home/usine/worktrees/atelier-${a.id}`;
+  s.items.push(a);
+  atelierConversation(a.conversationId, a, [msg(now, "system", "Tu es l'agent de l'atelier d'assets.")]);
+  addEvent(null, "atelier", "info", `atelier ${a.id} ouvert : ${a.titre} (préparation de la copie de travail)`, b);
+  changed();
+  setTimeout(() => {
+    a.statut = "en_cours"; a.updatedAt = Date.now();
+    const conv = conversations.get(a.conversationId);
+    conv.messages.push(msg(Date.now(), "user", atelierHead(a) + (images.length ? `\n\nImages de référence : ${images.join(", ")}` : "")));
+    pushConv(a.conversationId);
+    atelierWork(b, a, "Je regarde les références et je pose une première silhouette.", "silhouette générale, proportions d'après la description, sans détails fins.", 4000);
+  }, 2500);
+  res.status(201).json(a);
+});
+app.post("/api/ateliers/:id/message", (req, res) => {
+  const b = B();
+  const a = atelierById(b, req.params.id);
+  if (!a) return fail(res, 404, `Atelier introuvable : ${req.params.id}`);
+  const text = typeof req.body?.text === "string" ? req.body.text.trim() : "";
+  const images: string[] = Array.isArray(req.body?.images) ? req.body.images.filter((x: unknown) => typeof x === "string") : [];
+  if (!text && !images.length) return fail(res, 400, "Message vide");
+  if (a.statut !== "en_cours") return fail(res, 400, `Atelier ${a.id} : ${a.statut === "preparation" ? "encore en préparation" : "fermé"}`);
+  const conv = conversations.get(a.conversationId);
+  if (conv.busy) return fail(res, 409, "L'agent travaille encore sur la version précédente");
+  conv.messages.push(msg(Date.now(), "user", text + (images.length ? `\n\n${images.map((p) => `![image jointe](/api/files?path=${encodeURIComponent(p)})`).join(" ")}` : "")));
+  a.updatedAt = Date.now();
+  pushConv(a.conversationId);
+  atelierWork(b, a, `L'humain demande : « ${text.slice(0, 80)} ». J'ajuste la source et je rends.`, `j'ai pris en compte « ${text.slice(0, 90)} ».`);
+  res.json(a);
+});
+app.post("/api/ateliers/:id/valider", (req, res) => {
+  const b = B();
+  const a = atelierById(b, req.params.id);
+  if (!a) return fail(res, 404, `Atelier introuvable : ${req.params.id}`);
+  if (a.statut !== "en_cours") return fail(res, 400, `Atelier ${a.id} : ${a.statut === "valide" ? "déjà validé" : "fermé"}`);
+  if (!a.versions.length) return fail(res, 400, "Aucune version à valider");
+  const n = typeof req.body?.version === "number" ? req.body.version : a.versions.length;
+  const v = a.versions.find((x: Any) => x.n === n);
+  if (!v) return fail(res, 400, `Version ${n} introuvable`);
+  const name = v.fichier.split("/").pop();
+  const slug = a.titre.toLowerCase().normalize("NFD").replace(/[^\w]+/g, "-").replace(/^-|-$/g, "").slice(0, 30);
+  const dest = `assets_utilisateur/atelier/${a.id}-${slug}/${name}`;
+  const file = atelierStore(b).files.get(v.fichier)!;
+  b.uploads.set(dest, file());
+  const note = typeof req.body?.note === "string" && req.body.note.trim() ? req.body.note.trim() : null;
+  const t = T(++seq, `Intégrer l'asset d'atelier ${a.id} : ${a.titre}`, "brouillon", "asset", null, ["atelier"],
+    { created: iso(Date.now()), updated: iso(Date.now()), files: [dest], body: `## Contexte\n\nAsset validé dans l'atelier ${a.id} (version ${n}) : \`${dest}\`.\n\nUsage : ${a.usage || "—"}${note ? `\n\nNote de l'humain : ${note}` : ""}\n` });
+  b.tickets.push(t);
+  a.statut = "valide"; a.ticketId = t.id; a.updatedAt = Date.now();
+  conversations.get(a.conversationId)?.messages.push(msg(Date.now(), "user", `Version ${n} validée par l'humain${note ? ` : ${note}` : ""}. Ticket ${t.id} créé.`));
+  pushConv(a.conversationId);
+  addEvent(t.id, "atelier", "ok", `atelier ${a.id} : version ${n} validée, commitée dans ${dest} ; ticket ${t.id} créé`, b);
+  computeTickets(b); changed();
+  res.json(a);
+});
+app.post("/api/ateliers/:id/abandonner", (req, res) => {
+  const b = B();
+  const a = atelierById(b, req.params.id);
+  if (!a) return fail(res, 404, `Atelier introuvable : ${req.params.id}`);
+  if (a.statut === "valide") return fail(res, 400, `Atelier ${a.id} : déjà validé`);
+  a.statut = "abandonne"; a.updatedAt = Date.now();
+  const conv = conversations.get(a.conversationId);
+  if (conv) { conv.busy = false; conv.live = null; pushConv(a.conversationId); }
+  addEvent(null, "atelier", "warn", `atelier ${a.id} abandonné`, b);
+  changed();
+  res.json(a);
+});
+
+/** Fichiers servis par /api/files en plus des documents : assets du jeu et versions d'atelier. */
+function assetFile(b: Bundle, p: string): Blob_ | null {
+  const v = atelierStore(b).files.get(p);
+  if (v) return v();
+  const d = assetDef(b, p);
+  return d && FILE_TYPES[extOf(p)] ? d.history[0].file() : null;
+}
+
 /* ----- Fichiers ----- */
 
 function fakeImage(p: string) {
@@ -1148,6 +1591,8 @@ app.get("/api/files", (req, res) => {
   const p = String(req.query.path || "").replace(/^\/+/, "");
   const up = b.uploads.get(p);
   if (up) return void res.type(up.type).send(up.data);
+  const af = assetFile(b, p);
+  if (af) return void res.type(af.type).send(af.data);
   const text = b.files.get(p);
   if (text !== undefined) return void res.type("text/markdown; charset=utf-8").send(text);
   if (p.endsWith(".log")) return void res.type("text/plain").send(`[maquette] journal ${p}\nGodot Engine v4.4.1.stable\n24 tests, 24 réussis\n`);

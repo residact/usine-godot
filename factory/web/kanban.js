@@ -3,6 +3,7 @@ import { api, store } from "./api.js";
 import { h, clear, fill, toast, phaseBar, typeLabel, phaseNotice, PHASE_LABELS, IN_FACTORY } from "./ui.js";
 import { openNewTicket } from "./ticketform.js";
 import { icon } from "./icons.js";
+import { cycleTicketIds, cycleFilterNote, selectedCycle } from "./cycles.js";
 
 export function mountKanban(root, { query }) {
   const cfg = store.config;
@@ -34,10 +35,15 @@ export function mountKanban(root, { query }) {
     h("button.btn.primary", { onclick: () => openNewTicket() }, icon("plus", 14), "Nouveau ticket"),
   );
   const notice = h("div.kanban-notice");
-  let noticePhase;
-  root.append(h("div.kanban-view", toolbar, notice, board));
+  const cycleBox = h("div.kanban-cycle");
+  let noticePhase, cycleIds = null, cycleSig;
+  root.append(h("div.kanban-view", toolbar, notice, cycleBox, board));
 
   function renderNotice() {
+    // Filtre de cycle (sélecteur de la barre du haut) : un milestone choisi à la main passe outre.
+    cycleIds = f.m ? null : cycleTicketIds();
+    const cs = JSON.stringify([f.m, selectedCycle(), cycleIds && [...cycleIds]]);
+    if (cs !== cycleSig) { cycleSig = cs; fill(cycleBox, f.m ? null : cycleFilterNote()); }
     if (store.phase === noticePhase) return;
     noticePhase = store.phase;
     fill(notice, phaseNotice(noticePhase, store.state.conception?.cycle ?? 1));
@@ -49,6 +55,7 @@ export function mountKanban(root, { query }) {
     for (const [key, val] of Object.entries(f)) if (val) p.set(key, val);
     const qs = p.toString();
     history.replaceState(null, "", "#/tickets" + (qs ? "?" + qs : ""));
+    renderNotice();
     render(true);
   }
 
@@ -63,6 +70,7 @@ export function mountKanban(root, { query }) {
   }
 
   function matches(t) {
+    if (cycleIds && !cycleIds.has(t.id)) return false;
     if (f.m && t.milestone !== f.m) return false;
     if (f.t && t.type !== f.t) return false;
     if (f.l && !t.labels.includes(f.l)) return false;
@@ -78,8 +86,8 @@ export function mountKanban(root, { query }) {
     if (dragging) { pending = true; return; }
     refreshLabels();
     const tickets = store.state.tickets.filter(matches);
-    const sig = JSON.stringify(tickets.map((t) => [t.id, t.title, statusOf(t), t.type, t.priority, t.milestone, t.labels, t.blockedBy,
-      t.run && [t.run.id, t.run.phase, t.run.status, t.run.error]]));
+    const sig = JSON.stringify([cycleSig]) + JSON.stringify(tickets.map((t) => [t.id, t.title, statusOf(t), t.type, t.priority, t.milestone, t.labels, t.blockedBy,
+      t.run && [t.run.id, t.run.phase, t.run.status, t.run.error, t.run.paused]]));
     if (!force && sig === lastSig) return;
     lastSig = sig;
     count.textContent = `${tickets.length} ticket${tickets.length > 1 ? "s" : ""}`;
@@ -133,8 +141,10 @@ export function mountKanban(root, { query }) {
         t.milestone ? h("span.tag.milestone", t.milestone) : null,
         t.labels.map((l) => h("span.tag", l))) : null,
       t.blockedBy.length ? h("div.card-blocked", "Bloqué par ", t.blockedBy.join(", ")) : null,
-      active ? h("div.card-run",
-        h("div.run-line", h("span.phase", PHASE_LABELS[t.run.phase] || t.run.phase), h("span.muted", `essai ${t.run.attempt}`),
+      active ? h("div.card-run" + (t.run.paused ? ".paused" : ""),
+        h("div.run-line",
+          t.run.paused ? h("span.phase.paused", { title: "Suspendu par la pause de l'usine : reprendra à cette phase" }, icon("pause", 11), "en pause") : null,
+          h("span.phase", PHASE_LABELS[t.run.phase] || t.run.phase), h("span.muted", `essai ${t.run.attempt}`),
           h("span.spacer"), h("span.muted.mono", { dataset: { since: t.run.startedAt } }, "")),
         phaseBar(t.run)) : null,
       failed && t.run.error ? h("div.card-error", { title: t.run.error }, t.run.error) : null,
@@ -163,7 +173,7 @@ export function mountKanban(root, { query }) {
   renderNotice();
   render(true);
   return {
-    update(kind) { if (kind === "state") { renderNotice(); render(); } },
+    update(kind) { if (kind === "state" || kind === "cycle") { renderNotice(); render(kind === "cycle"); } },
     unmount() {},
   };
 }

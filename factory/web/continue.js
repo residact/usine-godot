@@ -3,6 +3,7 @@
 import { api, store, isMissingRoute, RESTART_HINT } from "./api.js";
 import { h, toast, modal, fmtDateTime } from "./ui.js";
 import { icon } from "./icons.js";
+import { setSelectedCycle } from "./cycles.js";
 
 /** Numéro du cycle en cours (1 si le serveur ne le donne pas encore). */
 export const cycleOf = (c) => (c && Number.isFinite(c.cycle) ? c.cycle : 1);
@@ -15,6 +16,7 @@ async function launch(intent, btn) {
   try {
     const view = await api.continueConception(text);
     store.putConception(view);
+    setSelectedCycle("auto"); // le nouveau cycle devient le cycle affiché partout
     toast(`Cycle ${cycleOf(view)} lancé : le concepteur prend la suite`, "ok");
     location.hash = "#/conception";
     return true;
