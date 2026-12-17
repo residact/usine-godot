@@ -576,8 +576,11 @@ export class Factory extends EventEmitter {
   private async ensurePilot() {
     const existing = this.settings.pilotConversationId ? await this.harness.conversation(this.settings.pilotConversationId as ConversationId, ctx) : null;
     if (existing) {
-      // Un pilote créé par une version précédente reçoit le tableau de bord et ses réglages de compaction.
-      await existing.configure({ extensions: this.kit.extensions, compaction: this.kit.pilotCompaction() }, ctx);
+      // Un pilote créé par une version précédente reçoit les outils, consignes, tableau de bord et réglages actuels.
+      await existing.configure({
+        extensions: this.kit.extensions, compaction: this.kit.pilotCompaction(),
+        tools: this.kit.toolsFor("pilote"), instructions: this.kit.instructions("pilote"),
+      }, ctx);
       return;
     }
     this.needsKickoff = true;
@@ -685,7 +688,8 @@ export class Factory extends EventEmitter {
     const cid = this.project.conceptionConversationId;
     const existing = cid ? await this.harness.conversation(cid as ConversationId, ctx) : null;
     if (existing) {
-      await existing.configure({ extensions: this.kit.extensions }, ctx); // extensions ajoutées depuis (mesures…)
+      // Extensions, outils et consignes ajoutés depuis sa création (mesures, suite du jeu…).
+      await existing.configure({ extensions: this.kit.extensions, tools: this.kit.toolsFor("concepteur"), instructions: this.kit.instructions("concepteur") }, ctx);
       return;
     }
     let created = 0;
@@ -1166,7 +1170,7 @@ export class Factory extends EventEmitter {
     const ms = this.m.tickets.milestones.find((x) => x.id === msId)!;
     const { criteres, livres } = sheetItems(ms, this.tickets.list());
     // Appelé à chaque tour de l'ordonnanceur : une demande n'est envoyée qu'une fois (le requestId la rend aussi idempotente).
-    const rid = missing ? `fiche:${msId}:${missing.join(",")}` : `fiche:${msId}:initiale`;
+    const rid = missing ? `fiche:${msId}:${missing.join(",")}` : `fiche:${msId}:outil`;
     if (this.sheetAsked.has(rid)) return;
     this.sheetAsked.add(rid);
     if (missing) {
@@ -1184,7 +1188,8 @@ export class Factory extends EventEmitter {
         `3. Écris la fiche avec rediger_fiche_test : des scénarios à jouer, chacun avec ses étapes précises (touches, endroit, ordre des gestes), ` +
         `le résultat attendu (ce qu'on voit, valeurs de l'ATH) et les éléments qu'il couvre. Les ${criteres.length} critères (${criteres.map((c) => c.id).join(", ") || "aucun"}) ` +
         `et les ${livres.length} tickets (${livres.map((l) => l.id).join(", ") || "aucun"}) doivent tous être couverts : l'outil refuse sinon et dit ce qui manque.\n` +
-        `4. Ajoute au journal de ${ticketId} (commenter_ticket) un résumé du jalon en 5 lignes.`,
+        `4. Ajoute au journal de ${ticketId} (commenter_ticket) un résumé du jalon en 5 lignes.\n` +
+        `Ne modifie pas le corps de ${ticketId} avec modifier_ticket : l'usine le régénère depuis rediger_fiche_test. Si tu avais déjà écrit des scénarios, reprends-les tels quels dans l'outil.`,
     );
   }
 
