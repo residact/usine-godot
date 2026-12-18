@@ -1,0 +1,50 @@
+# .tui — TUI Manager pour usine-godot
+# Généré par tui-manager-init le 2026-12-17 : à relire et ajuster.
+# Référence de toutes les clés : docs/configuration.md du dépôt TUI-manager.
+#
+#   tui-manager           ouvre cette TUI (depuis ce dossier ou un sous-dossier)
+#   tui-manager --check   valide ce fichier
+#
+# Commandes : chaînes shell (bash -c) lancées depuis la racine du projet (ou cwd) ;
+# une liste = des étapes enchaînées. Placeholders : {root}, {state}, {profile}...
+
+name: usine-godot
+# title: "◆ USINE-GODOT"
+# gpu: auto            # barre VRAM dans le bandeau : auto (si nvidia-smi), true, false
+# gpuPolicy: handover  # groupe GPU occupé : handover (arrête l'autre) ou block (refuse)
+
+services:
+  - id: usine
+    label: Usine (hub + web UI)
+    group: Applications
+    desc: Serveur de l'usine et interface web (tools/usine.sh).
+    url: http://127.0.0.1:4800
+    port: 4800
+    run: tools/usine.sh
+  - id: mock-api
+    label: Mock de l'API (données factices)
+    group: Applications
+    desc: Sert l'interface sur des données factices.
+    url: http://127.0.0.1:4899
+    port: 4899
+    run: npx tsx scripts/mock-api.ts
+    cwd: factory
+
+# Commandes du projet (onglet Commandes) : Entrée lance, x interrompt.
+commands:
+  - group: Usine
+    label: Vérification de types
+    run: cd factory && npx tsc --noEmit -p tsconfig.json
+  - group: Usine
+    label: Tests
+    run: cd factory && npm test
+  - group: Git
+    label: État
+    run: [git status --short, git log --oneline -8]
+  - group: Système
+    label: Ports en écoute
+    run: ss -ltnp
+  - group: Système
+    label: Ouvrir le dossier d'état de la TUI
+    desc: pid et logs des process détachés, copies, exports
+    open: "{state}"
